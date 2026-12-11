@@ -5,6 +5,17 @@ Newest first. Each entry: what changed, why, and how it was verified.
 
 ---
 
+## 2026-12-11 — v0.2.3: invert horizontal orbit
+
+Per user feedback ("invert rotate left and right and you're good"):
+`CameraRig::orbit` yaw sign flipped — MMB drag right now rotates the
+view right (camera orbits left around the target); drag left reverses.
+Pitch (up/down) unchanged. Numpad 4/6 share `orbit()` so they follow
+the mouse convention automatically (6 = rotate right, 4 = rotate
+left). Verified via camera debug log: drag right yaw 0.70→−0.06,
+drag left yaw →1.17, target/dist/pitch untouched; screenshot grid
+rotation is the mirror of v0.2.2's.
+
 ## 2026-12-11 — v0.2.2: left button no longer moves camera; pan axis bug fix
 
 User spec: LMB must not rotate the camera; Shift+MMB pans the camera

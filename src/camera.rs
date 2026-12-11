@@ -66,10 +66,10 @@ impl CameraRig {
     }
 
     pub fn orbit(&mut self, dx: f32, dy: f32) {
-        // Blender convention (camera-centric): drag right orbits the camera
-        // to the right around the target; drag down orbits it downward.
-        // (Grab-world style would use the opposite signs.)
-        self.goal.yaw += dx * 0.005;
+        // Horizontal: grab-style — drag right rotates the view right
+        // (camera orbits left around the target).  Vertical keeps the
+        // camera-centric pitch: drag down orbits the camera downward.
+        self.goal.yaw -= dx * 0.005;
         self.goal.pitch -= dy * 0.005;
     }
 
