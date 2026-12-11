@@ -830,7 +830,12 @@ impl Engine {
             cam_fwd: [fwd[0], fwd[1], fwd[2], 1.0 / aspect],
             cam_right: [right[0], right[1], right[2], DOMAIN_SIZE],
             cam_up: [up[0], up[1], up[2], self.sim_time],
-            viewport: [w as f32, h as f32, self.frame_index as f32, 0.0],
+            viewport: [
+                w as f32,
+                h as f32,
+                self.frame_index as f32,
+                params.smoke_shadow,
+            ],
             fire_a: [
                 params.flame_intensity,
                 params.flame_bias,

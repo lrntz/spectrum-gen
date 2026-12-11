@@ -126,6 +126,9 @@ pub struct Params {
     pub ambient_light: f32,
     /// Directional (sun) light on smoke.
     pub sun_light: f32,
+    /// Self-shadowing of smoke towards the sun light (0..1 light-march blend).
+    #[serde(default = "default_smoke_shadow")]
+    pub smoke_shadow: f32,
     /// Noise detail erosion amount (0 = solid, 1 = wispy).
     pub detail: f32,
     /// Noise erosion scale.
@@ -149,6 +152,10 @@ pub struct Params {
 
 fn v3(x: f32, y: f32, z: f32) -> [f32; 3] {
     [x, y, z]
+}
+
+fn default_smoke_shadow() -> f32 {
+    0.7
 }
 
 impl Default for Params {
@@ -180,6 +187,7 @@ impl Default for Params {
             smoke_flame_light: 0.7,
             ambient_light: 0.5,
             sun_light: 0.7,
+            smoke_shadow: 0.7,
             detail: 0.55,
             detail_scale: 4.0,
             raymarch_steps: 128,
@@ -227,6 +235,7 @@ impl Params {
         self.smoke_flame_light = self.smoke_flame_light.clamp(0.0, 4.0);
         self.ambient_light = self.ambient_light.clamp(0.0, 2.0);
         self.sun_light = self.sun_light.clamp(0.0, 3.0);
+        self.smoke_shadow = self.smoke_shadow.clamp(0.0, 1.0);
         self.detail = self.detail.clamp(0.0, 1.0);
         self.detail_scale = self.detail_scale.clamp(0.5, 12.0);
         self.raymarch_steps = self.raymarch_steps.clamp(16, 384);
@@ -378,9 +387,9 @@ pub fn builtin_presets() -> Vec<Preset> {
             p.turbulence = 0.55;
             p.burn_rate = 0.0;
             p.smoke_yield = 0.0;
-            p.smoke_color = [0.55, 0.57, 0.62];
+            p.smoke_color = [0.32, 0.34, 0.40];
             p.smoke_flame_light = 0.0;
-            p.ambient_light = 0.55;
+            p.ambient_light = 0.45;
             p.smoke_dissipation = 0.08;
             p.temp_cooling = 0.5;
             p.detail = 0.7;
@@ -566,6 +575,16 @@ mod tests {
         assert!(p.grid_res <= 128);
         assert!(p.fire_palette <= 3);
         assert!(p.emitters[0].radius >= 0.05);
+    }
+
+    #[test]
+    fn old_preset_json_without_smoke_shadow_loads() {
+        // Preset files saved before `smoke_shadow` existed must still load.
+        let text = Params::default().to_json();
+        let mut value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        value.as_object_mut().unwrap().remove("smoke_shadow");
+        let back = Params::from_json(&value.to_string()).expect("legacy JSON");
+        assert!((back.smoke_shadow - 0.7).abs() < 1e-6);
     }
 
     #[test]

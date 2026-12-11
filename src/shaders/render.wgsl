@@ -9,7 +9,7 @@ struct RenderU {
     camFwd: vec4<f32>,     // xyz forward, w 1/aspect
     camRight: vec4<f32>,   // xyz right, w domain size
     camUp: vec4<f32>,      // xyz up, w sim time (s)
-    viewport: vec4<f32>,   // w, h, frame index, jitter seed
+    viewport: vec4<f32>,   // w, h, frame index, smoke self-shadow amount
     fireA: vec4<f32>,      // flame intensity, flame bias, flame threshold, palette
     fireB: vec4<f32>,      // smoke density, smoke flame-light, ambient, sun
     smokeCol: vec4<f32>,   // smoke rgb, detail erosion
@@ -223,10 +223,24 @@ fn fs_main(@builtin(position) fragPos: vec4<f32>) -> @location(0) vec4<f32> {
                     let fc = fireColor(heatT, u.fireA.w);
                     // Flame self-emission.
                     var emission = fc * dFlame * u.fireA.x * 1.15;
-                    // Smoke lit by ambient + sun + nearby flame glow.
-                    let lit = smokeCol * (u.fireB.z + u.fireB.w * sunPhase * 1.6)
+                    // Smoke lit by ambient + sun (light-marched self-shadow)
+                    // + nearby flame glow.
+                    var sunTerm = u.fireB.w * sunPhase * 1.6;
+                    let shadowAmt = u.viewport.w;
+                    if (shadowAmt > 0.01 && dSmoke > 0.02) {
+                        var sh = 0.0;
+                        var sp = p + sunDir * 0.18;
+                        for (var j = 0; j < 4; j++) {
+                            if (any(sp < vec3<f32>(0.0)) || any(sp > vec3<f32>(domain))) { break; }
+                            let sf = textureSampleLevel(fieldsTex, clampSamp, sp / domain, 0.0);
+                            sh += max(sf.x - 0.05, 0.0) * 0.30;
+                            sp += sunDir * 0.28;
+                        }
+                        sunTerm *= mix(1.0, exp(-sh * 1.4), shadowAmt);
+                    }
+                    let lit = smokeCol * (u.fireB.z + sunTerm)
                         + fc * (u.fireB.y * clamp(tempF, 0.0, 1.0) * 0.85);
-                    emission += lit * dSmoke * 1.3;
+                    emission += lit * dSmoke * 1.05;
                     col += trans * emission * segLen * exp(-sigma * segLen * 0.5);
                     trans *= exp(-sigma * segLen);
                 }

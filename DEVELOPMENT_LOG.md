@@ -5,6 +5,38 @@ Newest first. Each entry: what changed, why, and how it was verified.
 
 ---
 
+## 2026-12-11 — Round 2: smoke self-shadow, flipbook export, v0.1.0 release build
+
+- **Smoke self-shadowing**: 4-step light march toward the sun direction
+  in the raymarcher, blended by new `Params.smoke_shadow` (0..1, serde
+  default 0.7 so older preset JSONs still load — covered by a unit
+  test). Packed into the previously unused `viewport.w` uniform slot.
+  Smoke emission factor 1.3 → 1.05 after review showed optically thick
+  columns blowing out to white.
+- **Flipbook export** (headless): `--flipbook [--flip-cols N] [--fps N]`
+  packs the sequence into `flipbook.png` (row-major tiles) +
+  `flipbook.json` metadata in the `--out` dir. In-memory cap 768 MiB
+  with a clear error. Verified: 16-frame 4×4 sheet @480×270.
+- **Preset tuning from visual review**: Bunsen/Torch/Chimney/Gas Flare
+  emitters widened (narrow discs ≲0.5 world pool on the floor — see
+  round-1 note 4), Chimney made warm+buoyant with darker smoke colour,
+  Volcano smoke reduced, default buoyancy 5.5 / burn rate 1.05 for
+  taller flames.
+- **Perf** (RTX 4080 SUPER, headless incl. readback+PNG): 30 frames
+  @1280×720 grid64/128 steps ≈1.0 s; Bonfire grid96/256 steps ≈1.2 s;
+  grid128/384 steps 10 frames ≈0.6 s. Windowed: 144 fps (vsync-capped),
+  sim CPU ≈0.6 ms/frame at 64³.
+- **Release build reviewed**: `cargo build --release` (11.4 MB exe),
+  packaged to `builds/spectrum-v0.1.0-windows-x64/` + zip +
+  SHA256SUMS. The packaged exe was run headless (snapshot) and
+  windowed (5 s smoke test, alive) — no bugs found in this pass beyond
+  the smoke-brightness tweak above. README images in `docs/images/`
+  are rendered by the packaged exe.
+- Push/release from the build sandbox was blocked by SSH credentials
+  (`Permission denied (publickey)`; `gh` unauthenticated). To publish:
+  `git push origin main`, `git tag v0.1.0 && git push origin v0.1.0` —
+  the tag triggers `release.yml` for Win/Linux/macOS binaries.
+
 ## 2026-12-11 — v0.1.0 baseline: GPU sim + raymarcher + UI + headless CLI
 
 **Shipped baseline (see ROADMAP.md for phase status).**

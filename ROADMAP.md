@@ -213,7 +213,7 @@ verified (command/output/perf). `[ ]` = planned, `[~]` = in progress.
       seamless blend later); frame counter + FPS/sim-ms readout
 - Exit: a preset reproduces its look from JSON alone after restart.
 
-### M4 - Export: PNG sequence + flipbook + headless CLI [partial: PNG sequence + headless done; flipbook pending]
+### M4 - Export: PNG sequence + flipbook + headless CLI [done: PNG sequence + flipbook + headless]
 
 - [ ] Offscreen render at chosen res/frames; PNG sequence writer (via
       `image` crate), deterministic frame naming, alpha preserved

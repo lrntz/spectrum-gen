@@ -664,6 +664,13 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, perf: &PerfInfo) -> UiActio
                             );
                             slider_f32(
                                 ui,
+                                "Self-shadow",
+                                &mut state.params.smoke_shadow,
+                                (0.0, 1.0),
+                                "",
+                            );
+                            slider_f32(
+                                ui,
                                 "Detail erosion",
                                 &mut state.params.detail,
                                 (0.0, 1.0),

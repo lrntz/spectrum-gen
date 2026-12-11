@@ -45,6 +45,9 @@ struct Cli {
     time_scale: Option<f32>,
     dump_preset: Option<String>,
     dump_out: Option<PathBuf>,
+    flipbook: bool,
+    flip_cols: Option<u32>,
+    fps: f32,
 }
 
 impl Default for Cli {
@@ -66,6 +69,9 @@ impl Default for Cli {
             time_scale: None,
             dump_preset: None,
             dump_out: None,
+            flipbook: false,
+            flip_cols: None,
+            fps: 24.0,
         }
     }
 }
@@ -97,6 +103,10 @@ OPTIONS:
   --time-scale <F>                 Simulation time scale
   --dump-preset <NAME>             Write a preset as JSON and exit
   --dump-out <FILE>                Output file for --dump-preset
+  --flipbook                       Also pack the sequence into flipbook.png
+                                   (+ flipbook.json metadata) in --out dir
+  --flip-cols <N>                  Flipbook columns (default: ceil(sqrt(frames)))
+  --fps <N>                        FPS recorded in flipbook metadata (default 24)
   -h, --help                       Show this help
 ";
 
@@ -179,6 +189,19 @@ fn parse_cli() -> Result<Cli, String> {
             }
             "--dump-preset" => cli.dump_preset = Some(next_val(&args, &mut i, a)?),
             "--dump-out" => cli.dump_out = Some(PathBuf::from(next_val(&args, &mut i, a)?)),
+            "--flipbook" => cli.flipbook = true,
+            "--flip-cols" => {
+                cli.flip_cols = Some(
+                    next_val(&args, &mut i, a)?
+                        .parse()
+                        .map_err(|_| "bad --flip-cols".to_string())?,
+                )
+            }
+            "--fps" => {
+                cli.fps = next_val(&args, &mut i, a)?
+                    .parse()
+                    .map_err(|_| "bad --fps".to_string())?
+            }
             other => {
                 if other.starts_with("--") {
                     return Err(format!("unknown option: {other}\n\n{HELP}"));
@@ -387,6 +410,15 @@ fn run_headless(cli: Cli) -> Result<(), String> {
     }
 
     std::fs::create_dir_all(&cli.out).map_err(|e| e.to_string())?;
+    // Flipbook mode keeps frames in memory to tile them at the end.
+    let flip_bytes = cli.frames as u64 * width as u64 * height as u64 * 4;
+    if cli.flipbook && flip_bytes > 768 * 1024 * 1024 {
+        return Err(format!(
+            "flipbook would need {} MiB in memory; render fewer/smaller frames or drop --flipbook",
+            flip_bytes / (1024 * 1024)
+        ));
+    }
+    let mut flip_frames: Vec<Vec<u8>> = Vec::new();
     for f in 0..cli.frames {
         let mut encoder = engine
             .device
@@ -405,8 +437,12 @@ fn run_headless(cli: Cli) -> Result<(), String> {
         let rgba = engine
             .readback_rgba(&offscreen, width, height)
             .ok_or("readback failed")?;
-        let path = cli.out.join(format!("frame_{f:04}.png"));
-        save_png(&path, &rgba, width, height)?;
+        if cli.flipbook {
+            flip_frames.push(rgba);
+        } else {
+            let path = cli.out.join(format!("frame_{f:04}.png"));
+            save_png(&path, &rgba, width, height)?;
+        }
         if f % 20 == 0 || f + 1 == cli.frames {
             eprintln!(
                 "frame {}/{} ({:.1}s elapsed)",
@@ -416,6 +452,50 @@ fn run_headless(cli: Cli) -> Result<(), String> {
             );
         }
         engine.step(&par, dt);
+    }
+    if cli.flipbook {
+        let cols = cli
+            .flip_cols
+            .unwrap_or_else(|| (cli.frames as f32).sqrt().ceil() as u32)
+            .max(1);
+        let rows = cli.frames.div_ceil(cols).max(1);
+        let total_w = cols * width;
+        let total_h = rows * height;
+        let mut sheet = vec![0u8; total_w as usize * total_h as usize * 4];
+        for (i, frame) in flip_frames.iter().enumerate() {
+            let cx = (i as u32 % cols) * width;
+            let cy = (i as u32 / cols) * height;
+            for y in 0..height as usize {
+                let src = y * width as usize * 4;
+                let dst = ((cy as usize + y) * total_w as usize + cx as usize) * 4;
+                sheet[dst..dst + width as usize * 4]
+                    .copy_from_slice(&frame[src..src + width as usize * 4]);
+            }
+        }
+        let sheet_path = cli.out.join("flipbook.png");
+        save_png(&sheet_path, &sheet, total_w, total_h)?;
+        let meta = serde_json::json!({
+            "cols": cols,
+            "rows": rows,
+            "frames": cli.frames,
+            "frame_width": width,
+            "frame_height": height,
+            "fps": cli.fps,
+            "preset": preset_name,
+            "layout": "row-major, first frame top-left",
+        });
+        let meta_path = cli.out.join("flipbook.json");
+        std::fs::write(
+            &meta_path,
+            serde_json::to_string_pretty(&meta).unwrap_or_default(),
+        )
+        .map_err(|e| e.to_string())?;
+        eprintln!(
+            "flipbook saved: {} ({}x{} sheet)",
+            sheet_path.display(),
+            total_w,
+            total_h
+        );
     }
     eprintln!(
         "sequence done: {} frames in {:.1}s",
@@ -1028,10 +1108,18 @@ fn main() {
     if let Some(name) = &cli.dump_preset {
         let user = params::load_user_presets(&params::preset_search_dirs());
         let (par, label) = load_preset_params(Some(name), &user);
-        let out = cli.dump_out.clone().unwrap_or_else(|| PathBuf::from("presets").join(format!("{}.json", label.replace(' ', "_"))));
-        let preset = Preset { name: label.clone(), description: format!("Dumped preset: {label}"), params: par };
+        let out = cli.dump_out.clone().unwrap_or_else(|| {
+            PathBuf::from("presets").join(format!("{}.json", label.replace(' ', "_")))
+        });
+        let preset = Preset {
+            name: label.clone(),
+            description: format!("Dumped preset: {label}"),
+            params: par,
+        };
         let text = serde_json::to_string_pretty(&preset).unwrap_or_default();
-        match std::fs::create_dir_all(out.parent().unwrap_or(Path::new("."))).and_then(|()| std::fs::write(&out, text)) {
+        match std::fs::create_dir_all(out.parent().unwrap_or(Path::new(".")))
+            .and_then(|()| std::fs::write(&out, text))
+        {
             Ok(()) => {
                 println!("preset '{label}' written to {}", out.display());
                 return;
