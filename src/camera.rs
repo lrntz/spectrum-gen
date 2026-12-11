@@ -66,11 +66,12 @@ impl CameraRig {
     }
 
     pub fn orbit(&mut self, dx: f32, dy: f32) {
-        // Horizontal: grab-style — drag right rotates the view right
-        // (camera orbits left around the target).  Vertical keeps the
-        // camera-centric pitch: drag down orbits the camera downward.
+        // Grab-style on both axes: drag right rotates the view right
+        // (camera orbits left around the target) and drag down rotates
+        // the view down (camera orbits up, pitch increases); dragging
+        // up/left reverses.  Pan (below) is unaffected.
         self.goal.yaw -= dx * 0.005;
-        self.goal.pitch -= dy * 0.005;
+        self.goal.pitch += dy * 0.005;
     }
 
     pub fn pan(&mut self, dx: f32, dy: f32) {
@@ -184,4 +185,26 @@ pub fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
 pub fn norm(a: [f32; 3]) -> [f32; 3] {
     let l = (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt().max(1e-9);
     [a[0] / l, a[1] / l, a[2] / l]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn orbit_vertical_drag_down_raises_pitch() {
+        // Inverted (grab-style) vertical orbit: drag down (dy > 0)
+        // increases pitch so the camera orbits up; drag up reverses.
+        let mut rig = CameraRig::new();
+        let (yaw0, pitch0) = (rig.goal.yaw, rig.goal.pitch);
+        rig.orbit(0.0, 70.0);
+        assert!((rig.goal.pitch - (pitch0 + 0.35)).abs() < 1e-6);
+        assert!((rig.goal.yaw - yaw0).abs() < 1e-6);
+        rig.orbit(0.0, -70.0);
+        assert!((rig.goal.pitch - pitch0).abs() < 1e-6);
+        // Horizontal convention unchanged: drag right decreases yaw.
+        rig.orbit(70.0, 0.0);
+        assert!((rig.goal.yaw - (yaw0 - 0.35)).abs() < 1e-6);
+        assert!((rig.goal.pitch - pitch0).abs() < 1e-6);
+    }
 }
