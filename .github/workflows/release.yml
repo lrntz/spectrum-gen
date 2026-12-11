@@ -1,0 +1,158 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: package (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            platform_name: windows-x86_64
+            binary_name: spectrum.exe
+            binary_path: ./target/release/spectrum.exe
+            archive_ext: zip
+          - os: ubuntu-latest
+            platform_name: linux-x86_64
+            binary_name: spectrum
+            binary_path: ./target/release/spectrum
+            archive_ext: tar.gz
+          # macos-latest is currently Apple Silicon (arm64).
+          # Universal (arm64 + x86_64) binaries: see docs/PACKAGING.md (TODO).
+          - os: macos-latest
+            platform_name: macos-arm64
+            binary_name: spectrum
+            binary_path: ./target/release/spectrum
+            archive_ext: tar.gz
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install Linux dependencies (winit / wgpu / Vulkan)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential pkg-config \
+            libwayland-dev libwayland-cursor0 libwayland-egl1-mesa \
+            libxkbcommon-dev \
+            libx11-dev libxcb1-dev libxcb-randr0-dev libxcb-ewmh-dev libxcb-shm0-dev \
+            libx11-xcb-dev libxcursor-dev libxi-dev libxrandr-dev libxrender-dev \
+            libxext-dev libxfixes-dev libxinerama-dev \
+            libgl1-mesa-dev libglu1-mesa-dev libegl1-mesa-dev \
+            libvulkan-dev vulkan-tools libvulkan1 mesa-vulkan-drivers \
+            libudev-dev
+
+      - name: Build (release)
+        run: cargo build --release
+
+      - name: Determine version
+        id: version
+        shell: bash
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            echo "version=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          else
+            echo "version=dev-${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+          fi
+
+      # Stage a portable bundle:
+      #   spectrum-<version>-<platform>/
+      #     spectrum[.exe]
+      #     presets/          (if present in the repo)
+      #     README.md         (if present in the repo)
+      - name: Stage package contents
+        shell: bash
+        env:
+          PACKAGE_NAME: spectrum-${{ steps.version.outputs.version }}-${{ matrix.platform_name }}
+        run: |
+          mkdir -p "dist/${PACKAGE_NAME}"
+          cp "${{ matrix.binary_path }}" "dist/${PACKAGE_NAME}/${{ matrix.binary_name }}"
+          if [ -d presets ]; then
+            cp -r presets "dist/${PACKAGE_NAME}/"
+          else
+            echo "No presets/ directory found; packaging binary only." >&2
+            mkdir -p "dist/${PACKAGE_NAME}/presets"
+          fi
+          for f in README.md README.txt README; do
+            if [ -f "$f" ]; then cp "$f" "dist/${PACKAGE_NAME}/"; break; fi
+          done
+          ls -la "dist/${PACKAGE_NAME}"
+
+      - name: Create zip (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          PACKAGE_NAME: spectrum-${{ steps.version.outputs.version }}-${{ matrix.platform_name }}
+        run: Compress-Archive -Path "dist/$env:PACKAGE_NAME" -DestinationPath "dist/$env:PACKAGE_NAME.zip"
+
+      - name: Create tar.gz (Linux / macOS)
+        if: runner.os != 'Windows'
+        shell: bash
+        env:
+          PACKAGE_NAME: spectrum-${{ steps.version.outputs.version }}-${{ matrix.platform_name }}
+        run: tar -czf "dist/${PACKAGE_NAME}.tar.gz" -C dist "${PACKAGE_NAME}"
+
+      - name: Upload package artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: spectrum-${{ steps.version.outputs.version }}-${{ matrix.platform_name }}
+          path: dist/spectrum-${{ steps.version.outputs.version }}-${{ matrix.platform_name }}.${{ matrix.archive_ext }}
+          if-no-files-found: error
+          retention-days: 30
+
+  publish:
+    name: publish GitHub Release
+    needs: build
+    # Only real tag pushes publish a Release. workflow_dispatch runs build
+    # packages only; download them from the run's artifacts instead.
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download all packages
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256 checksums
+        shell: bash
+        run: |
+          cd dist
+          sha256sum spectrum-*.zip spectrum-*.tar.gz > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create GitHub Release and upload assets
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: Spectrum ${{ github.ref_name }}
+          draft: false
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          generate_release_notes: true
+          files: |
+            dist/spectrum-*.zip
+            dist/spectrum-*.tar.gz
+            dist/SHA256SUMS.txt

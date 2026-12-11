@@ -1,0 +1,44 @@
+// Semi-Lagrangian advection (backtrace + trilinear sample).
+//  advectVel:    velocity advects itself.
+//  advectScalars: smoke/fuel/temperature advect with `velIn` (the *new*
+//                 velocity), then burn coupling + decay are applied.
+
+@compute @workgroup_size(4, 4, 4)
+fn advectVel(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (!inGrid(gid)) { return; }
+    let wp = worldCenter(gid);
+    let velC = loadVel(gid).xyz;
+    let back = wp - velC * dt();
+    let v = sampleVel(back).xyz;
+    textureStore(velOut, gid, vec4<f32>(v, 0.0));
+}
+
+@compute @workgroup_size(4, 4, 4)
+fn advectScalars(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (!inGrid(gid)) { return; }
+    let wp = worldCenter(gid);
+    let velC = sampleVel(wp).xyz;
+    let back = wp - velC * dt();
+    var s = sampleScal(back);
+    let dti = dt();
+
+    var smoke = s.x;
+    var fuel = s.y;
+    var temp = s.z;
+
+    // Combustion: fuel burns in proportion to temperature, releasing
+    // heat and producing smoke.
+    let burnAmt = u.burn.x * dti * fuel * clamp(temp, 0.0, 1.0);
+    fuel = max(fuel - burnAmt, 0.0);
+    temp += u.burn.y * burnAmt;
+    smoke += u.burn.z * burnAmt;
+
+    // Decay / cooling (exponential).
+    smoke *= exp(-u.decay.x * dti);
+    fuel *= exp(-u.decay.y * dti);
+    temp *= exp(-u.decay.z * dti);
+
+    smoke = max(smoke, 0.0);
+    temp = clamp(temp, 0.0, 2.0);
+    textureStore(scalOut, gid, vec4<f32>(smoke, fuel, temp, 0.0));
+}

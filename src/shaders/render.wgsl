@@ -1,0 +1,261 @@
+// Raymarched volumetrics: front-to-back transmission through the smoke/
+// fuel/temperature fields, blackbody-style fire ramp, noise-eroded smoke lit
+// by flame glow + a fixed directional light, studio floor, bounds helper.
+//
+// Bindings: 0 uniform | 1 fields | 2 noise | 3 clamp sampler | 4 repeat sampler
+
+struct RenderU {
+    camPos: vec4<f32>,     // xyz eye, w tan(fov/2)
+    camFwd: vec4<f32>,     // xyz forward, w 1/aspect
+    camRight: vec4<f32>,   // xyz right, w domain size
+    camUp: vec4<f32>,      // xyz up, w sim time (s)
+    viewport: vec4<f32>,   // w, h, frame index, jitter seed
+    fireA: vec4<f32>,      // flame intensity, flame bias, flame threshold, palette
+    fireB: vec4<f32>,      // smoke density, smoke flame-light, ambient, sun
+    smokeCol: vec4<f32>,   // smoke rgb, detail erosion
+    detailBg: vec4<f32>,   // detail scale, exposure, showFloor, showBounds
+    bgColor: vec4<f32>,    // background rgb, raymarch steps
+}
+
+@group(0) @binding(0) var<uniform> u: RenderU;
+@group(0) @binding(1) var fieldsTex: texture_3d<f32>;
+@group(0) @binding(2) var noiseTex: texture_3d<f32>;
+@group(0) @binding(3) var clampSamp: sampler;
+@group(0) @binding(4) var repeatSamp: sampler;
+
+struct VsOut {
+    @builtin(position) pos: vec4<f32>,
+}
+
+@vertex
+fn vs_main(@builtin(vertex_index) vi: u32) -> VsOut {
+    var p = array<vec2<f32>, 3>(
+        vec2<f32>(-1.0, -1.0),
+        vec2<f32>(3.0, -1.0),
+        vec2<f32>(-1.0, 3.0),
+    );
+    var out: VsOut;
+    out.pos = vec4<f32>(p[vi], 0.0, 1.0);
+    return out;
+}
+
+fn hash2(p: vec2<f32>, seed: f32) -> f32 {
+    let h = fract(sin(dot(p + vec2<f32>(seed * 17.31, seed * 9.17), vec2<f32>(127.1, 311.7))) * 43758.5453);
+    return h;
+}
+
+// 3-octave detail noise from the tileable noise texture (different channels).
+fn detailNoise(uvw: vec3<f32>, scale: f32, t: f32) -> f32 {
+    let flow = vec3<f32>(0.0, -t * 0.035, 0.0);
+    let q = uvw * scale + flow;
+    let a = textureSampleLevel(noiseTex, repeatSamp, q, 0.0).x;
+    let b = textureSampleLevel(noiseTex, repeatSamp, q * 2.03 + vec3<f32>(0.37, 0.11, 0.53), 0.0).y;
+    let c = textureSampleLevel(noiseTex, repeatSamp, q * 4.07 + vec3<f32>(0.71, 0.29, 0.13), 0.0).z;
+    return clamp(a * 0.55 + b * 0.30 + c * 0.15, 0.0, 1.0);
+}
+
+fn rampStops(t: f32, c0: vec3<f32>, c1: vec3<f32>, c2: vec3<f32>, c3: vec3<f32>, c4: vec3<f32>) -> vec3<f32> {
+    var col = c0;
+    col = mix(col, c1, smoothstep(0.12, 0.38, t));
+    col = mix(col, c2, smoothstep(0.38, 0.62, t));
+    col = mix(col, c3, smoothstep(0.62, 0.84, t));
+    col = mix(col, c4, smoothstep(0.84, 1.0, t));
+    return col;
+}
+
+fn fireColor(tIn: f32, palette: f32) -> vec3<f32> {
+    let t = clamp(tIn, 0.0, 1.0);
+    if (palette < 0.5) {
+        // Inferno: deep red -> orange -> yellow-white.
+        return rampStops(t,
+            vec3<f32>(0.05, 0.0, 0.0),
+            vec3<f32>(0.55, 0.04, 0.0),
+            vec3<f32>(1.15, 0.30, 0.02),
+            vec3<f32>(1.30, 0.55, 0.08),
+            vec3<f32>(1.35, 0.85, 0.35));
+    } else if (palette < 1.5) {
+        // Ember: smouldering reds, faint hot tips.
+        return rampStops(t,
+            vec3<f32>(0.03, 0.0, 0.0),
+            vec3<f32>(0.38, 0.03, 0.0),
+            vec3<f32>(0.85, 0.16, 0.02),
+            vec3<f32>(1.05, 0.38, 0.08),
+            vec3<f32>(1.15, 0.68, 0.30));
+    } else if (palette < 2.5) {
+        // Blue gas: deep blue -> electric blue -> cyan-white.
+        return rampStops(t,
+            vec3<f32>(0.0, 0.0, 0.06),
+            vec3<f32>(0.02, 0.10, 0.75),
+            vec3<f32>(0.08, 0.45, 1.25),
+            vec3<f32>(0.35, 0.80, 1.35),
+            vec3<f32>(0.85, 1.05, 1.30));
+    }
+    // Toxic / chemical green.
+    return rampStops(t,
+        vec3<f32>(0.0, 0.04, 0.0),
+        vec3<f32>(0.05, 0.45, 0.05),
+        vec3<f32>(0.25, 1.05, 0.18),
+        vec3<f32>(0.62, 1.25, 0.35),
+        vec3<f32>(1.05, 1.30, 0.70));
+}
+
+fn hgPhase(cosT: f32, g: f32) -> f32 {
+    let g2 = g * g;
+    return (1.0 - g2) / pow(max(1.0 + g2 - 2.0 * g * cosT, 1e-4), 1.5) * 0.25;
+}
+
+fn backgroundColor(rd: vec3<f32>) -> vec3<f32> {
+    let bg = u.bgColor.rgb;
+    let top = bg * 2.4 + vec3<f32>(0.004, 0.008, 0.018);
+    var col = mix(bg * 0.55, top, smoothstep(-0.35, 0.75, rd.y));
+    // Camera below horizon: floor shading.
+    if (u.detailBg.z > 0.5 && rd.y < -1e-4) {
+        let tFloor = -u.camPos.y / rd.y;
+        if (tFloor > 0.0) {
+            let fp = u.camPos.xyz + rd * tFloor;
+            let fade = exp(-length(fp.xz - vec2<f32>(u.camRight.w * 0.5)) * 0.045);
+            // Soft studio grid with fwidth anti-aliasing.
+            let guv = fp.xz * 0.5;
+            let gd = abs(fract(guv - 0.5) - 0.5) / max(fwidth(guv), vec2<f32>(1e-4));
+            let gridLine = 1.0 - min(min(gd.x, gd.y), 1.0);
+            let floorCol = vec3<f32>(0.028, 0.032, 0.040) + vec3<f32>(0.05, 0.055, 0.065) * gridLine;
+            // Soft contact shadow under the domain footprint (sdf falloff).
+            let half = u.camRight.w * 0.5;
+            let q2 = abs(fp.xz - vec2<f32>(half)) - vec2<f32>(half);
+            let sdf = length(max(q2, vec2<f32>(0.0))) + min(max(q2.x, q2.y), 0.0);
+            let contact = 1.0 - smoothstep(0.0, 1.6, sdf);
+            col = mix(col, floorCol * fade + col * (1.0 - fade), 0.92);
+            col *= (1.0 - contact * 0.28 * fade);
+        }
+    }
+    return col;
+}
+
+fn boxIntersect(ro: vec3<f32>, rd: vec3<f32>, domain: f32) -> vec2<f32> {
+    let bMin = vec3<f32>(0.0);
+    let bMax = vec3<f32>(domain);
+    let inv = 1.0 / rd;
+    let t0s = (bMin - ro) * inv;
+    let t1s = (bMax - ro) * inv;
+    let tSmaller = min(t0s, t1s);
+    let tBigger = max(t0s, t1s);
+    let tNear = max(max(tSmaller.x, tSmaller.y), tSmaller.z);
+    let tFar = min(min(tBigger.x, tBigger.y), tBigger.z);
+    return vec2<f32>(tNear, tFar);
+}
+
+fn edgeGlow(uvw: vec3<f32>) -> f32 {
+    // Distance (in uvw space) to the nearest domain edge, from a point on a face.
+    let d = min(min(uvw.x, 1.0 - uvw.x), min(min(uvw.y, 1.0 - uvw.y), min(uvw.z, 1.0 - uvw.z)));
+    // Second-smallest distance => proximity to an edge/corner line.
+    let sorted = sort3(uvw);
+    _ = d;
+    return 1.0 - smoothstep(0.0, 0.012, sorted.y);
+}
+fn sort3(v: vec3<f32>) -> vec3<f32> {
+    var a = min(min(v.x, 1.0 - v.x), min(v.y, 1.0 - v.y));
+    a = min(a, 1.0 - v.z);
+    var b = max(max(uvwDist(v.x), uvwDist(v.y)), uvwDist(v.z));
+    // sorted.y equivalent: middle of the three axis distances
+    let dx = uvwDist(v.x); let dy = uvwDist(v.y); let dz = uvwDist(v.z);
+    let mn = min(dx, min(dy, dz));
+    let mx = max(dx, max(dy, dz));
+    let mid = dx + dy + dz - mn - mx;
+    _ = a; _ = b;
+    return vec3<f32>(mn, mid, mx);
+}
+fn uvwDist(x: f32) -> f32 { return min(x, 1.0 - x); }
+
+@fragment
+fn fs_main(@builtin(position) fragPos: vec4<f32>) -> @location(0) vec4<f32> {
+    let res = u.viewport.xy;
+    // Framebuffer y grows downwards; flip to get NDC y-up for the camera basis.
+    let ndc = vec2<f32>((fragPos.x / res.x) * 2.0 - 1.0, 1.0 - (fragPos.y / res.y) * 2.0);
+    let tanHalf = u.camPos.w;
+    let rd = normalize(u.camFwd.xyz
+        + u.camRight.xyz * ndc.x * tanHalf / u.camFwd.w
+        + u.camUp.xyz * ndc.y * tanHalf);
+    let ro = u.camPos.xyz;
+    let domain = u.camRight.w;
+    let time = u.camUp.w;
+
+    var col = vec3<f32>(0.0);
+    var trans = 1.0;
+
+    let hit = boxIntersect(ro, rd, domain);
+    var tNear = max(hit.x, 0.0);
+    let tFar = hit.y;
+    let steps = i32(u.bgColor.w + 0.5);
+    if (tFar > tNear && steps > 0) {
+        let segLen = (tFar - tNear) / f32(steps);
+        // Jittered march start kills banding.
+        let jit = hash2(fragPos.xy, u.viewport.z + u.viewport.w * 7.0);
+        var t = tNear + segLen * jit;
+        let sunDir = normalize(vec3<f32>(-0.45, 0.75, -0.40));
+        let sunPhase = hgPhase(dot(rd, sunDir), 0.35);
+        let smokeCol = u.smokeCol.rgb;
+        let detail = u.smokeCol.w;
+        let detailScale = u.detailBg.x;
+
+        for (var i = 0; i < steps; i++) {
+            if (trans < 0.02) { break; }
+            let p = ro + rd * t;
+            let uvw = p / domain;
+            let f = textureSampleLevel(fieldsTex, clampSamp, uvw, 0.0);
+            let smokeF = f.x;
+            let fuelF = f.y;
+            let tempF = f.z;
+            if (smokeF > 0.002 || fuelF > 0.002) {
+                let n = detailNoise(uvw, detailScale, time);
+                // Eroded smoke density.
+                let erode = detail * (1.0 - n) * (0.10 + 0.35 * clamp(smokeF, 0.0, 1.0));
+                let dSmoke = max(smokeF - erode, 0.0);
+                // Flame: fuel shaped by heat and noise.
+                let heat = clamp(tempF * 1.35, 0.0, 1.0);
+                var dFlame = fuelF * heat;
+                dFlame = max(dFlame - u.fireA.z * (0.35 + 0.65 * (1.0 - n)) * 0.6, 0.0) * 1.6;
+
+                let sigma = dSmoke * u.fireB.x * 1.7 + dFlame * 2.6;
+                if (sigma > 0.001) {
+                    // Colour by heat *and* remaining fuel: white-hot core at
+                    // the base cooling to deep red at the fuel-starved tip.
+                    let heatT = clamp((tempF * 0.55 + u.fireA.y) * clamp(fuelF * 1.3, 0.0, 1.0), 0.0, 1.0);
+                    let fc = fireColor(heatT, u.fireA.w);
+                    // Flame self-emission.
+                    var emission = fc * dFlame * u.fireA.x * 1.15;
+                    // Smoke lit by ambient + sun + nearby flame glow.
+                    let lit = smokeCol * (u.fireB.z + u.fireB.w * sunPhase * 1.6)
+                        + fc * (u.fireB.y * clamp(tempF, 0.0, 1.0) * 0.85);
+                    emission += lit * dSmoke * 1.3;
+                    col += trans * emission * segLen * exp(-sigma * segLen * 0.5);
+                    trans *= exp(-sigma * segLen);
+                }
+            }
+            t += segLen;
+        }
+    }
+
+    var out = backgroundColor(rd);
+    out = col + trans * out;
+
+    // Bounds helper: brighten pixels whose ray enters/exits near an edge.
+    if (u.detailBg.w > 0.5 && tFar > 0.0) {
+        let eIn = clamp((ro + rd * max(hit.x, 0.0)) / domain, vec3<f32>(0.0), vec3<f32>(1.0));
+        let eOut = clamp((ro + rd * tFar) / domain, vec3<f32>(0.0), vec3<f32>(1.0));
+        let g = max(edgeGlow(eIn), edgeGlow(eOut));
+        out += vec3<f32>(0.10, 0.35, 0.55) * g * 0.7 * trans;
+    }
+
+    // Exposure + ACES-ish filmic tonemap + gentle vignette.
+    out *= u.detailBg.y;
+    let uv = fragPos.xy / res;
+    let vig = 1.0 - 0.28 * pow(length(uv - vec2<f32>(0.5)) * 1.35, 2.2);
+    out *= max(vig, 0.55);
+    let a = 2.51;
+    let b = 0.03;
+    let c = 2.43;
+    let d = 0.59;
+    let e = 0.14;
+    out = clamp((out * (a * out + b)) / (out * (c * out + d) + e), vec3<f32>(0.0), vec3<f32>(1.0));
+    return vec4<f32>(out, 1.0);
+}

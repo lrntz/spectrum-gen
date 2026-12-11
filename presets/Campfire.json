@@ -1,0 +1,83 @@
+{
+  "name": "Campfire",
+  "description": "Dumped preset: Campfire",
+  "params": {
+    "grid_res": 64,
+    "substeps": 2,
+    "time_scale": 1.0,
+    "buoyancy": 5.5,
+    "vorticity": 1.5,
+    "drag": 0.12,
+    "turbulence": 1.25,
+    "turbulence_scale": 3.0,
+    "turbulence_speed": 0.7,
+    "wind": [
+      0.0,
+      0.0,
+      0.0
+    ],
+    "pressure_iters": 20,
+    "smoke_dissipation": 0.13,
+    "fuel_dissipation": 0.12,
+    "temp_cooling": 1.25,
+    "burn_rate": 1.05,
+    "heat_release": 1.25,
+    "smoke_yield": 0.65,
+    "fire_palette": 0,
+    "flame_intensity": 2.6,
+    "flame_bias": 0.15,
+    "flame_threshold": 0.12,
+    "smoke_density": 0.95,
+    "smoke_color": [
+      0.36,
+      0.38,
+      0.43
+    ],
+    "smoke_flame_light": 0.7,
+    "ambient_light": 0.5,
+    "sun_light": 0.7,
+    "detail": 0.55,
+    "detail_scale": 4.0,
+    "raymarch_steps": 128,
+    "exposure": 1.05,
+    "resolution_scale": 1.0,
+    "background": [
+      0.012,
+      0.016,
+      0.026
+    ],
+    "show_floor": true,
+    "show_bounds": false,
+    "auto_quality": true,
+    "emitters": [
+      {
+        "enabled": true,
+        "position": [
+          4.0,
+          0.15,
+          4.0
+        ],
+        "radius": 1.0,
+        "rate": 1.0,
+        "fuel": 2.4,
+        "smoke": 1.05,
+        "temp": 1.0,
+        "swirl": 0.6
+      },
+      {
+        "enabled": true,
+        "position": [
+          3.1,
+          0.15,
+          4.4
+        ],
+        "radius": 0.45,
+        "rate": 0.5,
+        "fuel": 1.2,
+        "smoke": 0.5,
+        "temp": 0.85,
+        "swirl": 0.9
+      }
+    ]
+  }
+}

@@ -1,0 +1,905 @@
+//! egui interface: top bar, preset/transport panel (left), inspector
+//! (right), status bar (bottom) and the central viewport overlays.
+//!
+//! The UI is immediate-mode and stateless per frame except for `AppState`;
+//! actions the window loop must perform (reset, screenshot, sequence
+//! export) are returned in `UiActions`.
+
+use crate::params::{DOMAIN_SIZE, MAX_EMITTERS, Params, Preset};
+use egui::{Align, Color32, CornerRadius, Layout, RichText, ScrollArea, Slider, Vec2};
+
+pub const ACCENT: Color32 = Color32::from_rgb(0xFF, 0x7A, 0x29);
+pub const PANEL_BG: Color32 = Color32::from_rgb(0x12, 0x16, 0x1D);
+pub const PANEL_BG2: Color32 = Color32::from_rgb(0x17, 0x1C, 0x26);
+pub const TEXT_MAIN: Color32 = Color32::from_rgb(0xE6, 0xE9, 0xEF);
+pub const TEXT_MUTED: Color32 = Color32::from_rgb(0x8A, 0x93, 0xA3);
+
+#[derive(Default)]
+pub struct UiActions {
+    pub reset_sim: bool,
+    pub step_once: bool,
+    pub screenshot: bool,
+    pub export_sequence: bool,
+    pub frame_camera: bool,
+    pub save_preset: Option<String>,
+}
+
+pub struct PerfInfo {
+    pub fps: f32,
+    pub frame_ms: f32,
+    pub sim_cpu_ms: f32,
+    pub effective_steps: u32,
+    pub auto_quality_active: bool,
+    pub gpu_name: String,
+    pub grid_res: u32,
+    pub sim_time: f32,
+}
+
+pub struct AppState {
+    pub params: Params,
+    pub presets: Vec<Preset>,
+    pub active_preset: String,
+    pub playing: bool,
+    /// A preset was just applied; the sim must reset this frame.
+    pub pending_reset: bool,
+    /// Logical-pixel rect of the central viewport (from last egui frame).
+    pub viewport_rect: egui::Rect,
+    pub frame_times: Vec<f32>,
+    pub status: String,
+    pub sequence_frames: u32,
+    pub export_dir_name: String,
+    pub save_name: String,
+    // mouse orbit state (physical pixels)
+    pub cursor_phys: (f32, f32),
+    pub dragging: Option<DragKind>,
+    pub last_cursor: (f32, f32),
+    // one-shot action flags set by draw() and consumed by the window loop
+    pub want_reset: bool,
+    pub want_step: bool,
+    pub want_screenshot: bool,
+    pub want_export: bool,
+    pub want_frame_camera: bool,
+    pub want_save: Option<String>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum DragKind {
+    Orbit,
+    Pan,
+}
+
+pub fn apply_style(ctx: &egui::Context) {
+    let mut visuals = egui::Visuals::dark();
+    visuals.panel_fill = PANEL_BG;
+    visuals.window_fill = PANEL_BG2;
+    visuals.extreme_bg_color = Color32::from_rgb(0x0B, 0x0E, 0x14);
+    visuals.selection.bg_fill = ACCENT;
+    visuals.selection.stroke = egui::Stroke::new(1.0, TEXT_MAIN);
+    visuals.hyperlink_color = ACCENT;
+    visuals.widgets.noninteractive.bg_fill = PANEL_BG2;
+    visuals.widgets.noninteractive.weak_bg_fill = PANEL_BG2;
+    visuals.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0, TEXT_MUTED);
+    visuals.widgets.inactive.bg_fill = Color32::from_rgb(0x1E, 0x25, 0x33);
+    visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(0x1E, 0x25, 0x33);
+    visuals.widgets.inactive.fg_stroke = egui::Stroke::new(1.0, TEXT_MAIN);
+    visuals.widgets.hovered.bg_fill = Color32::from_rgb(0x2A, 0x33, 0x45);
+    visuals.widgets.hovered.fg_stroke = egui::Stroke::new(1.0, Color32::WHITE);
+    visuals.widgets.active.bg_fill = ACCENT;
+    visuals.widgets.active.fg_stroke = egui::Stroke::new(1.0, Color32::WHITE);
+    visuals.widgets.open.bg_fill = Color32::from_rgb(0x2A, 0x33, 0x45);
+    visuals.menu_corner_radius = CornerRadius::same(8);
+    visuals.window_corner_radius = CornerRadius::same(10);
+    ctx.set_visuals(visuals);
+
+    let mut style = (*ctx.style_of(egui::Theme::Dark)).clone();
+    style.spacing.item_spacing = Vec2::new(8.0, 6.0);
+    style.spacing.button_padding = Vec2::new(10.0, 5.0);
+    style.spacing.menu_width = 240.0;
+    style
+        .text_styles
+        .insert(egui::TextStyle::Heading, egui::FontId::proportional(20.0));
+    style
+        .text_styles
+        .insert(egui::TextStyle::Body, egui::FontId::proportional(14.0));
+    style
+        .text_styles
+        .insert(egui::TextStyle::Button, egui::FontId::proportional(13.5));
+    style
+        .text_styles
+        .insert(egui::TextStyle::Small, egui::FontId::proportional(11.5));
+    ctx.set_style_of(egui::Theme::Dark, std::sync::Arc::new(style));
+}
+
+impl AppState {
+    pub fn new(params: Params, presets: Vec<Preset>, active_preset: String) -> Self {
+        Self {
+            params,
+            presets,
+            active_preset,
+            playing: true,
+            pending_reset: false,
+            viewport_rect: egui::Rect::from_min_size(egui::pos2(0.0, 0.0), Vec2::new(800.0, 500.0)),
+            frame_times: Vec::with_capacity(180),
+            status: "Ready".to_string(),
+            sequence_frames: 120,
+            export_dir_name: "exports/sequence".to_string(),
+            save_name: "My Preset".to_string(),
+            cursor_phys: (0.0, 0.0),
+            dragging: None,
+            last_cursor: (0.0, 0.0),
+            want_reset: false,
+            want_step: false,
+            want_screenshot: false,
+            want_export: false,
+            want_frame_camera: false,
+            want_save: None,
+        }
+    }
+
+    pub fn apply_preset(&mut self, idx: usize) {
+        if let Some(p) = self.presets.get(idx) {
+            self.params = p.params.clone();
+            self.active_preset = p.name.clone();
+            self.pending_reset = true;
+            self.status = format!("Preset applied: {}", p.name);
+        }
+    }
+
+    pub fn push_frame_time(&mut self, dt: f32) {
+        self.frame_times.push(dt);
+        if self.frame_times.len() > 180 {
+            self.frame_times.remove(0);
+        }
+    }
+}
+
+#[allow(dead_code)]
+fn section(ui: &mut egui::Ui, title: &str, sub: &str, add: impl FnOnce(&mut egui::Ui)) {
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(title).strong().color(TEXT_MAIN).size(13.0));
+        ui.label(RichText::new(sub).color(TEXT_MUTED).size(11.0));
+    });
+    ui.add_space(2.0);
+    add(ui);
+    ui.add_space(6.0);
+    ui.separator();
+}
+
+fn slider_f32(ui: &mut egui::Ui, label: &str, value: &mut f32, range: (f32, f32), suffix: &str) {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(label).color(TEXT_MAIN).size(12.5));
+        let s = Slider::new(value, range.0..=range.1)
+            .show_value(true)
+            .suffix(suffix)
+            .text("")
+            .clamping(egui::SliderClamping::Always);
+        ui.add(s);
+    });
+}
+
+fn slider_u32(ui: &mut egui::Ui, label: &str, value: &mut u32, range: (u32, u32), suffix: &str) {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(label).color(TEXT_MAIN).size(12.5));
+        let s = Slider::new(value, range.0..=range.1)
+            .show_value(true)
+            .suffix(suffix)
+            .text("")
+            .clamping(egui::SliderClamping::Always);
+        ui.add(s);
+    });
+}
+
+fn color_row(ui: &mut egui::Ui, label: &str, value: &mut [f32; 3]) {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(label).color(TEXT_MAIN).size(12.5));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let mut rgb = [
+                (value[0].clamp(0.0, 1.0) * 255.0) as u8,
+                (value[1].clamp(0.0, 1.0) * 255.0) as u8,
+                (value[2].clamp(0.0, 1.0) * 255.0) as u8,
+            ];
+            if ui.color_edit_button_srgb(&mut rgb).changed() {
+                value[0] = rgb[0] as f32 / 255.0;
+                value[1] = rgb[1] as f32 / 255.0;
+                value[2] = rgb[2] as f32 / 255.0;
+            }
+        });
+    });
+}
+
+const PALETTES: [&str; 4] = ["Inferno", "Ember", "Blue Gas", "Toxic"];
+
+pub fn draw(ui: &mut egui::Ui, state: &mut AppState, perf: &PerfInfo) -> UiActions {
+    let mut actions = UiActions::default();
+    let ctx = ui.ctx().clone();
+
+    // Keyboard shortcuts (ignored while typing in a text field).
+    if !ctx.egui_wants_keyboard_input() {
+        ctx.input(|i| {
+            if i.key_pressed(egui::Key::Space) {
+                state.playing = !state.playing;
+            }
+            if i.key_pressed(egui::Key::R) {
+                actions.reset_sim = true;
+            }
+            if i.key_pressed(egui::Key::F) {
+                actions.frame_camera = true;
+            }
+            if i.key_pressed(egui::Key::S) {
+                actions.screenshot = true;
+            }
+        });
+    }
+
+    // ---------- top bar ----------
+    egui::Panel::top("topbar")
+        .frame(
+            egui::Frame::new()
+                .fill(PANEL_BG)
+                .inner_margin(egui::Margin::symmetric(14, 8)),
+        )
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("●").color(ACCENT).size(15.0));
+                ui.label(
+                    RichText::new("SPECTRUM")
+                        .strong()
+                        .color(TEXT_MAIN)
+                        .size(16.0),
+                );
+                ui.label(
+                    RichText::new("volumetric fire & smoke")
+                        .color(TEXT_MUTED)
+                        .size(12.0),
+                );
+                ui.add_space(18.0);
+                let play_label = if state.playing { "Pause" } else { "Play" };
+                if ui
+                    .button(RichText::new(play_label).color(if state.playing {
+                        TEXT_MUTED
+                    } else {
+                        TEXT_MAIN
+                    }))
+                    .clicked()
+                {
+                    state.playing = !state.playing;
+                }
+                if ui.button("Step").clicked() {
+                    actions.step_once = true;
+                }
+                if ui.button("Reset sim").clicked() {
+                    actions.reset_sim = true;
+                }
+                ui.add_space(14.0);
+                ui.label(
+                    RichText::new(format!("Preset: {}", state.active_preset))
+                        .color(TEXT_MAIN)
+                        .size(13.0),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let badge = if perf.auto_quality_active {
+                        format!("AUTO · {} steps", perf.effective_steps)
+                    } else {
+                        format!("{} steps", perf.effective_steps)
+                    };
+                    ui.label(RichText::new(badge).color(ACCENT).size(12.0).strong());
+                    ui.label(
+                        RichText::new(format!("{:.0} fps", perf.fps))
+                            .color(TEXT_MUTED)
+                            .size(12.0),
+                    );
+                });
+            });
+        });
+
+    // ---------- left panel: presets + transport + export ----------
+    egui::Panel::left("left")
+        .resizable(true)
+        .default_size(272.0)
+        .min_size(220.0)
+        .max_size(380.0)
+        .frame(
+            egui::Frame::new()
+                .fill(PANEL_BG)
+                .inner_margin(egui::Margin::symmetric(12, 10)),
+        )
+        .show(ui, |ui| {
+            ScrollArea::vertical()
+                .id_salt("left_scroll")
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new("PRESET LIBRARY")
+                            .color(TEXT_MUTED)
+                            .size(11.0)
+                            .strong(),
+                    );
+                    ui.add_space(6.0);
+                    let names: Vec<String> = state.presets.iter().map(|x| x.name.clone()).collect();
+                    let descs: Vec<String> = state
+                        .presets
+                        .iter()
+                        .map(|x| x.description.clone())
+                        .collect();
+                    for (i, name) in names.iter().enumerate() {
+                        let active = *name == state.active_preset;
+                        let fill = if active {
+                            Color32::from_rgb(0x3A, 0x24, 0x12)
+                        } else {
+                            PANEL_BG2
+                        };
+                        let btn = egui::Button::new(
+                            RichText::new(name.clone())
+                                .color(if active {
+                                    Color32::from_rgb(0xFF, 0xB0, 0x7A)
+                                } else {
+                                    TEXT_MAIN
+                                })
+                                .strong()
+                                .size(13.5),
+                        )
+                        .fill(fill)
+                        .corner_radius(CornerRadius::same(8));
+                        if ui.add_sized([ui.available_width(), 30.0], btn).clicked() {
+                            let desc = descs[i].clone();
+                            state.apply_preset(i);
+                            if !desc.is_empty() {
+                                state.status = format!("{} — {}", name, desc);
+                            }
+                        }
+                    }
+                    // Active preset description
+                    if let Some(pr) = state.presets.iter().find(|x| x.name == state.active_preset)
+                        && !pr.description.is_empty()
+                    {
+                        ui.add_space(4.0);
+                        ui.label(RichText::new(&pr.description).color(TEXT_MUTED).size(12.0));
+                    }
+
+                    ui.add_space(8.0);
+                    ui.separator();
+                    ui.label(
+                        RichText::new("TRANSPORT")
+                            .color(TEXT_MUTED)
+                            .size(11.0)
+                            .strong(),
+                    );
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        if ui
+                            .button(if state.playing { "Pause" } else { "Play" })
+                            .clicked()
+                        {
+                            state.playing = !state.playing;
+                        }
+                        if ui.button("Step frame").clicked() {
+                            actions.step_once = true;
+                        }
+                        if ui.button("Reset").clicked() {
+                            actions.reset_sim = true;
+                        }
+                    });
+                    slider_f32(
+                        ui,
+                        "Time scale",
+                        &mut state.params.time_scale,
+                        (0.0, 4.0),
+                        "×",
+                    );
+                    ui.label(
+                        RichText::new(format!(
+                            "Sim time: {:.1} s · grid {}³",
+                            perf.sim_time, perf.grid_res
+                        ))
+                        .color(TEXT_MUTED)
+                        .size(12.0),
+                    );
+
+                    ui.add_space(8.0);
+                    ui.separator();
+                    ui.label(
+                        RichText::new("EXPORT")
+                            .color(TEXT_MUTED)
+                            .size(11.0)
+                            .strong(),
+                    );
+                    ui.add_space(4.0);
+                    if ui
+                        .button(RichText::new("Save PNG snapshot  (S)").size(13.0))
+                        .clicked()
+                    {
+                        actions.screenshot = true;
+                    }
+                    slider_u32(
+                        ui,
+                        "Seq. frames",
+                        &mut state.sequence_frames,
+                        (1, 600),
+                        " fr",
+                    );
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Folder").color(TEXT_MAIN).size(12.5));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut state.export_dir_name)
+                                .desired_width(170.0),
+                        );
+                    });
+                    if ui
+                        .button(RichText::new("Render PNG sequence").size(13.0))
+                        .clicked()
+                    {
+                        actions.export_sequence = true;
+                    }
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut state.save_name).desired_width(150.0),
+                        );
+                        if ui.button("Save preset").clicked() {
+                            actions.save_preset = Some(state.save_name.clone());
+                        }
+                    });
+                    ui.label(
+                        RichText::new("Presets save to presets/ as JSON.")
+                            .color(TEXT_MUTED)
+                            .size(11.0),
+                    );
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(&state.status)
+                            .color(Color32::from_rgb(0x9F, 0xC8, 0x8F))
+                            .size(12.0),
+                    );
+                });
+        });
+
+    // ---------- right inspector ----------
+    egui::Panel::right("inspector")
+        .resizable(true)
+        .default_size(302.0)
+        .min_size(250.0)
+        .max_size(420.0)
+        .frame(
+            egui::Frame::new()
+                .fill(PANEL_BG)
+                .inner_margin(egui::Margin::symmetric(12, 10)),
+        )
+        .show(ui, |ui| {
+            ScrollArea::vertical()
+                .id_salt("right_scroll")
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new("INSPECTOR")
+                            .color(TEXT_MUTED)
+                            .size(11.0)
+                            .strong(),
+                    );
+
+                    egui::CollapsingHeader::new(
+                        RichText::new("Simulation").strong().color(TEXT_MAIN),
+                    )
+                    .default_open(true)
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Grid resolution").color(TEXT_MAIN).size(12.5));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                egui::ComboBox::from_id_salt("grid_res")
+                                    .selected_text(format!("{}³", state.params.grid_res))
+                                    .show_ui(ui, |ui| {
+                                        for r in [48u32, 64, 80, 96, 128] {
+                                            ui.selectable_value(
+                                                &mut state.params.grid_res,
+                                                r,
+                                                format!("{r}³"),
+                                            );
+                                        }
+                                    });
+                            });
+                        });
+                        ui.label(
+                            RichText::new("Changing resolution reallocates and resets the sim.")
+                                .color(TEXT_MUTED)
+                                .size(11.0),
+                        );
+                        slider_u32(
+                            ui,
+                            "Substeps / frame",
+                            &mut state.params.substeps,
+                            (1, 8),
+                            "",
+                        );
+                        slider_u32(
+                            ui,
+                            "Pressure iterations",
+                            &mut state.params.pressure_iters,
+                            (0, 60),
+                            "",
+                        );
+                        slider_f32(ui, "Buoyancy", &mut state.params.buoyancy, (0.0, 16.0), "");
+                        slider_f32(ui, "Vorticity", &mut state.params.vorticity, (0.0, 6.0), "");
+                        slider_f32(ui, "Drag", &mut state.params.drag, (0.0, 3.0), " /s");
+                        slider_f32(
+                            ui,
+                            "Turbulence",
+                            &mut state.params.turbulence,
+                            (0.0, 8.0),
+                            "",
+                        );
+                        slider_f32(
+                            ui,
+                            "Turbulence scale",
+                            &mut state.params.turbulence_scale,
+                            (0.2, 12.0),
+                            "",
+                        );
+                        slider_f32(
+                            ui,
+                            "Turbulence speed",
+                            &mut state.params.turbulence_speed,
+                            (0.0, 4.0),
+                            "",
+                        );
+                        slider_f32(ui, "Wind X", &mut state.params.wind[0], (-6.0, 6.0), "");
+                        slider_f32(ui, "Wind Y", &mut state.params.wind[1], (-6.0, 6.0), "");
+                        slider_f32(ui, "Wind Z", &mut state.params.wind[2], (-6.0, 6.0), "");
+                        slider_f32(
+                            ui,
+                            "Smoke dissip.",
+                            &mut state.params.smoke_dissipation,
+                            (0.0, 3.0),
+                            " /s",
+                        );
+                        slider_f32(
+                            ui,
+                            "Fuel dissipation",
+                            &mut state.params.fuel_dissipation,
+                            (0.0, 3.0),
+                            " /s",
+                        );
+                        slider_f32(
+                            ui,
+                            "Temp. cooling",
+                            &mut state.params.temp_cooling,
+                            (0.0, 6.0),
+                            " /s",
+                        );
+                    });
+
+                    egui::CollapsingHeader::new(RichText::new("Fire").strong().color(TEXT_MAIN))
+                        .default_open(true)
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("Palette").color(TEXT_MAIN).size(12.5));
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    egui::ComboBox::from_id_salt("palette")
+                                        .selected_text(
+                                            PALETTES[state.params.fire_palette.min(3) as usize],
+                                        )
+                                        .show_ui(ui, |ui| {
+                                            for (i, name) in PALETTES.iter().enumerate() {
+                                                ui.selectable_value(
+                                                    &mut state.params.fire_palette,
+                                                    i as u32,
+                                                    *name,
+                                                );
+                                            }
+                                        });
+                                });
+                            });
+                            slider_f32(
+                                ui,
+                                "Flame intensity",
+                                &mut state.params.flame_intensity,
+                                (0.0, 8.0),
+                                "",
+                            );
+                            slider_f32(
+                                ui,
+                                "Flame bias",
+                                &mut state.params.flame_bias,
+                                (-0.6, 0.9),
+                                "",
+                            );
+                            slider_f32(
+                                ui,
+                                "Flame threshold",
+                                &mut state.params.flame_threshold,
+                                (0.0, 0.9),
+                                "",
+                            );
+                            slider_f32(
+                                ui,
+                                "Burn rate",
+                                &mut state.params.burn_rate,
+                                (0.0, 6.0),
+                                " /s",
+                            );
+                            slider_f32(
+                                ui,
+                                "Heat release",
+                                &mut state.params.heat_release,
+                                (0.0, 8.0),
+                                "",
+                            );
+                            slider_f32(
+                                ui,
+                                "Smoke yield",
+                                &mut state.params.smoke_yield,
+                                (0.0, 3.0),
+                                "",
+                            );
+                        });
+
+                    egui::CollapsingHeader::new(RichText::new("Smoke").strong().color(TEXT_MAIN))
+                        .default_open(true)
+                        .show(ui, |ui| {
+                            slider_f32(
+                                ui,
+                                "Smoke density",
+                                &mut state.params.smoke_density,
+                                (0.0, 5.0),
+                                "",
+                            );
+                            color_row(ui, "Smoke colour", &mut state.params.smoke_color);
+                            slider_f32(
+                                ui,
+                                "Flame lights smoke",
+                                &mut state.params.smoke_flame_light,
+                                (0.0, 4.0),
+                                "",
+                            );
+                            slider_f32(
+                                ui,
+                                "Ambient light",
+                                &mut state.params.ambient_light,
+                                (0.0, 2.0),
+                                "",
+                            );
+                            slider_f32(
+                                ui,
+                                "Sun light",
+                                &mut state.params.sun_light,
+                                (0.0, 3.0),
+                                "",
+                            );
+                            slider_f32(
+                                ui,
+                                "Detail erosion",
+                                &mut state.params.detail,
+                                (0.0, 1.0),
+                                "",
+                            );
+                            slider_f32(
+                                ui,
+                                "Detail scale",
+                                &mut state.params.detail_scale,
+                                (0.5, 12.0),
+                                "",
+                            );
+                        });
+
+                    egui::CollapsingHeader::new(RichText::new("Render").strong().color(TEXT_MAIN))
+                        .default_open(true)
+                        .show(ui, |ui| {
+                            slider_u32(
+                                ui,
+                                "Raymarch steps",
+                                &mut state.params.raymarch_steps,
+                                (16, 384),
+                                "",
+                            );
+                            slider_f32(ui, "Exposure", &mut state.params.exposure, (0.05, 4.0), "");
+                            slider_f32(
+                                ui,
+                                "Resolution scale",
+                                &mut state.params.resolution_scale,
+                                (0.25, 1.5),
+                                "×",
+                            );
+                            color_row(ui, "Background", &mut state.params.background);
+                            ui.checkbox(
+                                &mut state.params.show_floor,
+                                RichText::new("Studio floor").color(TEXT_MAIN).size(12.5),
+                            );
+                            ui.checkbox(
+                                &mut state.params.show_bounds,
+                                RichText::new("Domain bounds").color(TEXT_MAIN).size(12.5),
+                            );
+                            ui.checkbox(
+                                &mut state.params.auto_quality,
+                                RichText::new("Auto quality (adaptive steps)")
+                                    .color(TEXT_MAIN)
+                                    .size(12.5),
+                            );
+                        });
+
+                    // Emitters (need &mut access to the vec; borrow carefully)
+                    let mut remove_idx: Option<usize> = None;
+                    egui::CollapsingHeader::new(
+                        RichText::new(format!("Emitters ({})", state.params.emitters.len()))
+                            .strong()
+                            .color(TEXT_MAIN),
+                    )
+                    .default_open(true)
+                    .show(ui, |ui| {
+                        let mut changed = false;
+                        for (i, e) in state.params.emitters.iter_mut().enumerate() {
+                            ui.group(|ui| {
+                                ui.horizontal(|ui| {
+                                    ui.checkbox(
+                                        &mut e.enabled,
+                                        RichText::new(format!("Emitter {}", i + 1))
+                                            .strong()
+                                            .color(TEXT_MAIN)
+                                            .size(12.5),
+                                    );
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if ui.small_button("Remove").clicked() {
+                                            remove_idx = Some(i);
+                                        }
+                                    });
+                                });
+                                slider_f32(
+                                    ui,
+                                    "Position X",
+                                    &mut e.position[0],
+                                    (0.0, DOMAIN_SIZE),
+                                    "",
+                                );
+                                slider_f32(
+                                    ui,
+                                    "Position Z",
+                                    &mut e.position[2],
+                                    (0.0, DOMAIN_SIZE),
+                                    "",
+                                );
+                                slider_f32(ui, "Base height Y", &mut e.position[1], (0.0, 2.0), "");
+                                slider_f32(ui, "Radius", &mut e.radius, (0.05, 3.5), "");
+                                slider_f32(ui, "Rate", &mut e.rate, (0.0, 5.0), "×");
+                                slider_f32(ui, "Fuel", &mut e.fuel, (0.0, 12.0), "");
+                                slider_f32(ui, "Smoke", &mut e.smoke, (0.0, 12.0), "");
+                                slider_f32(ui, "Temperature", &mut e.temp, (0.0, 2.0), "");
+                                slider_f32(ui, "Swirl", &mut e.swirl, (0.0, 8.0), "");
+                            });
+                            changed = true;
+                        }
+                        _ = changed;
+                        ui.horizontal(|ui| {
+                            if ui.button("Add emitter").clicked()
+                                && state.params.emitters.len() < MAX_EMITTERS
+                            {
+                                let c = DOMAIN_SIZE * 0.5;
+                                state.params.emitters.push(crate::params::Emitter::new(
+                                    [c + 1.0, 0.15, c - 0.7],
+                                    0.6,
+                                    1.0,
+                                    2.0,
+                                    1.0,
+                                    1.0,
+                                    0.6,
+                                ));
+                            }
+                            if ui.button("Centre all").clicked() {
+                                for e in &mut state.params.emitters {
+                                    e.position = [DOMAIN_SIZE * 0.5, 0.15, DOMAIN_SIZE * 0.5];
+                                }
+                            }
+                        });
+                    });
+                    if let Some(i) = remove_idx
+                        && state.params.emitters.len() > 1
+                        && i < state.params.emitters.len()
+                    {
+                        state.params.emitters.remove(i);
+                    }
+                });
+        });
+
+    // ---------- bottom status bar ----------
+    egui::Panel::bottom("statusbar")
+        .frame(
+            egui::Frame::new()
+                .fill(PANEL_BG)
+                .inner_margin(egui::Margin::symmetric(14, 6)),
+        )
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                // FPS graph
+                let (rect, _resp) =
+                    ui.allocate_exact_size(Vec2::new(150.0, 22.0), egui::Sense::hover());
+                let painter = ui.painter();
+                painter.rect_filled(
+                    rect,
+                    CornerRadius::same(4),
+                    Color32::from_rgb(0x0B, 0x0E, 0x14),
+                );
+                let n = state.frame_times.len();
+                if n > 1 {
+                    let mut pts = Vec::with_capacity(n);
+                    for (i, dt) in state.frame_times.iter().enumerate() {
+                        let x = rect.left() + rect.width() * (i as f32 / (n - 1) as f32);
+                        let y = rect.bottom() - (dt * 240.0).clamp(1.0, rect.height() - 2.0);
+                        pts.push(egui::pos2(x, y));
+                    }
+                    painter.add(egui::Shape::line(pts, egui::Stroke::new(1.5, ACCENT)));
+                    // 60fps guide line (16.7ms)
+                    let gy = rect.bottom() - (0.0167f32 * 240.0f32).clamp(1.0, rect.height() - 2.0);
+                    painter.line_segment(
+                        [egui::pos2(rect.left(), gy), egui::pos2(rect.right(), gy)],
+                        egui::Stroke::new(1.0, Color32::from_rgb(0x3A, 0x44, 0x55)),
+                    );
+                }
+                ui.label(
+                    RichText::new(format!("{:.0} fps · {:.1} ms", perf.fps, perf.frame_ms))
+                        .color(TEXT_MAIN)
+                        .size(12.0),
+                );
+                ui.label(
+                    RichText::new(format!("sim {:.1} ms cpu", perf.sim_cpu_ms))
+                        .color(TEXT_MUTED)
+                        .size(12.0),
+                );
+                ui.label(
+                    RichText::new(format!(
+                        "grid {}³ · {} steps",
+                        perf.grid_res, perf.effective_steps
+                    ))
+                    .color(TEXT_MUTED)
+                    .size(12.0),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(RichText::new(&perf.gpu_name).color(TEXT_MUTED).size(12.0));
+                });
+            });
+        });
+
+    // ---------- central viewport ----------
+    egui::CentralPanel::default()
+        // Transparent: the GPU volume render is blitted into this area
+        // underneath egui; an opaque fill here would cover it.
+        .frame(egui::Frame::new().fill(Color32::TRANSPARENT))
+        .show(ui, |ui| {
+            let rect = ui.max_rect();
+            state.viewport_rect = rect;
+            // Hint pill (bottom centre) + camera buttons (top left), painted
+            // as egui widgets in an overlay area without consuming the centre.
+            let painter = ui.painter_at(rect);
+            let hint = "Drag — orbit   ·   Right-drag / Shift-drag — pan   ·   Wheel — zoom   ·   Space — play/pause";
+            let hint_rect = egui::Rect::from_center_size(
+                egui::pos2(rect.center().x, rect.bottom() - 22.0),
+                Vec2::new(460.0, 24.0),
+            );
+            painter.rect_filled(hint_rect, CornerRadius::same(12), Color32::from_rgba_unmultiplied(10, 13, 20, 165));
+            painter.text(
+                hint_rect.center(),
+                Align2::CENTER_CENTER,
+                hint,
+                egui::FontId::proportional(11.5),
+                TEXT_MUTED,
+            );
+            if ui.put(egui::Rect::from_min_size(egui::pos2(rect.min.x + 10.0, rect.min.y + 10.0), Vec2::new(118.0, 28.0)), egui::Button::new("Reset camera")).clicked() {
+                actions.frame_camera = true;
+            }
+            if ui.put(egui::Rect::from_min_size(egui::pos2(rect.min.x + 136.0, rect.min.y + 10.0), Vec2::new(118.0, 28.0)), egui::Button::new("Frame domain")).clicked() {
+                actions.frame_camera = true;
+            }
+        });
+
+    if state.pending_reset {
+        state.pending_reset = false;
+        actions.reset_sim = true;
+    }
+    // Mirror one-shot actions onto AppState flags: the window loop consumes
+    // them after the egui run (the closure return value is discarded).
+    state.want_reset |= actions.reset_sim;
+    state.want_step |= actions.step_once;
+    state.want_screenshot |= actions.screenshot;
+    state.want_export |= actions.export_sequence;
+    state.want_frame_camera |= actions.frame_camera;
+    if actions.save_preset.is_some() {
+        state.want_save = actions.save_preset.clone();
+    }
+    actions
+}
+
+use egui::Align2;

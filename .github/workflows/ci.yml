@@ -1,0 +1,107 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: build (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            artifact_name: spectrum-windows-x86_64
+            binary_name: spectrum.exe
+            binary_path: ./target/release/spectrum.exe
+          - os: ubuntu-latest
+            artifact_name: spectrum-linux-x86_64
+            binary_name: spectrum
+            binary_path: ./target/release/spectrum
+          # macos-latest is currently Apple Silicon (arm64).
+          # A universal binary is a local/packaging TODO; see docs/PACKAGING.md.
+          - os: macos-latest
+            artifact_name: spectrum-macos-arm64
+            binary_name: spectrum
+            binary_path: ./target/release/spectrum
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable (rustfmt, clippy)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      # Equivalent manual form on a self-hosted/workstation machine:
+      #   rustup default stable
+      #   rustup component add rustfmt clippy
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install Linux dependencies (winit / wgpu / Vulkan)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential pkg-config \
+            libwayland-dev libwayland-cursor0 libwayland-egl1-mesa \
+            libxkbcommon-dev \
+            libx11-dev libxcb1-dev libxcb-randr0-dev libxcb-ewmh-dev libxcb-shm0-dev \
+            libx11-xcb-dev libxcursor-dev libxi-dev libxrandr-dev libxrender-dev \
+            libxext-dev libxfixes-dev libxinerama-dev \
+            libgl1-mesa-dev libglu1-mesa-dev libegl1-mesa-dev \
+            libvulkan-dev vulkan-tools libvulkan1 mesa-vulkan-drivers \
+            libudev-dev
+
+      # Formatting and linting only need to run once (Linux) to avoid
+      # spending time on all three runners and getting platform-only noise.
+      - name: Check formatting
+        if: runner.os == 'Linux'
+        run: cargo fmt --all -- --check
+
+      # NOTE: warnings are denied (-D warnings). If this makes CI red with
+      # legitimate lints in the app code, fix the lints rather than silently
+      # dropping the flag; loosen it locally only while iterating.
+      - name: Clippy (deny warnings)
+        if: runner.os == 'Linux'
+        run: cargo clippy --all-targets --all-features -- -D warnings
+
+      - name: Test
+        run: cargo test
+
+      - name: Build (release)
+        run: cargo build --release
+
+      - name: Upload binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact_name }}
+          path: ${{ matrix.binary_path }}
+          if-no-files-found: error
+          retention-days: 14
+
+      # Headless smoke test: best-effort only. GitHub-hosted Linux runners
+      # have no GPU/display, so this is skipped there for now (a future
+      # option is Mesa/Lavapipe software Vulkan on Linux). Windows and
+      # macOS hosted runners expose a GPU (D3D12/Metal), but wgpu adapter
+      # availability there is still not guaranteed -- hence continue-on-error.
+      # Flag names (--headless/--frames/--width/--height/--out) follow the
+      # planned CLI and may be adjusted in src/ later; keep this in sync.
+      - name: Headless smoke test (best-effort)
+        if: runner.os != 'Linux'
+        continue-on-error: true
+        shell: bash
+        run: ${{ matrix.binary_path }} --headless --frames 5 --width 640 --height 360 --out smoke

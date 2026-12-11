@@ -1,0 +1,34 @@
+[package]
+name = "spectrum"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+description = "Real-time GPU volumetric flames and smoke — stable-fluids simulation and raymarched rendering"
+license = "MIT"
+repository = "https://github.com/lrntz/spectrum-gen"
+
+[[bin]]
+name = "spectrum"
+path = "src/main.rs"
+
+[dependencies]
+# GPU compute/render — Vulkan (Win/Linux), Metal (macOS), DX12 (Win): one API, all cards.
+wgpu = { version = "30", default-features = false, features = ["vulkan", "metal", "dx12", "wgsl"] }
+winit = "0.30"
+egui = { version = "0.38", features = ["default_fonts", "monochrome_emoji_fonts"] }
+egui-wgpu = { version = "0.38", features = ["winit"] }
+egui-winit = "0.38"
+pollster = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# PNG encode/decode only — used for frame/sequence export.
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+
+[profile.dev]
+opt-level = 1

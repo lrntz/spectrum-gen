@@ -1,0 +1,1054 @@
+//! Spectrum — real-time GPU volumetric flames & smoke.
+//!
+//! Two modes:
+//!   * windowed (default): interactive egui app with live GPU simulation
+//!   * headless (`--headless`): renders a PNG sequence off-screen (ideal
+//!     for scripted renders and CI smoke tests)
+//!
+//! See `--help`.
+
+mod camera;
+mod engine;
+mod params;
+mod ui;
+
+use camera::CameraRig;
+use engine::Engine;
+use params::{DOMAIN_SIZE, Params, Preset};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use winit::application::ApplicationHandler;
+use winit::dpi::Size;
+use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, EventLoop};
+use winit::keyboard::ModifiersState;
+use winit::window::{Window, WindowId};
+
+// ---------------------------------------------------------------- CLI ----
+
+#[derive(Clone, Debug)]
+struct Cli {
+    headless: bool,
+    preset: Option<String>,
+    frames: u32,
+    warmup: u32,
+    width: u32,
+    height: u32,
+    out: PathBuf,
+    snapshot: Option<PathBuf>,
+    azimuth_deg: f32,
+    elevation_deg: f32,
+    distance: f32,
+    steps: Option<u32>,
+    grid: Option<u32>,
+    time_scale: Option<f32>,
+    dump_preset: Option<String>,
+    dump_out: Option<PathBuf>,
+}
+
+impl Default for Cli {
+    fn default() -> Self {
+        Self {
+            headless: false,
+            preset: None,
+            frames: 60,
+            warmup: 120,
+            width: 1280,
+            height: 720,
+            out: PathBuf::from("exports/sequence"),
+            snapshot: None,
+            azimuth_deg: 40.0,
+            elevation_deg: 18.0,
+            distance: DOMAIN_SIZE * 1.38,
+            steps: None,
+            grid: None,
+            time_scale: None,
+            dump_preset: None,
+            dump_out: None,
+        }
+    }
+}
+
+const HELP: &str = "\
+Spectrum — real-time GPU volumetrics (flames & smoke)
+
+USAGE:
+  spectrum [OPTIONS]
+
+  (no options)                     Launch the interactive windowed app.
+  --headless                       Render off-screen instead of opening a window.
+
+OPTIONS:
+  --headless                       Headless mode (required for --frames/--snapshot)
+  --preset <NAME|FILE.json>        Built-in preset name (Campfire, Bunsen Burner,
+                                   Torch, Bonfire, Chimney Smoke, Volcano Vent,
+                                   Gas Flare, Twin Jets) or a preset JSON file
+  --frames <N>                     PNG sequence length (default 60)
+  --warmup <N>                     Sim steps before first capture (default 120)
+  --width <N> --height <N>         Render size (default 1280x720)
+  --out <DIR>                      Sequence output directory (default exports/sequence)
+  --snapshot <FILE.png>            Save a single PNG after warmup
+  --azimuth <DEG>                  Camera azimuth (default 40)
+  --elevation <DEG>                Camera elevation (default 18)
+  --distance <F>                   Camera distance (default 14)
+  --steps <N>                      Raymarch steps override
+  --grid <N>                       Simulation grid resolution (48/64/96/128)
+  --time-scale <F>                 Simulation time scale
+  --dump-preset <NAME>             Write a preset as JSON and exit
+  --dump-out <FILE>                Output file for --dump-preset
+  -h, --help                       Show this help
+";
+
+fn parse_cli() -> Result<Cli, String> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut cli = Cli::default();
+    let mut i = 0;
+    let next_val = |args: &[String], i: &mut usize, flag: &str| -> Result<String, String> {
+        *i += 1;
+        args.get(*i)
+            .cloned()
+            .ok_or_else(|| format!("{flag} requires a value"))
+    };
+    while i < args.len() {
+        let a = args[i].as_str();
+        match a {
+            "-h" | "--help" => {
+                print!("{HELP}");
+                std::process::exit(0);
+            }
+            "--headless" => cli.headless = true,
+            "--preset" => cli.preset = Some(next_val(&args, &mut i, a)?),
+            "--frames" => {
+                cli.frames = next_val(&args, &mut i, a)?
+                    .parse()
+                    .map_err(|_| "bad --frames".to_string())?
+            }
+            "--warmup" => {
+                cli.warmup = next_val(&args, &mut i, a)?
+                    .parse()
+                    .map_err(|_| "bad --warmup".to_string())?
+            }
+            "--width" => {
+                cli.width = next_val(&args, &mut i, a)?
+                    .parse()
+                    .map_err(|_| "bad --width".to_string())?
+            }
+            "--height" => {
+                cli.height = next_val(&args, &mut i, a)?
+                    .parse()
+                    .map_err(|_| "bad --height".to_string())?
+            }
+            "--out" => cli.out = PathBuf::from(next_val(&args, &mut i, a)?),
+            "--snapshot" => cli.snapshot = Some(PathBuf::from(next_val(&args, &mut i, a)?)),
+            "--azimuth" => {
+                cli.azimuth_deg = next_val(&args, &mut i, a)?
+                    .parse()
+                    .map_err(|_| "bad --azimuth".to_string())?
+            }
+            "--elevation" => {
+                cli.elevation_deg = next_val(&args, &mut i, a)?
+                    .parse()
+                    .map_err(|_| "bad --elevation".to_string())?
+            }
+            "--distance" => {
+                cli.distance = next_val(&args, &mut i, a)?
+                    .parse()
+                    .map_err(|_| "bad --distance".to_string())?
+            }
+            "--steps" => {
+                cli.steps = Some(
+                    next_val(&args, &mut i, a)?
+                        .parse()
+                        .map_err(|_| "bad --steps".to_string())?,
+                )
+            }
+            "--grid" => {
+                cli.grid = Some(
+                    next_val(&args, &mut i, a)?
+                        .parse()
+                        .map_err(|_| "bad --grid".to_string())?,
+                )
+            }
+            "--time-scale" => {
+                cli.time_scale = Some(
+                    next_val(&args, &mut i, a)?
+                        .parse()
+                        .map_err(|_| "bad --time-scale".to_string())?,
+                )
+            }
+            "--dump-preset" => cli.dump_preset = Some(next_val(&args, &mut i, a)?),
+            "--dump-out" => cli.dump_out = Some(PathBuf::from(next_val(&args, &mut i, a)?)),
+            other => {
+                if other.starts_with("--") {
+                    return Err(format!("unknown option: {other}\n\n{HELP}"));
+                }
+                return Err(format!("unexpected argument: {other}\n\n{HELP}"));
+            }
+        }
+        i += 1;
+    }
+    if cli.snapshot.is_some() {
+        cli.headless = true;
+    }
+    Ok(cli)
+}
+
+/// Resolve a `--preset` value (name or JSON path) to params.
+fn load_preset_params(name: Option<&str>, user_presets: &[Preset]) -> (Params, String) {
+    let builtins = params::builtin_presets();
+    match name {
+        None => {
+            let p = builtins.into_iter().next().unwrap();
+            let label = p.name.clone();
+            (p.params, label)
+        }
+        Some(n) if n.to_lowercase().ends_with(".json") && Path::new(n).exists() => {
+            match std::fs::read_to_string(n).and_then(|t| Ok(Params::from_json(&t)?)) {
+                Ok(mut p) => {
+                    p.clamp();
+                    (p, n.to_string())
+                }
+                Err(e) => {
+                    eprintln!("warning: could not load preset file {n}: {e}; using Campfire");
+                    (Params::default(), "Campfire".into())
+                }
+            }
+        }
+        Some(n) => {
+            let lower = n.to_lowercase();
+            if let Some(p) = builtins
+                .iter()
+                .find(|p| p.name.to_lowercase() == lower || p.name.to_lowercase().contains(&lower))
+            {
+                return (p.params.clone(), p.name.clone());
+            }
+            if let Some(p) = user_presets.iter().find(|p| p.name.to_lowercase() == lower) {
+                return (p.params.clone(), p.name.clone());
+            }
+            eprintln!("warning: unknown preset '{n}', using Campfire");
+            let d = builtins.into_iter().next().unwrap();
+            let label = d.name.clone();
+            (d.params, label)
+        }
+    }
+}
+
+// ------------------------------------------------------------- GPU init ----
+
+async fn init_gpu(
+    surface: Option<&wgpu::Surface<'_>>,
+) -> Result<(wgpu::Instance, wgpu::Adapter, wgpu::Device, wgpu::Queue), String> {
+    let instance = wgpu::Instance::default();
+    let adapter = instance
+        .request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            compatible_surface: surface,
+            force_fallback_adapter: false,
+            apply_limit_buckets: false,
+        })
+        .await
+        .map_err(|e| {
+            format!("no GPU adapter found ({e}). Spectrum needs a Vulkan/Metal/DX12 GPU.")
+        })?;
+    let info = adapter.get_info();
+    eprintln!(
+        "GPU: {} ({:?}, backend {:?})",
+        info.name, info.device_type, info.backend
+    );
+    let (device, queue) = adapter
+        .request_device(&wgpu::DeviceDescriptor {
+            label: Some("spectrum device"),
+            required_features: wgpu::Features::default(),
+            required_limits: wgpu::Limits::default(),
+            ..Default::default()
+        })
+        .await
+        .map_err(|e| format!("failed to create GPU device: {e}"))?;
+    Ok((instance, adapter, device, queue))
+}
+
+fn camera_from_cli(cli: &Cli) -> CameraRig {
+    let mut rig = CameraRig::new();
+    rig.goal.yaw = cli.azimuth_deg.to_radians();
+    rig.goal.pitch = cli.elevation_deg.to_radians();
+    rig.goal.dist = cli.distance;
+    rig.snap();
+    rig
+}
+
+fn save_png(path: &Path, rgba: &[u8], width: u32, height: u32) -> Result<(), String> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let img: image::ImageBuffer<image::Rgba<u8>, _> =
+        image::ImageBuffer::from_raw(width, height, rgba)
+            .ok_or_else(|| "frame size mismatch".to_string())?;
+    img.save(path).map_err(|e| e.to_string())
+}
+
+fn stamp() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+// --------------------------------------------------------------- headless ----
+
+fn run_headless(cli: Cli) -> Result<(), String> {
+    let user = params::load_user_presets(&params::preset_search_dirs());
+    let (mut par, preset_name) = load_preset_params(cli.preset.as_deref(), &user);
+    if let Some(g) = cli.grid {
+        par.grid_res = g;
+    }
+    if let Some(ts) = cli.time_scale {
+        par.time_scale = ts;
+    }
+    par.clamp();
+
+    let (_instance, _adapter, device, queue) = pollster::block_on(init_gpu(None))?;
+    let info_name = "(headless)";
+    let _ = info_name;
+    let mut engine = Engine::new(device, queue, _adapter.get_info());
+    if engine.grid_res != par.grid_res {
+        engine.alloc_grid(par.grid_res);
+    }
+    engine.set_render_format(wgpu::TextureFormat::Rgba8UnormSrgb);
+
+    let width = cli.width.max(8);
+    let height = cli.height.max(8);
+    let offscreen = engine.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("headless render target"),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+            | wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let view = offscreen.create_view(&wgpu::TextureViewDescriptor::default());
+    let camera = camera_from_cli(&cli);
+    let dt = (1.0 / 60.0 * par.time_scale).max(1e-4);
+
+    eprintln!(
+        "preset '{preset_name}' grid {} warmup {} frames {} -> {}",
+        par.grid_res,
+        cli.warmup,
+        cli.frames,
+        cli.out.display()
+    );
+    let t0 = Instant::now();
+    for _ in 0..cli.warmup {
+        engine.step(&par, dt);
+    }
+    eprintln!(
+        "warmup done in {:.1}s (sim t={:.2}s)",
+        t0.elapsed().as_secs_f32(),
+        engine.sim_time
+    );
+    {
+        let (sm, fu, te, ve, nz, cy, ty, vy) = engine.field_stats();
+        eprintln!(
+            "fields after warmup: smoke max {sm:.3} fuel max {fu:.3} temp max {te:.3} |vel| max {ve:.2} vy max {vy:.2} nonzero {nz} smoke centroidY {cy:.2} topY {ty:.2}"
+        );
+    }
+
+    if let Some(snap) = &cli.snapshot {
+        let mut encoder = engine
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("headless render"),
+            });
+        engine.encode_volume(
+            &mut encoder,
+            &par,
+            &camera,
+            &view,
+            (width, height),
+            cli.steps,
+        );
+        engine.queue.submit([encoder.finish()]);
+        let rgba = engine
+            .readback_rgba(&offscreen, width, height)
+            .ok_or("readback failed")?;
+        save_png(snap, &rgba, width, height)?;
+        eprintln!("snapshot saved: {}", snap.display());
+        return Ok(());
+    }
+
+    std::fs::create_dir_all(&cli.out).map_err(|e| e.to_string())?;
+    for f in 0..cli.frames {
+        let mut encoder = engine
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("headless render"),
+            });
+        engine.encode_volume(
+            &mut encoder,
+            &par,
+            &camera,
+            &view,
+            (width, height),
+            cli.steps,
+        );
+        engine.queue.submit([encoder.finish()]);
+        let rgba = engine
+            .readback_rgba(&offscreen, width, height)
+            .ok_or("readback failed")?;
+        let path = cli.out.join(format!("frame_{f:04}.png"));
+        save_png(&path, &rgba, width, height)?;
+        if f % 20 == 0 || f + 1 == cli.frames {
+            eprintln!(
+                "frame {}/{} ({:.1}s elapsed)",
+                f + 1,
+                cli.frames,
+                t0.elapsed().as_secs_f32()
+            );
+        }
+        engine.step(&par, dt);
+    }
+    eprintln!(
+        "sequence done: {} frames in {:.1}s",
+        cli.frames,
+        t0.elapsed().as_secs_f32()
+    );
+    Ok(())
+}
+
+// --------------------------------------------------------------- windowed ----
+
+struct Runtime {
+    window: Arc<Window>,
+    surface: wgpu::Surface<'static>,
+    config: wgpu::SurfaceConfiguration,
+    engine: Engine,
+    egui_ctx: egui::Context,
+    egui_state: egui_winit::State,
+    egui_renderer: egui_wgpu::Renderer,
+    app: ui::AppState,
+    camera: CameraRig,
+    offscreen: Option<(wgpu::Texture, u32, u32)>,
+    last_instant: Instant,
+    fps_ema: f32,
+    frame_ms_ema: f32,
+    effective_steps: u32,
+    adapt_timer: f32,
+    export_remaining: u32,
+    export_dir: PathBuf,
+    export_counter: u32,
+    modifiers: ModifiersState,
+}
+
+impl Runtime {
+    fn create(window: Arc<Window>) -> Result<Self, String> {
+        let instance = wgpu::Instance::default();
+        let surface = instance
+            .create_surface(window.clone())
+            .map_err(|e| format!("create surface: {e}"))?;
+        let (_inst, adapter, device, queue) = pollster::block_on(async {
+            let adapter = instance
+                .request_adapter(&wgpu::RequestAdapterOptions {
+                    power_preference: wgpu::PowerPreference::HighPerformance,
+                    compatible_surface: Some(&surface),
+                    force_fallback_adapter: false,
+                    apply_limit_buckets: false,
+                })
+                .await
+                .map_err(|e| e.to_string())?;
+            let info = adapter.get_info();
+            let (device, queue) = adapter
+                .request_device(&wgpu::DeviceDescriptor {
+                    label: Some("spectrum device"),
+                    required_features: wgpu::Features::default(),
+                    required_limits: wgpu::Limits::default(),
+                    ..Default::default()
+                })
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok::<_, String>(((), adapter.clone(), device, queue)).map(|x| {
+                let _ = info;
+                (x.0, x.1, x.2, x.3)
+            })
+        })?;
+
+        let size = window.inner_size();
+        let caps = surface.get_capabilities(&adapter);
+        let format = caps
+            .formats
+            .iter()
+            .copied()
+            .find(|f| {
+                *f == wgpu::TextureFormat::Bgra8UnormSrgb
+                    || *f == wgpu::TextureFormat::Rgba8UnormSrgb
+            })
+            .or_else(|| caps.formats.first().copied())
+            .ok_or("surface has no formats")?;
+        let mut config = surface
+            .get_default_config(&adapter, size.width.max(1), size.height.max(1))
+            .ok_or("surface not supported by adapter")?;
+        config.format = format;
+        config.present_mode = wgpu::PresentMode::AutoVsync;
+        config.desired_maximum_frame_latency = 2;
+        surface.configure(&device, &config);
+
+        let gpu_name = adapter.get_info().name.clone();
+        let mut engine = Engine::new(device.clone(), queue.clone(), adapter.get_info());
+        engine.set_render_format(format);
+
+        let egui_ctx = egui::Context::default();
+        ui::apply_style(&egui_ctx);
+        let egui_state = egui_winit::State::new(
+            egui_ctx.clone(),
+            egui::ViewportId::ROOT,
+            &window,
+            Some(window.scale_factor() as f32),
+            None,
+            None,
+        );
+        let egui_renderer =
+            egui_wgpu::Renderer::new(&device, format, egui_wgpu::RendererOptions::default());
+
+        let mut presets = params::builtin_presets();
+        let user = params::load_user_presets(&params::preset_search_dirs());
+        presets.extend(user);
+        let first = presets.first().cloned();
+        let (initial_params, initial_name) = match &first {
+            Some(p) => (p.params.clone(), p.name.clone()),
+            None => (Params::default(), "Custom".into()),
+        };
+        if engine.grid_res != initial_params.grid_res {
+            engine.alloc_grid(initial_params.grid_res);
+        }
+        let mut app = ui::AppState::new(initial_params, presets, initial_name);
+        app.status = format!("GPU: {gpu_name}");
+
+        Ok(Self {
+            window,
+            surface,
+            config,
+            engine,
+            egui_ctx,
+            egui_state,
+            egui_renderer,
+            app,
+            camera: CameraRig::new(),
+            offscreen: None,
+            last_instant: Instant::now(),
+            fps_ema: 60.0,
+            frame_ms_ema: 16.6,
+            effective_steps: 128,
+            adapt_timer: 0.0,
+            export_remaining: 0,
+            export_dir: PathBuf::from("exports/sequence"),
+            export_counter: 0,
+            modifiers: ModifiersState::default(),
+        })
+    }
+
+    fn recreate_offscreen(&mut self, w: u32, h: u32) {
+        let texture = self.engine.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("volume offscreen"),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: self.config.format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        self.offscreen = Some((texture, w, h));
+    }
+
+    fn save_preset_json(&mut self, name: &str) {
+        let dir = PathBuf::from("presets");
+        if std::fs::create_dir_all(&dir).is_err() {
+            self.app.status = "Could not create presets/ folder".into();
+            return;
+        }
+        let safe: String = name
+            .chars()
+            .map(|c| {
+                if c.is_alphanumeric() || c == '-' || c == '_' || c == ' ' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let path = dir.join(format!("{}.json", safe.trim()));
+        let preset = Preset {
+            name: name.to_string(),
+            description: "User preset (saved from Spectrum)".into(),
+            params: self.app.params.clone(),
+        };
+        let text = serde_json::to_string_pretty(&preset).unwrap_or_default();
+        match std::fs::write(&path, text) {
+            Ok(()) => {
+                self.app.status = format!("Saved preset: {}", path.display());
+                self.app.presets.push(preset);
+            }
+            Err(e) => {
+                self.app.status = format!("Save failed: {e}");
+            }
+        }
+    }
+
+    fn capture_snapshot(&mut self) {
+        let Some((tex, w, h)) = &self.offscreen else {
+            return;
+        };
+        let (w, h) = (*w, *h);
+        if let Some(rgba) = self.engine.readback_rgba(tex, w, h) {
+            let path = PathBuf::from(format!("exports/snapshot_{}.png", stamp()));
+            match save_png(&path, &rgba, w, h) {
+                Ok(()) => self.app.status = format!("Snapshot saved: {}", path.display()),
+                Err(e) => self.app.status = format!("Snapshot failed: {e}"),
+            }
+        }
+    }
+
+    fn redraw(&mut self) {
+        let now = Instant::now();
+        let dt_raw = (now - self.last_instant).as_secs_f32();
+        self.last_instant = now;
+        let dt = dt_raw.clamp(0.0, 0.25);
+        self.fps_ema += ((1.0 / dt_raw.max(1e-4)) - self.fps_ema) * 0.08;
+        self.frame_ms_ema += (dt_raw * 1000.0 - self.frame_ms_ema) * 0.08;
+        self.app.push_frame_time(dt_raw);
+        self.camera.update(dt.max(1e-3));
+
+        // Grid reallocation when the inspector changed the resolution.
+        if self.app.params.grid_res != self.engine.grid_res {
+            let g = self.app.params.grid_res;
+            self.engine.alloc_grid(g);
+            self.app.status = format!("Grid reallocated to {g}³ and reset");
+        }
+
+        let sim_t0 = Instant::now();
+        let should_step = self.app.playing || self.export_remaining > 0;
+        if should_step {
+            let frame_dt = (dt * self.app.params.time_scale).clamp(0.0001, 0.066);
+            self.engine.step(&self.app.params, frame_dt);
+        }
+        let sim_cpu_ms = sim_t0.elapsed().as_secs_f32() * 1000.0;
+
+        // Adaptive quality: hold roughly 60fps by trading raymarch steps.
+        self.adapt_timer += dt;
+        if self.app.params.auto_quality && self.adapt_timer > 0.5 {
+            self.adapt_timer = 0.0;
+            if self.frame_ms_ema > 24.0 && self.effective_steps > 32 {
+                self.effective_steps = (self.effective_steps as f32 * 0.7) as u32;
+            } else if self.frame_ms_ema < 13.0
+                && self.effective_steps < self.app.params.raymarch_steps
+            {
+                self.effective_steps =
+                    (self.effective_steps + 12).min(self.app.params.raymarch_steps);
+            }
+        } else if !self.app.params.auto_quality {
+            self.effective_steps = self.app.params.raymarch_steps;
+        }
+        if self.effective_steps > self.app.params.raymarch_steps.max(16) {
+            self.effective_steps = self.app.params.raymarch_steps;
+        }
+
+        let size = self.window.inner_size();
+        if size.width == 0 || size.height == 0 {
+            return;
+        }
+
+        // --- egui frame (uses last frame's viewport rect for the 3D view) ---
+        let raw_input = self.egui_state.take_egui_input(&self.window);
+        let perf = ui::PerfInfo {
+            fps: self.fps_ema,
+            frame_ms: self.frame_ms_ema,
+            sim_cpu_ms,
+            effective_steps: self.effective_steps,
+            auto_quality_active: self.app.params.auto_quality
+                && self.effective_steps < self.app.params.raymarch_steps,
+            gpu_name: self.engine.adapter_info.name.clone(),
+            grid_res: self.engine.grid_res,
+            sim_time: self.engine.sim_time,
+        };
+        let (output, clipped, mut textures_delta) = {
+            let out = self.egui_ctx.run_ui(raw_input, |ui| {
+                ui::draw(ui, &mut self.app, &perf);
+            });
+            (out.platform_output, out.shapes, out.textures_delta)
+        };
+        self.egui_state.handle_platform_output(&self.window, output);
+        let ppp_now = self.window.scale_factor() as f32;
+        let clipped_primitives = self.egui_ctx.tessellate(clipped, ppp_now);
+
+        // Consume one-shot UI flags (reset/step/camera/save/export-request).
+        if self.app.want_reset || self.app.pending_reset {
+            self.engine.reset();
+            self.app.want_reset = false;
+            self.app.pending_reset = false;
+        }
+        if self.app.want_frame_camera {
+            self.camera.frame_domain();
+            self.app.want_frame_camera = false;
+        }
+        if self.app.want_step {
+            self.app.want_step = false;
+            let p = self.app.params.clone();
+            let sdt = (1.0 / 60.0 * p.time_scale).clamp(0.0001, 0.066);
+            self.engine.step(&p, sdt);
+        }
+        if let Some(name) = self.app.want_save.take() {
+            self.save_preset_json(&name);
+        }
+        if self.app.want_export {
+            self.app.want_export = false;
+            self.export_dir = PathBuf::from(&self.app.export_dir_name);
+            self.export_remaining = self.app.sequence_frames.max(1);
+            self.export_counter = 0;
+            self.app.playing = true;
+            self.app.status = format!(
+                "Exporting {} frames to {}…",
+                self.export_remaining,
+                self.export_dir.display()
+            );
+            let _ = std::fs::create_dir_all(&self.export_dir);
+        }
+
+        // Upload egui textures *before* acquiring the surface frame: if the
+        // surface is outdated and we return early, the font atlas delta
+        // would otherwise be lost forever (permanent tofu text).
+        for (id, delta) in textures_delta.set.drain() {
+            for d in &delta {
+                self.egui_renderer
+                    .update_texture(&self.engine.device, &self.engine.queue, id, d);
+            }
+        }
+
+        // --- surface frame ---
+        let frame = match self.surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(f) => f,
+            wgpu::CurrentSurfaceTexture::Suboptimal(f) => {
+                self.surface.configure(&self.engine.device, &self.config);
+                f
+            }
+            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
+                self.surface.configure(&self.engine.device, &self.config);
+                return;
+            }
+            _ => return,
+        };
+        let frame_view = frame
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+
+        // Viewport rect in physical pixels.
+        let ppp = self.window.scale_factor() as f32;
+        let vr = self.app.viewport_rect;
+        let vx = (vr.min.x * ppp).max(0.0);
+        let vy = (vr.min.y * ppp).max(0.0);
+        let vw = (vr.width() * ppp).max(1.0);
+        let vh = (vr.height() * ppp).max(1.0);
+        let scale = self.app.params.resolution_scale.clamp(0.25, 1.5);
+        let ow = ((vw * scale) as u32).max(1);
+        let oh = ((vh * scale) as u32).max(1);
+        let need_new = match &self.offscreen {
+            Some((_, w, h)) => *w != ow || *h != oh,
+            None => true,
+        };
+        if need_new {
+            self.recreate_offscreen(ow, oh);
+        }
+
+        let mut encoder =
+            self.engine
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("frame"),
+                });
+        if let Some((tex, w, h)) = &self.offscreen {
+            let (w, h) = (*w, *h);
+            let tex_view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+            self.engine.encode_volume(
+                &mut encoder,
+                &self.app.params.clone(),
+                &self.camera,
+                &tex_view,
+                (w, h),
+                Some(self.effective_steps),
+            );
+            self.engine.encode_blit(
+                &mut encoder,
+                &tex_view,
+                &frame_view,
+                self.config.format,
+                (size.width, size.height),
+                (vx, vy, vw, vh),
+            );
+        }
+
+        // egui paint on top.
+        let screen_desc = egui_wgpu::ScreenDescriptor {
+            size_in_pixels: [size.width, size.height],
+            pixels_per_point: ppp,
+        };
+        let user_cmds = self.egui_renderer.update_buffers(
+            &self.engine.device,
+            &self.engine.queue,
+            &mut encoder,
+            &clipped_primitives,
+            &screen_desc,
+        );
+        {
+            let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("egui"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &frame_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                    depth_slice: None,
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            self.egui_renderer.render(
+                &mut pass.forget_lifetime(),
+                &clipped_primitives,
+                &screen_desc,
+            );
+        }
+        for id in textures_delta.free.drain() {
+            self.egui_renderer.free_texture(&id);
+        }
+        self.engine
+            .queue
+            .submit(user_cmds.into_iter().chain([encoder.finish()]));
+        self.engine.queue.present(frame);
+
+        // Sequence export / screenshot capture (after submit; queue
+        // ordering keeps the copies after this frame's render).
+        if self.app.want_screenshot {
+            self.app.want_screenshot = false;
+            self.capture_snapshot();
+        }
+        if self.export_remaining > 0 {
+            self.capture_sequence_frame();
+        }
+        self.window.request_redraw();
+    }
+
+    fn capture_sequence_frame(&mut self) {
+        if self.export_remaining == 0 {
+            return;
+        }
+        let Some((tex, w, h)) = &self.offscreen else {
+            return;
+        };
+        let (w, h) = (*w, *h);
+        let _ = std::fs::create_dir_all(&self.export_dir);
+        if let Some(rgba) = self.engine.readback_rgba(tex, w, h) {
+            let path = self
+                .export_dir
+                .join(format!("frame_{:04}.png", self.export_counter));
+            if save_png(&path, &rgba, w, h).is_ok() {
+                self.export_counter += 1;
+                self.export_remaining -= 1;
+                if self.export_remaining == 0 {
+                    self.app.status = format!("Sequence exported to {}", self.export_dir.display());
+                } else {
+                    self.app.status = format!("Exporting… {} frames left", self.export_remaining);
+                }
+            } else {
+                self.export_remaining = 0;
+                self.app.status = "Export failed (write error)".into();
+            }
+        }
+    }
+
+    fn cursor_in_viewport(&self, x: f32, y: f32) -> bool {
+        let ppp = self.window.scale_factor() as f32;
+        let vr = self.app.viewport_rect;
+        x >= vr.min.x * ppp && x <= vr.max.x * ppp && y >= vr.min.y * ppp && y <= vr.max.y * ppp
+    }
+}
+
+// The draw pass returns UiActions; redraw() consumes them through this
+// thread-local-free approach: we wrap ui::draw's return by storing it on
+// the runtime during the egui run (see AppState flags below).
+
+struct App {
+    runtime: Option<Runtime>,
+    init_error: Option<String>,
+}
+
+impl ApplicationHandler for App {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.runtime.is_some() {
+            return;
+        }
+        let attrs = Window::default_attributes()
+            .with_title("Spectrum — Volumetric Flames & Smoke")
+            .with_inner_size(Size::new(winit::dpi::LogicalSize::new(1280, 800)))
+            .with_min_inner_size(Size::new(winit::dpi::LogicalSize::new(880, 560)))
+            .with_maximized(true);
+        let window = match event_loop.create_window(attrs) {
+            Ok(w) => Arc::new(w),
+            Err(e) => {
+                eprintln!("failed to create window: {e}");
+                event_loop.exit();
+                return;
+            }
+        };
+        match Runtime::create(window) {
+            Ok(rt) => {
+                rt.window.request_redraw();
+                self.runtime = Some(rt);
+            }
+            Err(e) => {
+                eprintln!("Spectrum failed to start: {e}");
+                self.init_error = Some(e);
+                event_loop.exit();
+            }
+        }
+    }
+
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        let Some(rt) = &mut self.runtime else { return };
+
+        // Camera input first (raw winit events, viewport-gated).
+        match &event {
+            WindowEvent::CursorMoved { position, .. } => {
+                let (x, y) = (position.x as f32, position.y as f32);
+                let (lx, ly) = rt.app.last_cursor;
+                let dx = x - lx;
+                let dy = y - ly;
+                rt.app.last_cursor = (x, y);
+                rt.app.cursor_phys = (x, y);
+                if let Some(kind) = rt.app.dragging {
+                    match kind {
+                        ui::DragKind::Orbit => rt.camera.orbit(dx, dy),
+                        ui::DragKind::Pan => rt.camera.pan(dx, dy),
+                    }
+                }
+            }
+            WindowEvent::MouseInput { state, button, .. } => {
+                let (x, y) = rt.app.cursor_phys;
+                if *state == ElementState::Pressed && rt.cursor_in_viewport(x, y) {
+                    let pan = *button == MouseButton::Right
+                        || *button == MouseButton::Middle
+                        || rt.modifiers.shift_key();
+                    rt.app.dragging = Some(if pan {
+                        ui::DragKind::Pan
+                    } else {
+                        ui::DragKind::Orbit
+                    });
+                } else if *state == ElementState::Released {
+                    rt.app.dragging = None;
+                }
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                let (x, y) = rt.app.cursor_phys;
+                if rt.cursor_in_viewport(x, y) {
+                    let d = match delta {
+                        MouseScrollDelta::LineDelta(_, dy) => *dy,
+                        MouseScrollDelta::PixelDelta(p) => p.y as f32 * 0.02,
+                    };
+                    rt.camera.zoom((-d * 0.12).exp());
+                }
+            }
+            WindowEvent::ModifiersChanged(m) => {
+                rt.modifiers = m.state();
+            }
+            WindowEvent::Resized(size) => {
+                if size.width > 0 && size.height > 0 {
+                    rt.config.width = size.width;
+                    rt.config.height = size.height;
+                    rt.surface.configure(&rt.engine.device, &rt.config);
+                    rt.offscreen = None;
+                }
+            }
+            WindowEvent::CloseRequested => {
+                event_loop.exit();
+            }
+            _ => {}
+        }
+
+        let _response = rt.egui_state.on_window_event(&rt.window, &event);
+        if matches!(event, WindowEvent::RedrawRequested) {
+            rt.redraw();
+        }
+    }
+
+    fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
+        if let Some(rt) = &mut self.runtime {
+            rt.window.request_redraw();
+        }
+    }
+}
+
+fn run_windowed() -> Result<(), String> {
+    let event_loop = EventLoop::new().map_err(|e| e.to_string())?;
+    let mut app = App {
+        runtime: None,
+        init_error: None,
+    };
+    event_loop.run_app(&mut app).map_err(|e| e.to_string())?;
+    if let Some(e) = &app.init_error {
+        return Err(e.clone());
+    }
+    Ok(())
+}
+
+fn main() {
+    let cli = match parse_cli() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::exit(2);
+        }
+    };
+    if let Some(name) = &cli.dump_preset {
+        let user = params::load_user_presets(&params::preset_search_dirs());
+        let (par, label) = load_preset_params(Some(name), &user);
+        let out = cli.dump_out.clone().unwrap_or_else(|| PathBuf::from("presets").join(format!("{}.json", label.replace(' ', "_"))));
+        let preset = Preset { name: label.clone(), description: format!("Dumped preset: {label}"), params: par };
+        let text = serde_json::to_string_pretty(&preset).unwrap_or_default();
+        match std::fs::create_dir_all(out.parent().unwrap_or(Path::new("."))).and_then(|()| std::fs::write(&out, text)) {
+            Ok(()) => {
+                println!("preset '{label}' written to {}", out.display());
+                return;
+            }
+            Err(e) => {
+                eprintln!("failed to write preset: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
+    let result = if cli.headless {
+        run_headless(cli)
+    } else {
+        run_windowed()
+    };
+    if let Err(e) = result {
+        eprintln!("Spectrum error: {e}");
+        std::process::exit(1);
+    }
+}

@@ -1,0 +1,110 @@
+# Spectrum
+
+**Real-time GPU volumetrics for flames and smoke — in Rust.**
+
+Spectrum is a fast, lightweight alternative to tools like EmberGen for
+designing fire and smoke effects. It simulates a true 3D stable-fluids
+simulation on the GPU (velocity, smoke, fuel and temperature fields) and
+renders it live with a raymarched volumetric renderer — every parameter
+changes the result instantly, with no baking.
+
+![Campfire preset](docs/images/campfire.png)
+
+## Features
+
+- **Real GPU fluid simulation** — semi-Lagrangian advection, buoyancy,
+  vorticity confinement, curl-noise turbulence, and a Jacobi pressure
+  projection, all as compute shaders over ping-ponged 3D textures.
+- **Raymarched volume rendering** — front-to-back compositing, blackbody
+  style fire ramps (inferno / ember / blue gas / toxic), smoke lit by an
+  ambient + directional light and by nearby flame glow, noise erosion,
+  ACES tonemapping.
+- **8 built-in presets** — Campfire, Bunsen Burner, Torch, Bonfire,
+  Chimney Smoke, Volcano Vent, Gas Flare, Twin Jets. Save your own as
+  JSON in `presets/` (loaded automatically at startup).
+- **Up to 4 emitters** with independent position, radius, fuel / smoke /
+  temperature rates and swirl.
+- **Export** — PNG snapshots and PNG image sequences from the UI, or
+  fully scripted headless renders from the CLI (great for pipelines/CI).
+- **Performance** — adaptive quality (raymarch steps trade against
+  frame-rate), resolution scaling, grid resolutions 48³–128³.
+- **Cross-platform** — one `wgpu` backend reaches Vulkan/Metal/DX12:
+  Windows, macOS (incl. Apple Silicon) and Linux on NVIDIA, AMD and
+  Intel GPUs.
+
+## Screenshots
+
+| Campfire | Volcano Vent |
+| --- | --- |
+| ![Campfire](docs/images/campfire.png) | ![Volcano](docs/images/volcano.png) |
+| Bunsen Burner | Chimney Smoke |
+| ![Bunsen](docs/images/bunsen.png) | ![Chimney](docs/images/chimney.png) |
+
+## Quick start
+
+### Prebuilt binaries
+
+Download the latest release for your OS from
+[GitHub Releases](https://github.com/lrntz/spectrum-gen/releases) and run
+`spectrum`.
+
+### Build from source
+
+Requires a stable Rust toolchain (1.95+) and a Vulkan / Metal / DX12 GPU.
+
+```sh
+cargo build --release
+./target/release/spectrum            # interactive app
+```
+
+| Platform | Notes |
+| --- | --- |
+| Windows | Vulkan or DX12 driver |
+| macOS | Metal (Apple Silicon & Intel) |
+| Linux | Vulkan driver; Wayland or X11 |
+
+### Headless rendering
+
+```sh
+spectrum --headless --preset "Volcano Vent" --frames 120 \
+         --width 1920 --height 1080 --out renders/volcano
+spectrum --headless --preset campfire.json --snapshot still.png --warmup 300
+spectrum --help
+```
+
+## Controls
+
+| Input | Action |
+| --- | --- |
+| Left-drag | Orbit camera |
+| Right-drag / Shift-drag | Pan |
+| Mouse wheel | Zoom |
+| `Space` | Play / pause |
+| `R` | Reset simulation |
+| `F` | Frame camera |
+| `S` | Save PNG snapshot |
+
+## How it works
+
+```
+params --(uniforms)--> compute passes: forces -> divergence -> pressure
+                       (Jacobi) -> gradient -> advect -> emitters
+fields (3D textures) --> raymarch shader: fire ramp + lit smoke -> ACES
+UI (egui) edits Params live; presets are JSON snapshots of Params.
+```
+
+- Simulation domain: 8×8×8 world units, floor at `y = 0`.
+- Fields (rgba16float): velocity xyz; scalars = smoke, fuel, temperature.
+- Dependencies are intentionally minimal: `wgpu`, `winit`, `egui`
+  (+ wgpu/winit bindings), `pollster`, `serde(_json)`, `image` (PNG only).
+
+## Project docs
+
+- [`ROADMAP.md`](ROADMAP.md) — vision, phases, decision log, handoff notes
+- [`DEVELOPMENT_LOG.md`](DEVELOPMENT_LOG.md) — dated build log (AI-friendly)
+- [`docs/UI_SPEC.md`](docs/UI_SPEC.md) — UI specification & design tokens
+- [`docs/PACKAGING.md`](docs/PACKAGING.md) — per-OS builds & release process
+
+## License
+
+MIT — see [`LICENSE`](LICENSE).

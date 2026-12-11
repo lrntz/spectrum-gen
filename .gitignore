@@ -1,0 +1,11 @@
+/target
+/builds/*
+!/builds/.gitkeep
+/exports/
+smoke/
+*.log
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+presets/user/

@@ -1,0 +1,1322 @@
+//! GPU engine: stable-fluids simulation (compute shaders on 3D textures)
+//! and the raymarched volume renderer.  One wgpu device serves both the
+//! windowed UI and the headless CLI renderer.
+//!
+//! Simulation fields (rgba16float 3D textures, ping-ponged):
+//!   velocity  xyz = velocity (world units/s)
+//!   scalars   x = smoke density, y = fuel, z = temperature
+//!   pressure  x = pressure (Jacobi warm-start persists across steps)
+
+use crate::camera::CameraRig;
+use crate::params::{DOMAIN_SIZE, MAX_EMITTERS, Params};
+use std::borrow::Cow;
+use std::collections::HashMap;
+use std::sync::mpsc;
+
+const FIELD_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+const NOISE_RES: u32 = 128;
+
+// ---- uniform blocks (must mirror the WGSL layouts exactly) ----
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct SimUniform {
+    grid_dt: [f32; 4],
+    grid_dim: [u32; 4],
+    buoy_drag: [f32; 4],
+    turb_wind: [f32; 4],
+    decay: [f32; 4],
+    burn: [f32; 4],
+    emitters: [[f32; 4]; MAX_EMITTERS * 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct RenderUniform {
+    cam_pos: [f32; 4],
+    cam_fwd: [f32; 4],
+    cam_right: [f32; 4],
+    cam_up: [f32; 4],
+    viewport: [f32; 4],
+    fire_a: [f32; 4],
+    fire_b: [f32; 4],
+    smoke_col: [f32; 4],
+    detail_bg: [f32; 4],
+    bg_color: [f32; 4],
+}
+
+fn write_uniform<T>(queue: &wgpu::Queue, buffer: &wgpu::Buffer, value: &T) {
+    let bytes = unsafe {
+        std::slice::from_raw_parts(value as *const T as *const u8, std::mem::size_of::<T>())
+    };
+    queue.write_buffer(buffer, 0, bytes);
+}
+
+fn make_buffer(device: &wgpu::Device, label: &str, size: u64) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some(label),
+        size,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    })
+}
+
+fn sampled_3d() -> wgpu::BindingType {
+    wgpu::BindingType::Texture {
+        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+        view_dimension: wgpu::TextureViewDimension::D3,
+        multisampled: false,
+    }
+}
+fn storage_3d() -> wgpu::BindingType {
+    wgpu::BindingType::StorageTexture {
+        access: wgpu::StorageTextureAccess::WriteOnly,
+        format: FIELD_FORMAT,
+        view_dimension: wgpu::TextureViewDimension::D3,
+    }
+}
+fn uniform_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::COMPUTE,
+        ty: wgpu::BindingType::Buffer {
+            has_dynamic_offset: false,
+            min_binding_size: None,
+            ty: wgpu::BufferBindingType::Uniform,
+        },
+        count: None,
+    }
+}
+fn tex_entry(binding: u32, sampled: bool) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::COMPUTE,
+        ty: if sampled { sampled_3d() } else { storage_3d() },
+        count: None,
+    }
+}
+fn samp_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::COMPUTE,
+        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+        count: None,
+    }
+}
+
+fn sim_shader(pass: &str) -> String {
+    format!(
+        "{}\n{}",
+        include_str!("shaders/sim_common.wgsl"),
+        match pass {
+            "forces" => include_str!("shaders/forces.wgsl"),
+            "divergence" => include_str!("shaders/divergence.wgsl"),
+            "pressure" => include_str!("shaders/pressure.wgsl"),
+            "gradient" => include_str!("shaders/gradient.wgsl"),
+            "advect" => include_str!("shaders/advect.wgsl"),
+            "sources" => include_str!("shaders/sources.wgsl"),
+            "clear" => include_str!("shaders/clear.wgsl"),
+            _ => unreachable!(),
+        }
+    )
+}
+
+pub struct Engine {
+    pub device: wgpu::Device,
+    pub queue: wgpu::Queue,
+    pub adapter_info: wgpu::AdapterInfo,
+
+    sim_layout: wgpu::BindGroupLayout,
+    sim_uniform: wgpu::Buffer,
+    pipe_forces: wgpu::ComputePipeline,
+    pipe_divergence: wgpu::ComputePipeline,
+    pipe_pressure: wgpu::ComputePipeline,
+    pipe_gradient: wgpu::ComputePipeline,
+    pipe_advect_vel: wgpu::ComputePipeline,
+    pipe_advect_scal: wgpu::ComputePipeline,
+    pipe_sources: wgpu::ComputePipeline,
+    pipe_clear: wgpu::ComputePipeline,
+    /// 8 bind groups indexed by (velIn<<2)|(scalIn<<1)|pressIn.
+    sim_bg: Vec<wgpu::BindGroup>,
+
+    vel: [wgpu::Texture; 2],
+    scal: [wgpu::Texture; 2],
+    press: [wgpu::Texture; 2],
+    div: wgpu::Texture,
+    /// 1×1×1 scratch bound into the div slot a pass does not use, so the
+    /// real divergence texture is never sampled+stored simultaneously.
+    dummy_field: wgpu::Texture,
+    noise_view: wgpu::TextureView,
+    clamp_samp: wgpu::Sampler,
+    repeat_samp: wgpu::Sampler,
+
+    pub grid_res: u32,
+    cur_vel: usize,
+    cur_scal: usize,
+    cur_press: usize,
+    pub sim_time: f32,
+
+    // renderer (built lazily for the first target format used)
+    render_pipeline: Option<wgpu::RenderPipeline>,
+    render_layout: Option<wgpu::BindGroupLayout>,
+    render_uniform: wgpu::Buffer,
+    render_bg: [Option<wgpu::BindGroup>; 2],
+    render_format: Option<wgpu::TextureFormat>,
+    blit_cache: HashMap<wgpu::TextureFormat, (wgpu::BindGroupLayout, wgpu::RenderPipeline)>,
+    pub frame_index: u32,
+}
+
+impl Engine {
+    pub fn new(device: wgpu::Device, queue: wgpu::Queue, adapter_info: wgpu::AdapterInfo) -> Self {
+        // ---------- sim bind-group layout ----------
+        let sim_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("sim layout"),
+            entries: &[
+                uniform_entry(0),
+                tex_entry(1, true),
+                tex_entry(2, true),
+                tex_entry(3, true),
+                tex_entry(4, true),
+                tex_entry(5, true),
+                samp_entry(6),
+                tex_entry(7, false),
+                tex_entry(8, false),
+                tex_entry(9, false),
+                tex_entry(10, false),
+                samp_entry(11),
+            ],
+        });
+        let sim_uniform = make_buffer(
+            &device,
+            "sim uniform",
+            std::mem::size_of::<SimUniform>() as u64,
+        );
+
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("sim pipeline layout"),
+            bind_group_layouts: &[Some(&sim_layout)],
+            immediate_size: 0,
+        });
+        let make_compute = |label: &str, pass: &str, entry: &str| -> wgpu::ComputePipeline {
+            let code = sim_shader(pass);
+            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some(label),
+                source: wgpu::ShaderSource::Wgsl(Cow::Owned(code)),
+            });
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some(label),
+                layout: Some(&pipeline_layout),
+                module: &module,
+                entry_point: Some(entry),
+                compilation_options: Default::default(),
+                cache: None,
+            })
+        };
+        let pipe_forces = make_compute("forces", "forces", "main");
+        let pipe_divergence = make_compute("divergence", "divergence", "main");
+        let pipe_pressure = make_compute("pressure", "pressure", "main");
+        let pipe_gradient = make_compute("gradient", "gradient", "main");
+        let pipe_advect_vel = make_compute("advect vel", "advect", "advectVel");
+        let pipe_advect_scal = make_compute("advect scalars", "advect", "advectScalars");
+        let pipe_sources = make_compute("sources", "sources", "main");
+        let pipe_clear = make_compute("clear", "clear", "main");
+
+        // ---------- samplers ----------
+        let clamp_samp = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("clamp sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            ..Default::default()
+        });
+        let repeat_samp = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("repeat sampler"),
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::Repeat,
+            address_mode_w: wgpu::AddressMode::Repeat,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            ..Default::default()
+        });
+
+        // ---------- tileable noise texture (CPU generated) ----------
+        let noise_data = generate_noise_texture(NOISE_RES);
+        let noise_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("noise 3d"),
+            size: wgpu::Extent3d {
+                width: NOISE_RES,
+                height: NOISE_RES,
+                depth_or_array_layers: NOISE_RES,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D3,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &noise_tex,
+                mip_level: 0,
+                origin: Default::default(),
+                aspect: Default::default(),
+            },
+            &noise_data,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(NOISE_RES * 4),
+                rows_per_image: Some(NOISE_RES),
+            },
+            wgpu::Extent3d {
+                width: NOISE_RES,
+                height: NOISE_RES,
+                depth_or_array_layers: NOISE_RES,
+            },
+        );
+        let noise_view = noise_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+        // ---------- placeholder field textures (replaced by alloc_grid) ----------
+        let make_field = |label: &str| {
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d {
+                    width: 1,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D3,
+                format: FIELD_FORMAT,
+                usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            })
+        };
+        let mut engine = Self {
+            device: device.clone(),
+            queue,
+            adapter_info,
+            sim_layout,
+            sim_uniform,
+            pipe_forces,
+            pipe_divergence,
+            pipe_pressure,
+            pipe_gradient,
+            pipe_advect_vel,
+            pipe_advect_scal,
+            pipe_sources,
+            pipe_clear,
+            sim_bg: Vec::new(),
+            vel: [make_field("vel0"), make_field("vel1")],
+            scal: [make_field("scal0"), make_field("scal1")],
+            press: [make_field("press0"), make_field("press1")],
+            div: make_field("div"),
+            dummy_field: make_field("dummy"),
+            noise_view,
+            clamp_samp,
+            repeat_samp,
+            grid_res: 1,
+            cur_vel: 0,
+            cur_scal: 0,
+            cur_press: 0,
+            sim_time: 0.0,
+            render_pipeline: None,
+            render_layout: None,
+            render_uniform: make_buffer(
+                &device,
+                "render uniform",
+                std::mem::size_of::<RenderUniform>() as u64,
+            ),
+            render_bg: [None, None],
+            render_format: None,
+            blit_cache: HashMap::new(),
+            frame_index: 0,
+        };
+
+        // ---------- renderer pipelines (created for both formats later) ----------
+        // The render pipeline target format is parametrised; store a builder and
+        // instantiate lazily via ensure_render_pipeline().
+        engine.alloc_grid(64);
+        engine
+    }
+
+    /// (Re)create the simulation field textures at `res`³ and clear them.
+    pub fn alloc_grid(&mut self, res: u32) {
+        let device = &self.device;
+        let make_field = |label: &str| {
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d {
+                    width: res,
+                    height: res,
+                    depth_or_array_layers: res,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D3,
+                format: FIELD_FORMAT,
+                usage: wgpu::TextureUsages::STORAGE_BINDING
+                    | wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            })
+        };
+        self.vel = [make_field("velocity 0"), make_field("velocity 1")];
+        self.scal = [make_field("scalars 0"), make_field("scalars 1")];
+        self.press = [make_field("pressure 0"), make_field("pressure 1")];
+        self.div = make_field("divergence");
+        self.grid_res = res;
+
+        let view = |t: &wgpu::Texture| t.create_view(&wgpu::TextureViewDescriptor::default());
+        let div_view = view(&self.div);
+        let dummy_view = view(&self.dummy_field);
+        let vel_views = [view(&self.vel[0]), view(&self.vel[1])];
+        let scal_views = [view(&self.scal[0]), view(&self.scal[1])];
+        let press_views = [view(&self.press[0]), view(&self.press[1])];
+
+        // 16 bind groups: index ((v*2+s)*2+p)*2 + div_mode, where
+        // div_mode 0 = divergence sampled for real (pressure iterations),
+        // div_mode 1 = divergence storage-write for real (divergence/clear).
+        self.sim_bg = (0..16)
+            .map(|idx| {
+                let div_storage = idx & 1;
+                let p = (idx >> 1) & 1;
+                let s = (idx >> 2) & 1;
+                let v = (idx >> 3) & 1;
+                let (div_sampled, div_stored) = if div_storage == 1 {
+                    (&dummy_view, &div_view)
+                } else {
+                    (&div_view, &dummy_view)
+                };
+                self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("sim bind group"),
+                    layout: &self.sim_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: self.sim_uniform.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::TextureView(&vel_views[v]),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: wgpu::BindingResource::TextureView(&scal_views[s]),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: wgpu::BindingResource::TextureView(&press_views[p]),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 4,
+                            resource: wgpu::BindingResource::TextureView(div_sampled),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 5,
+                            resource: wgpu::BindingResource::TextureView(&self.noise_view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 6,
+                            resource: wgpu::BindingResource::Sampler(&self.clamp_samp),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 7,
+                            resource: wgpu::BindingResource::TextureView(&vel_views[1 - v]),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 8,
+                            resource: wgpu::BindingResource::TextureView(&scal_views[1 - s]),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 9,
+                            resource: wgpu::BindingResource::TextureView(&press_views[1 - p]),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 10,
+                            resource: wgpu::BindingResource::TextureView(div_stored),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 11,
+                            resource: wgpu::BindingResource::Sampler(&self.repeat_samp),
+                        },
+                    ],
+                })
+            })
+            .collect();
+
+        // Renderer bind groups per scalar slot (layout ensured by caller format).
+        self.rebuild_render_bg();
+        self.reset();
+    }
+
+    fn rebuild_render_bg(&mut self) {
+        // Called after field textures are recreated: refresh views if the
+        // render pipeline has already been built for some format.
+        if self.render_layout.is_some() {
+            self.build_render_bgs();
+        }
+    }
+
+    fn ensure_render_pipeline(&mut self, format: wgpu::TextureFormat) {
+        // If already built for this format, nothing to do.  We detect by
+        // checking whether render_bg was built (non-placeholder) via a
+        // stored format field on the pipeline — simpler: keep a static-ish
+        // check using blit_cache-like sentinel is overkill; instead the
+        // caller (app/headless) calls ensure_render_pipeline once per
+        // format and we rebuild unconditionally when format changes.
+        if self.render_format == Some(format) {
+            return;
+        }
+        self.render_format = Some(format);
+        let layout = self
+            .device
+            .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("render layout"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Buffer {
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                            ty: wgpu::BufferBindingType::Uniform,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: sampled_3d(),
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: sampled_3d(),
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 3,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 4,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                        count: None,
+                    },
+                ],
+            });
+        let pipeline_layout = self
+            .device
+            .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("render pipeline layout"),
+                bind_group_layouts: &[Some(&layout)],
+                immediate_size: 0,
+            });
+        let module = self
+            .device
+            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("volume render"),
+                source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(include_str!(
+                    "shaders/render.wgsl"
+                ))),
+            });
+        self.render_pipeline = Some(self.device.create_render_pipeline(
+            &wgpu::RenderPipelineDescriptor {
+                label: Some("volume render"),
+                layout: Some(&pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &module,
+                    entry_point: Some("vs_main"),
+                    buffers: &[],
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &module,
+                    entry_point: Some("fs_main"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: Default::default(),
+                }),
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                cache: None,
+                multiview_mask: None,
+            },
+        ));
+        self.render_layout = Some(layout);
+        self.build_render_bgs();
+    }
+
+    fn build_render_bgs(&mut self) {
+        let scal_views = [
+            self.scal[0].create_view(&wgpu::TextureViewDescriptor::default()),
+            self.scal[1].create_view(&wgpu::TextureViewDescriptor::default()),
+        ];
+        let layout = self.render_layout.as_ref().expect("render layout");
+        for i in 0..2 {
+            self.render_bg[i] = Some(self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("render bind group"),
+                layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: self.render_uniform.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(&scal_views[i]),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::TextureView(&self.noise_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::Sampler(&self.clamp_samp),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: wgpu::BindingResource::Sampler(&self.repeat_samp),
+                    },
+                ],
+            }));
+        }
+    }
+
+    fn bg(&self, vel: usize, scal: usize, press: usize, div_storage: bool) -> &wgpu::BindGroup {
+        &self.sim_bg[((vel * 2 + scal) * 2 + press) * 2 + div_storage as usize]
+    }
+
+    /// Zero all fields and restart time.
+    pub fn reset(&mut self) {
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("reset"),
+            });
+        let groups = self.grid_res.div_ceil(4).max(1);
+        for v in 0..2 {
+            for s in 0..2 {
+                for p in 0..2 {
+                    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some("clear fields"),
+                        timestamp_writes: None,
+                    });
+                    pass.set_pipeline(&self.pipe_clear);
+                    pass.set_bind_group(0, self.bg(v, s, p, true), &[]);
+                    pass.dispatch_workgroups(groups, groups, groups);
+                }
+            }
+        }
+        self.queue.submit([encoder.finish()]);
+        self.device.poll(wgpu::PollType::wait_indefinitely()).ok();
+        self.cur_vel = 0;
+        self.cur_scal = 0;
+        self.cur_press = 0;
+        self.sim_time = 0.0;
+    }
+
+    fn pack_sim_uniform(&self, params: &Params, dt: f32) -> SimUniform {
+        let grid = self.grid_res;
+        let mut emitters = [[0.0; 4]; MAX_EMITTERS * 4];
+        for (i, e) in params.emitters.iter().take(MAX_EMITTERS).enumerate() {
+            let b = i * 4;
+            emitters[b] = [e.position[0], e.position[1], e.position[2], e.radius];
+            emitters[b + 1] = [e.fuel, e.smoke, e.temp, e.rate];
+            emitters[b + 2] = [e.swirl, if e.enabled { 1.0 } else { 0.0 }, 0.0, 0.0];
+        }
+        SimUniform {
+            grid_dt: [dt, self.sim_time, DOMAIN_SIZE / grid as f32, DOMAIN_SIZE],
+            grid_dim: [grid, grid, grid, params.pressure_iters],
+            buoy_drag: [
+                params.buoyancy,
+                params.drag,
+                params.turbulence,
+                params.turbulence_scale,
+            ],
+            turb_wind: [
+                params.turbulence_speed,
+                params.wind[0],
+                params.wind[1],
+                params.wind[2],
+            ],
+            decay: [
+                params.smoke_dissipation,
+                params.fuel_dissipation,
+                params.temp_cooling,
+                params.vorticity,
+            ],
+            burn: [
+                params.burn_rate,
+                params.heat_release,
+                params.smoke_yield,
+                0.0,
+            ],
+            emitters,
+        }
+    }
+
+    /// Advance the simulation by `frame_dt` seconds (split into sub-steps).
+    pub fn step(&mut self, params: &Params, frame_dt: f32) {
+        let substeps = params.substeps.max(1);
+        let dt = (frame_dt / substeps as f32).clamp(0.0, 0.05);
+        if dt <= 0.0 {
+            return;
+        }
+        let groups = self.grid_res.div_ceil(4).max(1);
+        for _ in 0..substeps {
+            let uniform = self.pack_sim_uniform(params, dt);
+            write_uniform(&self.queue, &self.sim_uniform, &uniform);
+
+            let mut encoder = self
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("sim step"),
+                });
+
+            // 1) forces: velocity (cur) -> other slot
+            {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("forces"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(&self.pipe_forces);
+                pass.set_bind_group(
+                    0,
+                    self.bg(self.cur_vel, self.cur_scal, self.cur_press, false),
+                    &[],
+                );
+                pass.dispatch_workgroups(groups, groups, groups);
+            }
+            self.cur_vel = 1 - self.cur_vel;
+
+            // 2) divergence of the new velocity
+            {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("divergence"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(&self.pipe_divergence);
+                pass.set_bind_group(
+                    0,
+                    self.bg(self.cur_vel, self.cur_scal, self.cur_press, true),
+                    &[],
+                );
+                pass.dispatch_workgroups(groups, groups, groups);
+            }
+
+            // 3) pressure Jacobi iterations (warm-started)
+            let mut p_in = self.cur_press;
+            for _ in 0..params.pressure_iters {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("pressure"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(&self.pipe_pressure);
+                pass.set_bind_group(0, self.bg(self.cur_vel, self.cur_scal, p_in, false), &[]);
+                pass.dispatch_workgroups(groups, groups, groups);
+                p_in = 1 - p_in;
+            }
+            self.cur_press = p_in;
+
+            // 4) gradient subtract: velocity -> other slot
+            {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("gradient"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(&self.pipe_gradient);
+                pass.set_bind_group(
+                    0,
+                    self.bg(self.cur_vel, self.cur_scal, self.cur_press, false),
+                    &[],
+                );
+                pass.dispatch_workgroups(groups, groups, groups);
+            }
+            self.cur_vel = 1 - self.cur_vel;
+
+            // 5) advect velocity by itself
+            {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("advect vel"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(&self.pipe_advect_vel);
+                pass.set_bind_group(
+                    0,
+                    self.bg(self.cur_vel, self.cur_scal, self.cur_press, false),
+                    &[],
+                );
+                pass.dispatch_workgroups(groups, groups, groups);
+            }
+            self.cur_vel = 1 - self.cur_vel;
+
+            // 6) advect scalars with the new velocity (velIn = cur_vel)
+            {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("advect scalars"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(&self.pipe_advect_scal);
+                pass.set_bind_group(
+                    0,
+                    self.bg(self.cur_vel, self.cur_scal, self.cur_press, false),
+                    &[],
+                );
+                pass.dispatch_workgroups(groups, groups, groups);
+            }
+            self.cur_scal = 1 - self.cur_scal;
+
+            // 7) emitters inject into scalars + velocity
+            {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("emitters"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(&self.pipe_sources);
+                pass.set_bind_group(
+                    0,
+                    self.bg(self.cur_vel, self.cur_scal, self.cur_press, false),
+                    &[],
+                );
+                pass.dispatch_workgroups(groups, groups, groups);
+            }
+            self.cur_vel = 1 - self.cur_vel;
+            self.cur_scal = 1 - self.cur_scal;
+
+            self.queue.submit([encoder.finish()]);
+            self.sim_time += dt;
+        }
+    }
+
+    /// Encode the raymarched volume into `target` (changed format handled by
+    /// rebuilding the pipeline).  Returns no submit — caller submits.
+    pub fn encode_volume(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        params: &Params,
+        camera: &CameraRig,
+        target: &wgpu::TextureView,
+        size: (u32, u32),
+        steps_override: Option<u32>,
+    ) {
+        let format = self
+            .render_format
+            .unwrap_or(wgpu::TextureFormat::Rgba8UnormSrgb);
+        self.ensure_render_pipeline(format);
+
+        let (fwd, right, up) = camera.basis();
+        let eye = camera.eye();
+        let (w, h) = size;
+        let aspect = (w.max(1) as f32) / (h.max(1) as f32);
+        let tan_half = (25.0f32.to_radians()).tan();
+        let steps = steps_override.unwrap_or(params.raymarch_steps);
+        let uniform = RenderUniform {
+            cam_pos: [eye[0], eye[1], eye[2], tan_half],
+            cam_fwd: [fwd[0], fwd[1], fwd[2], 1.0 / aspect],
+            cam_right: [right[0], right[1], right[2], DOMAIN_SIZE],
+            cam_up: [up[0], up[1], up[2], self.sim_time],
+            viewport: [w as f32, h as f32, self.frame_index as f32, 0.0],
+            fire_a: [
+                params.flame_intensity,
+                params.flame_bias,
+                params.flame_threshold,
+                params.fire_palette as f32,
+            ],
+            fire_b: [
+                params.smoke_density,
+                params.smoke_flame_light,
+                params.ambient_light,
+                params.sun_light,
+            ],
+            smoke_col: [
+                params.smoke_color[0],
+                params.smoke_color[1],
+                params.smoke_color[2],
+                params.detail,
+            ],
+            detail_bg: [
+                params.detail_scale,
+                params.exposure,
+                if params.show_floor { 1.0 } else { 0.0 },
+                if params.show_bounds { 1.0 } else { 0.0 },
+            ],
+            bg_color: [
+                params.background[0],
+                params.background[1],
+                params.background[2],
+                steps as f32,
+            ],
+        };
+        write_uniform(&self.queue, &self.render_uniform, &uniform);
+        self.frame_index = self.frame_index.wrapping_add(1);
+
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("volume raymarch"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: target,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color {
+                        r: 0.0,
+                        g: 0.0,
+                        b: 0.0,
+                        a: 1.0,
+                    }),
+                    store: wgpu::StoreOp::Store,
+                },
+                depth_slice: None,
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(
+            self.render_pipeline
+                .as_ref()
+                .expect("render pipeline ensured"),
+        );
+        pass.set_bind_group(
+            0,
+            self.render_bg[self.cur_scal].as_ref().expect("render bg"),
+            &[],
+        );
+        pass.draw(0..3, 0..1);
+        self.render_format = Some(format);
+    }
+
+    /// Set the render target format (call before encode_volume when the
+    /// destination format differs from the last one used).
+    pub fn set_render_format(&mut self, format: wgpu::TextureFormat) {
+        self.ensure_render_pipeline(format);
+    }
+
+    /// Blit `src` texture view into `dst` within `rect` (x, y, w, h) pixels.
+    pub fn encode_blit(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        src: &wgpu::TextureView,
+        dst: &wgpu::TextureView,
+        dst_format: wgpu::TextureFormat,
+        dst_size: (u32, u32),
+        rect: (f32, f32, f32, f32),
+    ) {
+        let (layout, pipeline) = self.blit_cache.entry(dst_format).or_insert_with(|| {
+            let layout = self
+                .device
+                .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                    label: Some("blit layout"),
+                    entries: &[
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 0,
+                            visibility: wgpu::ShaderStages::FRAGMENT,
+                            ty: wgpu::BindingType::Texture {
+                                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                                view_dimension: wgpu::TextureViewDimension::D2,
+                                multisampled: false,
+                            },
+                            count: None,
+                        },
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 1,
+                            visibility: wgpu::ShaderStages::FRAGMENT,
+                            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                            count: None,
+                        },
+                    ],
+                });
+            let pl = self
+                .device
+                .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some("blit pipeline layout"),
+                    bind_group_layouts: &[Some(&layout)],
+                    immediate_size: 0,
+                });
+            let module = self
+                .device
+                .create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("blit"),
+                    source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(include_str!(
+                        "shaders/blit.wgsl"
+                    ))),
+                });
+            let pipeline = self
+                .device
+                .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some("blit"),
+                    layout: Some(&pl),
+                    vertex: wgpu::VertexState {
+                        module: &module,
+                        entry_point: Some("vs_main"),
+                        buffers: &[],
+                        compilation_options: Default::default(),
+                    },
+                    fragment: Some(wgpu::FragmentState {
+                        module: &module,
+                        entry_point: Some("fs_main"),
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format: dst_format,
+                            blend: None,
+                            write_mask: wgpu::ColorWrites::ALL,
+                        })],
+                        compilation_options: Default::default(),
+                    }),
+                    primitive: wgpu::PrimitiveState::default(),
+                    depth_stencil: None,
+                    multisample: wgpu::MultisampleState::default(),
+                    cache: None,
+                    multiview_mask: None,
+                });
+            (layout, pipeline)
+        });
+        let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("blit bind group"),
+            layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(src),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&self.clamp_samp),
+                },
+            ],
+        });
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("blit to surface"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: dst,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                },
+                depth_slice: None,
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        let (dw, dh) = dst_size;
+        pass.set_viewport(rect.0, rect.1, rect.2.max(1.0), rect.3.max(1.0), 0.0, 1.0);
+        pass.set_scissor_rect(
+            rect.0 as u32,
+            rect.1 as u32,
+            rect.2.max(1.0) as u32,
+            rect.3.max(1.0) as u32,
+        );
+        let _ = (dw, dh);
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, &bg, &[]);
+        pass.draw(0..3, 0..1);
+    }
+
+    /// Read back the current scalar/velocity fields and report maxima
+    /// (smoke, fuel, temperature, |velocity|) plus the non-zero texel
+    /// count of scalars.  Diagnostic used by the headless renderer logs.
+    pub fn field_stats(&self) -> (f32, f32, f32, f32, usize, f32, f32, f32) {
+        let s = self
+            .readback_field(&self.scal[self.cur_scal], true)
+            .unwrap_or((0.0, 0.0, 0.0, 0.0, 0, 0.0, 0.0));
+        let v = self
+            .readback_field(&self.vel[self.cur_vel], false)
+            .unwrap_or((0.0, 0.0, 0.0, 0.0, 0, 0.0, 0.0));
+        // vel branch: mz slot carries max upward velocity, mv carries |vel| max
+        (s.0, s.1, s.2, v.3, s.4, s.5, s.6, v.2)
+    }
+
+    fn readback_field(
+        &self,
+        texture: &wgpu::Texture,
+        is_scalars: bool,
+    ) -> Option<(f32, f32, f32, f32, usize, f32, f32)> {
+        let g = self.grid_res as usize;
+        let raw_row = (g * 8) as u32;
+        let bpr = align_up(raw_row, 256);
+        let size = bpr as u64 * (g * g) as u64;
+        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("field stats staging"),
+            size,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("field stats"),
+            });
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture,
+                mip_level: 0,
+                origin: Default::default(),
+                aspect: Default::default(),
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(bpr),
+                    rows_per_image: Some(g as u32),
+                },
+            },
+            wgpu::Extent3d {
+                width: g as u32,
+                height: g as u32,
+                depth_or_array_layers: g as u32,
+            },
+        );
+        self.queue.submit([encoder.finish()]);
+        let (tx, rx) = mpsc::channel();
+        buffer.slice(..).map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        loop {
+            self.device.poll(wgpu::PollType::Poll).ok();
+            match rx.try_recv() {
+                Ok(Ok(())) => break,
+                Ok(Err(_)) => return None,
+                Err(mpsc::TryRecvError::Empty) => {
+                    self.device.poll(wgpu::PollType::wait_indefinitely()).ok();
+                }
+                Err(mpsc::TryRecvError::Disconnected) => return None,
+            }
+        }
+        let slice = buffer.slice(..);
+        let mapped = slice.get_mapped_range().ok()?;
+        let (mut mx, mut my, mut mz, mut mv) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+        let mut nonzero = 0usize;
+        let mut sum_y = 0.0f32;
+        let mut sum_s = 0.0f32;
+        let mut top_y = 0.0f32;
+        if is_scalars {
+            for z in 0..g {
+                for y in 0..g {
+                    let row_start = (z * g + y) * bpr as usize;
+                    for x in 0..g {
+                        let o = row_start + x * 8;
+                        let smoke = decode_f16(u16::from_le_bytes([mapped[o], mapped[o + 1]]));
+                        let fuel = decode_f16(u16::from_le_bytes([mapped[o + 2], mapped[o + 3]]));
+                        let temp = decode_f16(u16::from_le_bytes([mapped[o + 4], mapped[o + 5]]));
+                        if smoke.abs() > 0.001 || fuel.abs() > 0.001 || temp.abs() > 0.001 {
+                            nonzero += 1;
+                        }
+                        if smoke > 0.001 {
+                            let wy = (y as f32 + 0.5) * (DOMAIN_SIZE / g as f32);
+                            sum_y += wy * smoke;
+                            sum_s += smoke;
+                            if smoke > 0.08 && wy > top_y {
+                                top_y = wy;
+                            }
+                        }
+                        mx = mx.max(smoke);
+                        my = my.max(fuel);
+                        mz = mz.max(temp);
+                    }
+                }
+            }
+        } else {
+            for z in 0..g {
+                for y in 0..g {
+                    let row_start = (z * g + y) * bpr as usize;
+                    for x in 0..g {
+                        let o = row_start + x * 8;
+                        let vx = decode_f16(u16::from_le_bytes([mapped[o], mapped[o + 1]]));
+                        let vy = decode_f16(u16::from_le_bytes([mapped[o + 2], mapped[o + 3]]));
+                        let vz = decode_f16(u16::from_le_bytes([mapped[o + 4], mapped[o + 5]]));
+                        mv = mv.max((vx * vx + vy * vy + vz * vz).sqrt());
+                        mz = mz.max(vy);
+                    }
+                }
+            }
+        }
+        drop(mapped);
+        buffer.unmap();
+        let centroid_y = if sum_s > 0.0 { sum_y / sum_s } else { 0.0 };
+        Some((mx, my, mz, mv, nonzero, centroid_y, top_y))
+    }
+
+    /// Read back an RGBA8 texture into tightly packed RGBA bytes (blocking).
+    pub fn readback_rgba(
+        &self,
+        texture: &wgpu::Texture,
+        width: u32,
+        height: u32,
+    ) -> Option<Vec<u8>> {
+        let bytes_per_row = align_up(width * 4, 256);
+        let size = bytes_per_row as u64 * height as u64;
+        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("readback staging"),
+            size,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("readback"),
+            });
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture,
+                mip_level: 0,
+                origin: Default::default(),
+                aspect: Default::default(),
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(bytes_per_row),
+                    rows_per_image: Some(height),
+                },
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        self.queue.submit([encoder.finish()]);
+
+        let (tx, rx) = mpsc::channel();
+        buffer.slice(..).map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        // Wait without requiring pollster: poll the device until signalled.
+        loop {
+            self.device.poll(wgpu::PollType::Poll).ok();
+            match rx.try_recv() {
+                Ok(Ok(())) => break,
+                Ok(Err(_)) => return None,
+                Err(mpsc::TryRecvError::Empty) => {
+                    self.device.poll(wgpu::PollType::wait_indefinitely()).ok();
+                }
+                Err(mpsc::TryRecvError::Disconnected) => return None,
+            }
+        }
+        let slice = buffer.slice(..);
+        let mapped = slice.get_mapped_range().ok()?;
+        let row = width as usize * 4;
+        let mut out = Vec::with_capacity(row * height as usize);
+        for y in 0..height as usize {
+            let start = y * bytes_per_row as usize;
+            out.extend_from_slice(&mapped[start..start + row]);
+        }
+        drop(mapped);
+        buffer.unmap();
+        Some(out)
+    }
+}
+
+fn align_up(v: u32, align: u32) -> u32 {
+    v.div_ceil(align) * align
+}
+
+fn decode_f16(bits: u16) -> f32 {
+    let sign = (bits >> 15) & 1;
+    let exp = (bits >> 10) & 0x1f;
+    let frac = (bits & 0x3ff) as f32;
+    let mag = if exp == 0 {
+        (frac / 1024.0) * 2f32.powi(-14)
+    } else if exp == 31 {
+        if frac == 0.0 { f32::INFINITY } else { f32::NAN }
+    } else {
+        (1.0 + frac / 1024.0) * 2f32.powi(exp as i32 - 15)
+    };
+    if sign == 1 { -mag } else { mag }
+}
+
+/// Tileable 3D value-noise texture: RGBA channels are independent noise
+/// fields, each a sum of periodic octaves (periods 4/8/16/32 cells).
+fn generate_noise_texture(res: u32) -> Vec<u8> {
+    let n = res as usize;
+    let mut data = vec![0u8; n * n * n * 4];
+    // Deterministic RNG (xorshift) so renders are reproducible.
+    let mut state: u64 = 0x9E3779B97F4A7C15;
+    let mut next = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state >> 40) as u8
+    };
+    // Random lattice values per channel per octave, indexed [period][x][y][z][ch]
+    let periods = [4usize, 8, 16, 32];
+    let mut lattices: Vec<Vec<u8>> = Vec::new();
+    for &p in &periods {
+        let mut lat = vec![0u8; p * p * p * 4];
+        for v in lat.iter_mut() {
+            *v = next();
+        }
+        lattices.push(lat);
+    }
+    let smooth = |t: f32| t * t * (3.0 - 2.0 * t);
+    for z in 0..n {
+        for y in 0..n {
+            for x in 0..n {
+                let mut acc = [0.0f32; 4];
+                let amps = [0.10f32, 0.22, 0.45, 0.85];
+                let mut norm = 0.0f32;
+                for (oi, &p) in periods.iter().enumerate() {
+                    let lat = &lattices[oi];
+                    let at = |i: usize, j: usize, k: usize, ch: usize| -> f32 {
+                        let i = i % p;
+                        let j = j % p;
+                        let k = k % p;
+                        lat[(((k * p) + j) * p + i) * 4 + ch] as f32 / 255.0
+                    };
+                    let fx = x as f32 / n as f32 * p as f32;
+                    let fy = y as f32 / n as f32 * p as f32;
+                    let fz = z as f32 / n as f32 * p as f32;
+                    let ix = fx.floor() as usize;
+                    let iy = fy.floor() as usize;
+                    let iz = fz.floor() as usize;
+                    let tx = smooth(fx - ix as f32);
+                    let ty = smooth(fy - iy as f32);
+                    let tz = smooth(fz - iz as f32);
+                    for (ch, acc_ch) in acc.iter_mut().enumerate() {
+                        let c000 = at(ix, iy, iz, ch);
+                        let c100 = at(ix + 1, iy, iz, ch);
+                        let c010 = at(ix, iy + 1, iz, ch);
+                        let c110 = at(ix + 1, iy + 1, iz, ch);
+                        let c001 = at(ix, iy, iz + 1, ch);
+                        let c101 = at(ix + 1, iy, iz + 1, ch);
+                        let c011 = at(ix, iy + 1, iz + 1, ch);
+                        let c111 = at(ix + 1, iy + 1, iz + 1, ch);
+                        let x00 = c000 + (c100 - c000) * tx;
+                        let x10 = c010 + (c110 - c010) * tx;
+                        let x01 = c001 + (c101 - c001) * tx;
+                        let x11 = c011 + (c111 - c011) * tx;
+                        let y0 = x00 + (x10 - x00) * ty;
+                        let y1 = x01 + (x11 - x01) * ty;
+                        let v = y0 + (y1 - y0) * tz;
+                        *acc_ch += v * amps[oi];
+                    }
+                    norm += amps[oi];
+                }
+                let idx = ((z * n + y) * n + x) * 4;
+                for ch in 0..4 {
+                    data[idx + ch] = (acc[ch] / norm * 255.0).clamp(0.0, 255.0) as u8;
+                }
+            }
+        }
+    }
+    data
+}

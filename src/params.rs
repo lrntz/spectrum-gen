@@ -1,0 +1,580 @@
+//! All user-tweakable simulation / render parameters and presets.
+//!
+//! `Params` is the single source of truth: it is serialized to preset JSON,
+//! edited by the egui inspector, and packed into GPU uniform buffers by
+//! `engine.rs`.  Keep field names stable — preset files depend on them.
+
+use serde::{Deserialize, Serialize};
+
+/// Edge length of the cubic simulation domain in world units.  The floor is
+/// the `y = 0` face; flames rise towards `y = DOMAIN_SIZE`.
+pub const DOMAIN_SIZE: f32 = 8.0;
+/// Maximum emitters the GPU shaders accept.
+pub const MAX_EMITTERS: usize = 4;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Emitter {
+    pub enabled: bool,
+    /// World-space centre (x/z across the domain, y = base height).
+    pub position: [f32; 3],
+    /// Disc radius in world units.
+    pub radius: f32,
+    /// Overall injection rate multiplier.
+    pub rate: f32,
+    /// Fuel injected per second (burns into flame).
+    pub fuel: f32,
+    /// Smoke density injected per second.
+    pub smoke: f32,
+    /// Temperature injected (0 = cold, ~1 = hot core).
+    pub temp: f32,
+    /// Tangential swirl velocity added at the emitter.
+    pub swirl: f32,
+}
+
+impl Default for Emitter {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            position: [DOMAIN_SIZE * 0.5, 0.15, DOMAIN_SIZE * 0.5],
+            radius: 0.85,
+            rate: 1.0,
+            fuel: 2.4,
+            smoke: 1.1,
+            temp: 1.0,
+            swirl: 0.6,
+        }
+    }
+}
+
+impl Emitter {
+    pub fn new(
+        position: [f32; 3],
+        radius: f32,
+        rate: f32,
+        fuel: f32,
+        smoke: f32,
+        temp: f32,
+        swirl: f32,
+    ) -> Self {
+        Self {
+            enabled: true,
+            position,
+            radius,
+            rate,
+            fuel,
+            smoke,
+            temp,
+            swirl,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Params {
+    // ---- simulation (GPU stable-fluids grid) ----
+    /// Grid resolution per axis: 48 / 64 / 96 / 128.
+    pub grid_res: u32,
+    /// Sim sub-steps per displayed frame.
+    pub substeps: u32,
+    /// 0..=4 multiplier on the frame timestep.
+    pub time_scale: f32,
+    /// Buoyant acceleration of hot gas (world units/s² at temp = 1).
+    pub buoyancy: f32,
+    /// Vorticity confinement strength (keeps small eddies alive).
+    pub vorticity: f32,
+    /// Velocity drag (1/s exponential damping).
+    pub drag: f32,
+    /// Curl-noise turbulence strength.
+    pub turbulence: f32,
+    /// Turbulence spatial frequency (domain repeats).
+    pub turbulence_scale: f32,
+    /// Turbulence evolution speed.
+    pub turbulence_speed: f32,
+    /// Constant wind acceleration (world units/s²).
+    pub wind: [f32; 3],
+    /// Jacobi pressure-solver iterations per sub-step.
+    pub pressure_iters: u32,
+    /// Smoke density decay (1/s).
+    pub smoke_dissipation: f32,
+    /// Fuel decay (1/s).
+    pub fuel_dissipation: f32,
+    /// Temperature cooling towards ambient (1/s).
+    pub temp_cooling: f32,
+    /// Fuel burn rate coupling (fuel * temp) (1/s).
+    pub burn_rate: f32,
+    /// Heat released per unit fuel burned.
+    pub heat_release: f32,
+    /// Smoke produced per unit fuel burned.
+    pub smoke_yield: f32,
+    // ---- fire shading ----
+    /// 0 inferno, 1 ember/red, 2 blue gas, 3 toxic green.
+    pub fire_palette: u32,
+    /// Overall flame emission brightness.
+    pub flame_intensity: f32,
+    /// Blackbody bias: shifts the ramp hotter/cooler.
+    pub flame_bias: f32,
+    /// Fuel density needed before flame appears (erosion threshold).
+    pub flame_threshold: f32,
+    // ---- smoke shading ----
+    /// Smoke extinction scale.
+    pub smoke_density: f32,
+    /// Smoke albedo.
+    pub smoke_color: [f32; 3],
+    /// How much nearby flame lights the smoke.
+    pub smoke_flame_light: f32,
+    /// Ambient smoke light level.
+    pub ambient_light: f32,
+    /// Directional (sun) light on smoke.
+    pub sun_light: f32,
+    /// Noise detail erosion amount (0 = solid, 1 = wispy).
+    pub detail: f32,
+    /// Noise erosion scale.
+    pub detail_scale: f32,
+    // ---- renderer ----
+    /// Raymarch steps (adaptive quality may lower this).
+    pub raymarch_steps: u32,
+    /// Exposure / tonemap multiplier.
+    pub exposure: f32,
+    /// Fraction of the surface rendered volumetrically.
+    pub resolution_scale: f32,
+    /// Background gradient top colour (linear HDR).
+    pub background: [f32; 3],
+    pub show_floor: bool,
+    pub show_bounds: bool,
+    /// Automatically trade raymarch steps for frame-rate.
+    pub auto_quality: bool,
+    // ---- emitters ----
+    pub emitters: Vec<Emitter>,
+}
+
+fn v3(x: f32, y: f32, z: f32) -> [f32; 3] {
+    [x, y, z]
+}
+
+impl Default for Params {
+    fn default() -> Self {
+        Self {
+            grid_res: 64,
+            substeps: 2,
+            time_scale: 1.0,
+            buoyancy: 5.5,
+            vorticity: 1.5,
+            drag: 0.12,
+            turbulence: 1.25,
+            turbulence_scale: 3.0,
+            turbulence_speed: 0.7,
+            wind: v3(0.0, 0.0, 0.0),
+            pressure_iters: 20,
+            smoke_dissipation: 0.13,
+            fuel_dissipation: 0.12,
+            temp_cooling: 1.25,
+            burn_rate: 1.05,
+            heat_release: 1.25,
+            smoke_yield: 0.65,
+            fire_palette: 0,
+            flame_intensity: 2.6,
+            flame_bias: 0.15,
+            flame_threshold: 0.12,
+            smoke_density: 0.95,
+            smoke_color: v3(0.36, 0.38, 0.43),
+            smoke_flame_light: 0.7,
+            ambient_light: 0.5,
+            sun_light: 0.7,
+            detail: 0.55,
+            detail_scale: 4.0,
+            raymarch_steps: 128,
+            exposure: 1.05,
+            resolution_scale: 1.0,
+            background: v3(0.012, 0.016, 0.026),
+            show_floor: true,
+            show_bounds: false,
+            auto_quality: true,
+            emitters: vec![Emitter::default()],
+        }
+    }
+}
+
+impl Params {
+    /// Clamp every field into a sane range (used after JSON load / UI edits).
+    pub fn clamp(&mut self) {
+        self.grid_res = self.grid_res.clamp(32, 128);
+        self.substeps = self.substeps.clamp(1, 8);
+        self.time_scale = self.time_scale.clamp(0.0, 4.0);
+        self.buoyancy = self.buoyancy.clamp(0.0, 16.0);
+        self.vorticity = self.vorticity.clamp(0.0, 6.0);
+        self.drag = self.drag.clamp(0.0, 3.0);
+        self.turbulence = self.turbulence.clamp(0.0, 8.0);
+        self.turbulence_scale = self.turbulence_scale.clamp(0.2, 12.0);
+        self.turbulence_speed = self.turbulence_speed.clamp(0.0, 4.0);
+        for w in &mut self.wind {
+            *w = w.clamp(-6.0, 6.0);
+        }
+        self.pressure_iters = self.pressure_iters.clamp(0, 80);
+        self.smoke_dissipation = self.smoke_dissipation.clamp(0.0, 3.0);
+        self.fuel_dissipation = self.fuel_dissipation.clamp(0.0, 3.0);
+        self.temp_cooling = self.temp_cooling.clamp(0.0, 6.0);
+        self.burn_rate = self.burn_rate.clamp(0.0, 6.0);
+        self.heat_release = self.heat_release.clamp(0.0, 8.0);
+        self.smoke_yield = self.smoke_yield.clamp(0.0, 3.0);
+        self.fire_palette = self.fire_palette.min(3);
+        self.flame_intensity = self.flame_intensity.clamp(0.0, 8.0);
+        self.flame_bias = self.flame_bias.clamp(-0.6, 0.9);
+        self.flame_threshold = self.flame_threshold.clamp(0.0, 0.9);
+        self.smoke_density = self.smoke_density.clamp(0.0, 5.0);
+        for c in &mut self.smoke_color {
+            *c = c.clamp(0.0, 1.5);
+        }
+        self.smoke_flame_light = self.smoke_flame_light.clamp(0.0, 4.0);
+        self.ambient_light = self.ambient_light.clamp(0.0, 2.0);
+        self.sun_light = self.sun_light.clamp(0.0, 3.0);
+        self.detail = self.detail.clamp(0.0, 1.0);
+        self.detail_scale = self.detail_scale.clamp(0.5, 12.0);
+        self.raymarch_steps = self.raymarch_steps.clamp(16, 384);
+        self.exposure = self.exposure.clamp(0.05, 4.0);
+        self.resolution_scale = self.resolution_scale.clamp(0.25, 1.5);
+        for c in &mut self.background {
+            *c = c.clamp(0.0, 1.0);
+        }
+        self.emitters.truncate(MAX_EMITTERS);
+        for e in &mut self.emitters {
+            for p in &mut e.position {
+                *p = p.clamp(-1.0, DOMAIN_SIZE + 1.0);
+            }
+            e.position[1] = e.position[1].clamp(0.0, DOMAIN_SIZE);
+            e.radius = e.radius.clamp(0.05, 3.5);
+            e.rate = e.rate.clamp(0.0, 5.0);
+            e.fuel = e.fuel.clamp(0.0, 12.0);
+            e.smoke = e.smoke.clamp(0.0, 12.0);
+            e.temp = e.temp.clamp(0.0, 2.0);
+            e.swirl = e.swirl.clamp(0.0, 8.0);
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn to_json(&self) -> String {
+        serde_json::to_string_pretty(self).unwrap_or_default()
+    }
+
+    pub fn from_json(text: &str) -> Result<Self, serde_json::Error> {
+        let mut p: Params = serde_json::from_str(text)?;
+        p.clamp();
+        Ok(p)
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Preset {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    pub params: Params,
+}
+
+impl Preset {
+    fn new(name: &str, description: &str, mut params: Params) -> Self {
+        params.clamp();
+        Self {
+            name: name.to_string(),
+            description: description.to_string(),
+            params,
+        }
+    }
+}
+
+/// Built-in preset library (order is shown in the UI).
+// Presets are built by overriding fields on the default params — that
+// reads better than spelling out every field for every preset.
+#[allow(clippy::field_reassign_with_default)]
+pub fn builtin_presets() -> Vec<Preset> {
+    let c = DOMAIN_SIZE * 0.5;
+    let mut out = Vec::new();
+
+    // Campfire — the default: warm orange fire, gentle smoke, lively turbulence.
+    out.push(Preset::new(
+        "Campfire",
+        "Balanced camp fire with lazy smoke.",
+        {
+            let mut p = Params::default();
+            p.emitters = vec![
+                Emitter::new([c, 0.15, c], 1.0, 1.0, 2.4, 1.05, 1.0, 0.6),
+                Emitter::new([c - 0.9, 0.15, c + 0.4], 0.45, 0.5, 1.2, 0.5, 0.85, 0.9),
+            ];
+            p
+        },
+    ));
+
+    // Bunsen Burner — tight blue cone, almost no smoke.
+    out.push(Preset::new(
+        "Bunsen Burner",
+        "Clean blue gas flame, minimal smoke.",
+        {
+            let mut p = Params::default();
+            p.fire_palette = 2;
+            p.emitters = vec![Emitter::new(
+                [c, 0.12, c],
+                0.55,
+                1.15,
+                4.5,
+                0.03,
+                1.15,
+                0.15,
+            )];
+            p.buoyancy = 4.0;
+            p.burn_rate = 0.55;
+            p.turbulence = 0.35;
+            p.smoke_yield = 0.02;
+            p.smoke_density = 0.5;
+            p.detail = 0.35;
+            p.flame_threshold = 0.05;
+            p.temp_cooling = 1.2;
+            p
+        },
+    ));
+
+    // Torch — tall thin flame, wind-blown.
+    out.push(Preset::new(
+        "Torch",
+        "Tall narrow flame leaning in the wind.",
+        {
+            let mut p = Params::default();
+            p.emitters = vec![Emitter::new([c, 0.15, c], 0.7, 1.1, 3.4, 0.9, 1.05, 0.35)];
+            p.wind = [0.7, 0.0, 0.25];
+            p.buoyancy = 5.2;
+            p.turbulence = 0.7;
+            p.smoke_dissipation = 0.25;
+            p
+        },
+    ));
+
+    // Bonfire — big, hot, smoky, energetic.
+    out.push(Preset::new(
+        "Bonfire",
+        "Large roaring fire with a heavy smoke column.",
+        {
+            let mut p = Params::default();
+            p.grid_res = 96;
+            p.emitters = vec![
+                Emitter::new([c, 0.15, c], 1.5, 1.5, 4.5, 2.2, 1.1, 0.8),
+                Emitter::new([c + 1.3, 0.15, c - 0.5], 0.8, 0.9, 2.5, 1.2, 1.0, 1.0),
+            ];
+            p.buoyancy = 5.5;
+            p.turbulence = 1.5;
+            p.vorticity = 1.8;
+            p.smoke_density = 1.3;
+            p.smoke_yield = 0.8;
+            p.flame_intensity = 3.0;
+            p
+        },
+    ));
+
+    // Chimney Smoke — cold grey column, no flame at all.
+    out.push(Preset::new(
+        "Chimney Smoke",
+        "Cold smoke column — no combustion.",
+        {
+            let mut p = Params::default();
+            p.emitters = vec![Emitter::new([c, 0.2, c], 0.75, 1.2, 0.0, 3.0, 0.9, 0.25)];
+            p.buoyancy = 5.5;
+            p.turbulence = 0.55;
+            p.burn_rate = 0.0;
+            p.smoke_yield = 0.0;
+            p.smoke_color = [0.55, 0.57, 0.62];
+            p.smoke_flame_light = 0.0;
+            p.ambient_light = 0.55;
+            p.smoke_dissipation = 0.08;
+            p.temp_cooling = 0.5;
+            p.detail = 0.7;
+            p
+        },
+    ));
+
+    // Volcano Vent — violent dark plume with glowing core.
+    out.push(Preset::new(
+        "Volcano Vent",
+        "Violent eruption: dark ash and a hot core.",
+        {
+            let mut p = Params::default();
+            p.grid_res = 96;
+            p.pressure_iters = 28;
+            p.emitters = vec![Emitter::new([c, 0.15, c], 1.1, 1.8, 2.0, 3.2, 1.3, 1.6)];
+            p.buoyancy = 6.2;
+            p.turbulence = 2.2;
+            p.turbulence_speed = 1.2;
+            p.vorticity = 2.4;
+            p.smoke_color = [0.16, 0.15, 0.16];
+            p.smoke_density = 1.6;
+            p.smoke_flame_light = 1.8;
+            p.smoke_dissipation = 0.10;
+            p.heat_release = 3.0;
+            p
+        },
+    ));
+
+    // Blue Gas Flare — industrial flare stack look.
+    out.push(Preset::new(
+        "Gas Flare",
+        "Industrial blue flare, mostly invisible smoke.",
+        {
+            let mut p = Params::default();
+            p.fire_palette = 2;
+            p.emitters = vec![Emitter::new([c, 0.3, c], 0.5, 1.3, 3.6, 0.15, 1.05, 0.2)];
+            p.wind = [0.45, 0.0, -0.2];
+            p.buoyancy = 4.0;
+            p.smoke_yield = 0.05;
+            p.smoke_density = 0.45;
+            p.flame_intensity = 2.2;
+            p
+        },
+    ));
+
+    // Twin Jets — two angled sources colliding (shows off swirl/turbulence).
+    out.push(Preset::new(
+        "Twin Jets",
+        "Two swirling jets collide and mix.",
+        {
+            let mut p = Params::default();
+            p.emitters = vec![
+                Emitter::new([c - 1.2, 0.15, c], 0.55, 1.1, 2.6, 1.0, 1.0, 2.2),
+                Emitter::new([c + 1.2, 0.15, c], 0.55, 1.1, 2.6, 1.0, 1.0, -2.2f32.abs()),
+            ];
+            p.emitters[1].swirl = 2.2;
+            p.vorticity = 2.0;
+            p.turbulence = 1.4;
+            p
+        },
+    ));
+
+    out
+}
+
+/// Load user presets from `presets/*.json` in the given directories (later
+/// files override nothing — all are appended).  Missing dirs are fine.
+pub fn load_user_presets(dirs: &[std::path::PathBuf]) -> Vec<Preset> {
+    let mut out = Vec::new();
+    for dir in dirs {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        let mut paths: Vec<_> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|x| x == "json"))
+            .collect();
+        paths.sort();
+        for path in paths {
+            let Ok(text) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            // Accept either a full Preset object or a bare Params object.
+            if let Ok(p) = serde_json::from_str::<Preset>(&text) {
+                out.push(p);
+            } else if let Ok(params) = Params::from_json(&text) {
+                let name = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("preset")
+                    .to_string();
+                out.push(Preset {
+                    name,
+                    description: "User preset".into(),
+                    params,
+                });
+            }
+        }
+    }
+    out
+}
+
+/// Directories searched for user presets, relative to CWD and the executable.
+pub fn preset_search_dirs() -> Vec<std::path::PathBuf> {
+    let mut dirs = vec![std::path::PathBuf::from("presets")];
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(parent) = exe.parent()
+    {
+        dirs.push(parent.join("presets"));
+    }
+    dirs
+}
+
+#[cfg(test)]
+#[allow(clippy::field_reassign_with_default)] // tests deliberately poke fields
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builtin_presets_are_valid_and_distinct() {
+        let presets = builtin_presets();
+        assert!(presets.len() >= 6, "expected at least 6 built-in presets");
+        let names: Vec<&str> = presets.iter().map(|p| p.name.as_str()).collect();
+        for expected in [
+            "Campfire",
+            "Bunsen Burner",
+            "Torch",
+            "Bonfire",
+            "Chimney Smoke",
+            "Volcano Vent",
+            "Gas Flare",
+        ] {
+            assert!(names.contains(&expected), "missing preset {expected}");
+        }
+        // Campfire must have fuel+smoke; Chimney must have no fuel.
+        let camp = presets.iter().find(|p| p.name == "Campfire").unwrap();
+        assert!(
+            camp.params
+                .emitters
+                .iter()
+                .any(|e| e.fuel > 0.0 && e.smoke > 0.0)
+        );
+        let chim = presets.iter().find(|p| p.name == "Chimney Smoke").unwrap();
+        assert!(chim.params.emitters.iter().all(|e| e.fuel == 0.0));
+        assert!(chim.params.emitters.iter().any(|e| e.smoke > 0.0));
+        // Blue presets use palette 2.
+        let bunsen = presets.iter().find(|p| p.name == "Bunsen Burner").unwrap();
+        assert_eq!(bunsen.params.fire_palette, 2);
+    }
+
+    #[test]
+    fn params_json_roundtrip() {
+        let mut p = Params::default();
+        p.buoyancy = 7.25;
+        p.emitters
+            .push(Emitter::new([1.0, 0.2, 2.0], 0.5, 1.5, 3.0, 1.0, 1.1, 0.4));
+        let text = p.to_json();
+        let back = Params::from_json(&text).expect("roundtrip");
+        assert!((back.buoyancy - 7.25).abs() < 1e-6);
+        assert_eq!(back.emitters.len(), p.emitters.len());
+        assert!((back.emitters[1].position[2] - 2.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn preset_json_roundtrip() {
+        let presets = builtin_presets();
+        let text = serde_json::to_string(&presets[0]).unwrap();
+        let back: Preset = serde_json::from_str(&text).unwrap();
+        assert_eq!(back.name, presets[0].name);
+    }
+
+    #[test]
+    fn clamp_limits_values() {
+        let mut p = Params::default();
+        p.buoyancy = 1000.0;
+        p.grid_res = 9999;
+        p.fire_palette = 99;
+        p.emitters[0].radius = -5.0;
+        p.clamp();
+        assert!(p.buoyancy <= 16.0);
+        assert!(p.grid_res <= 128);
+        assert!(p.fire_palette <= 3);
+        assert!(p.emitters[0].radius >= 0.05);
+    }
+
+    #[test]
+    fn emitter_cap_enforced() {
+        let mut p = Params::default();
+        for _ in 0..10 {
+            p.emitters.push(Emitter::default());
+        }
+        p.clamp();
+        assert_eq!(p.emitters.len(), MAX_EMITTERS);
+    }
+}
