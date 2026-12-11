@@ -64,7 +64,7 @@ pub struct AppState {
     pub zoom_to_cursor: bool,
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum DragKind {
     Orbit,
     Pan,

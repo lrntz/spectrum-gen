@@ -78,7 +78,8 @@ impl CameraRig {
         // direction on screen (drag right -> view moves right, scene
         // shifts left; drag up -> view moves up).  Pure screen-plane
         // motion along right/up — never forwards/backwards.
-        let (right, up, _) = basis(&self.goal);
+        // NOTE: basis() returns (forward, right, up) — destructure carefully.
+        let (_, right, up) = basis(&self.goal);
         let s = self.goal.dist * 0.0010;
         for i in 0..3 {
             self.goal.target[i] += (dx * right[i] - dy * up[i]) * s;

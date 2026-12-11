@@ -5,6 +5,29 @@ Newest first. Each entry: what changed, why, and how it was verified.
 
 ---
 
+## 2026-12-11 — v0.2.2: left button no longer moves camera; pan axis bug fix
+
+User spec: LMB must not rotate the camera; Shift+MMB pans the camera
+up/down/left/right with the mouse (screen-plane only, never forward).
+
+- **Removed all left-button camera gestures** (orbit/pan/dolly).
+  Viewport navigation is now MMB-only (+ wheel/pinch, numpad,
+  right-drag pan convenience retained).
+- **Root-cause bug in `CameraRig::pan`**: it destructured
+  `basis()` as `(right, up, _)` but `basis()` returns
+  `(forward, right, up)` — horizontal pan was actually moving the
+  camera forward/back and vertical pan sideways. This caused the
+  original "pan moves forward / inverted" reports. Fixed to
+  `(_, right, up)` with camera-centric signs:
+  target += (dx*right − dy*up)·s — mouse right → camera right,
+  mouse up → camera up, etc.
+- Verified via env-gated camera debug log
+  (`SPECTRUM_DEBUG_CAMERA=1` prints drag kind + goal state):
+  drag right → target +2.09x/−1.76z (pure +right, y unchanged);
+  drag up → +2.60y (pure +up); drags reverse exactly; LMB drag
+  produces no camera movement. Screenshots confirm scene shifts
+  opposite the camera motion with grid angle unchanged (pure pan).
+
 ## 2026-12-11 — v0.2.1: Blender camera direction fixes
 
 User feedback: v0.2.0 navigation was grab-world style, not Blender.

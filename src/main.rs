@@ -590,6 +590,7 @@ struct Runtime {
     export_dir: PathBuf,
     export_counter: u32,
     modifiers: ModifiersState,
+    cam_debug: bool,
 }
 
 impl Runtime {
@@ -695,6 +696,7 @@ impl Runtime {
             export_dir: PathBuf::from("exports/sequence"),
             export_counter: 0,
             modifiers: ModifiersState::default(),
+            cam_debug: std::env::var_os("SPECTRUM_DEBUG_CAMERA").is_some(),
         })
     }
 
@@ -1153,25 +1155,34 @@ impl ApplicationHandler for App {
                         ui::DragKind::Pan => rt.camera.pan(dx, dy),
                         ui::DragKind::Dolly => rt.camera.zoom((dy * 0.005).exp()),
                     }
+                    if rt.cam_debug {
+                        let g = &rt.camera.goal;
+                        eprintln!(
+                            "[cam] drag={kind:?} dx={dx:.0} dy={dy:.0} -> yaw={:.2} pitch={:.2} dist={:.2} target={:?}",
+                            g.yaw, g.pitch, g.dist, g.target
+                        );
+                    }
                 }
             }
             WindowEvent::MouseInput { state, button, .. } => {
                 let (x, y) = rt.app.cursor_phys;
                 if *state == ElementState::Pressed && rt.cursor_in_viewport(x, y) {
-                    // Blender navigation: middle-drag orbits, Shift+middle
-                    // pans, Ctrl+middle dollies.  Left-drag orbits and
-                    // right-drag / Shift+left pan are kept as conveniences
-                    // for trackpad/mouse users without a middle button.
+                    // Blender navigation only: middle-drag orbits,
+                    // Shift+middle pans (in the drag direction), Ctrl+middle
+                    // dollies.  The left mouse button never moves the camera
+                    // (Blender reserves it for tools/selection); right-drag
+                    // pan is kept as a convenience for mice without a wheel
+                    // click.
                     let kind = match button {
-                        MouseButton::Middle if rt.modifiers.control_key() => ui::DragKind::Dolly,
-                        MouseButton::Middle if rt.modifiers.shift_key() => ui::DragKind::Pan,
-                        MouseButton::Middle => ui::DragKind::Orbit,
-                        MouseButton::Right => ui::DragKind::Pan,
-                        _ if rt.modifiers.shift_key() => ui::DragKind::Pan,
-                        _ if rt.modifiers.control_key() => ui::DragKind::Dolly,
-                        _ => ui::DragKind::Orbit,
+                        MouseButton::Middle if rt.modifiers.control_key() => {
+                            Some(ui::DragKind::Dolly)
+                        }
+                        MouseButton::Middle if rt.modifiers.shift_key() => Some(ui::DragKind::Pan),
+                        MouseButton::Middle => Some(ui::DragKind::Orbit),
+                        MouseButton::Right => Some(ui::DragKind::Pan),
+                        _ => None,
                     };
-                    rt.app.dragging = Some(kind);
+                    rt.app.dragging = kind;
                 } else if *state == ElementState::Released {
                     rt.app.dragging = None;
                 }
