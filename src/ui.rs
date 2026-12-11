@@ -20,6 +20,7 @@ pub struct UiActions {
     pub step_once: bool,
     pub screenshot: bool,
     pub export_sequence: bool,
+    pub export_vdb: bool,
     pub frame_camera: bool,
     pub save_preset: Option<String>,
 }
@@ -58,10 +59,15 @@ pub struct AppState {
     pub want_step: bool,
     pub want_screenshot: bool,
     pub want_export: bool,
+    pub want_export_vdb: bool,
     pub want_frame_camera: bool,
     pub want_save: Option<String>,
     /// Blender-style wheel zoom keeps the cursor point under the cursor.
     pub zoom_to_cursor: bool,
+    // view gizmo interaction state
+    pub gizmo_active: bool,
+    pub gizmo_moved: f32,
+    pub gizmo_press: Option<egui::Pos2>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -135,9 +141,13 @@ impl AppState {
             want_step: false,
             want_screenshot: false,
             want_export: false,
+            want_export_vdb: false,
             want_frame_camera: false,
             want_save: None,
             zoom_to_cursor: false,
+            gizmo_active: false,
+            gizmo_moved: 0.0,
+            gizmo_press: None,
         }
     }
 
@@ -215,7 +225,143 @@ fn color_row(ui: &mut egui::Ui, label: &str, value: &mut [f32; 3]) {
 
 const PALETTES: [&str; 4] = ["Inferno", "Ember", "Blue Gas", "Toxic"];
 
-pub fn draw(ui: &mut egui::Ui, state: &mut AppState, perf: &PerfInfo) -> UiActions {
+/// Blender-style view gizmo (top-right of the viewport): an orientation
+/// sphere with X/Y/Z axes.  Dragging orbits (with 90° angle snapping);
+/// clicking an axis tip snaps to that orthographic-style view.
+fn view_gizmo(
+    ui: &mut egui::Ui,
+    viewport: egui::Rect,
+    state: &mut AppState,
+    camera: &mut crate::camera::CameraRig,
+) {
+    let radius = 46.0;
+    let center = egui::pos2(
+        viewport.max.x - radius - 16.0,
+        viewport.min.y + radius + 16.0,
+    );
+    let painter = ui.painter_at(viewport);
+    let (fwd, right, up) = camera.basis();
+    let dot3 = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let axes: [([f32; 3], Color32, &str); 3] = [
+        ([1.0, 0.0, 0.0], Color32::from_rgb(235, 95, 85), "X"),
+        ([0.0, 1.0, 0.0], Color32::from_rgb(130, 215, 115), "Y"),
+        ([0.0, 0.0, 1.0], Color32::from_rgb(100, 160, 250), "Z"),
+    ];
+    let tip_of = |axis: [f32; 3], sign: f32| -> egui::Pos2 {
+        let d = egui::vec2(dot3(axis, right) * sign, -dot3(axis, up) * sign);
+        center + d * (radius * 0.82)
+    };
+
+    // --- interaction ---
+    let (down, delta, origin) = ui.ctx().input(|i| {
+        let p = &i.pointer;
+        (p.primary_down(), p.delta(), p.press_origin())
+    });
+    if down {
+        if let Some(o) = origin
+            && (o - center).length() <= radius + 8.0
+        {
+            if !state.gizmo_active {
+                state.gizmo_active = true;
+                state.gizmo_moved = 0.0;
+                state.gizmo_press = Some(o);
+            }
+            if delta != egui::Vec2::ZERO {
+                camera.orbit(delta.x, delta.y);
+                camera.snap_angles();
+                state.gizmo_moved += delta.length();
+            }
+        }
+    } else if state.gizmo_active {
+        state.gizmo_active = false;
+        if state.gizmo_moved < 6.0
+            && let Some(o) = state.gizmo_press
+        {
+            let mut best: Option<(f32, [f32; 3], f32)> = None;
+            for (axis, _, _) in axes {
+                for sign in [1.0f32, -1.0] {
+                    let tip = tip_of(axis, sign);
+                    let dist = (o - tip).length();
+                    if dist < 20.0 && best.as_ref().is_none_or(|(b, _, _)| dist < *b) {
+                        best = Some((dist, axis, sign));
+                    }
+                }
+            }
+            if let Some((_, axis, sign)) = best {
+                if axis == [1.0, 0.0, 0.0] {
+                    camera.goal.yaw = sign * std::f32::consts::FRAC_PI_2;
+                    camera.goal.pitch = 0.0;
+                } else if axis == [0.0, 0.0, 1.0] {
+                    camera.goal.yaw = if sign > 0.0 {
+                        0.0
+                    } else {
+                        std::f32::consts::PI
+                    };
+                    camera.goal.pitch = 0.0;
+                } else {
+                    camera.goal.pitch = if sign > 0.0 { 1.45 } else { -1.35 };
+                }
+            }
+        }
+        state.gizmo_press = None;
+        state.gizmo_moved = 0.0;
+    }
+
+    // --- painting ---
+    painter.circle_filled(
+        center,
+        radius,
+        Color32::from_rgba_unmultiplied(12, 16, 23, 205),
+    );
+    painter.circle_stroke(
+        center,
+        radius,
+        egui::Stroke::new(1.0, Color32::from_rgb(90, 102, 120)),
+    );
+    for (axis, col, _) in axes {
+        let tip = tip_of(axis, -1.0);
+        let dim = Color32::from_rgba_unmultiplied(col.r() / 2, col.g() / 2, col.b() / 2, 140);
+        painter.line_segment([center, tip], egui::Stroke::new(1.5, dim));
+    }
+    for (axis, col, label) in axes {
+        let tip = tip_of(axis, 1.0);
+        let facing = dot3(axis, fwd) < 0.0;
+        let c = if facing {
+            col
+        } else {
+            Color32::from_rgba_unmultiplied(col.r() / 2, col.g() / 2, col.b() / 2, 170)
+        };
+        painter.line_segment([center, tip], egui::Stroke::new(2.0, c));
+        painter.circle_filled(tip, 2.5, c);
+        let dir = tip - center;
+        if dir.length() > 1.0 {
+            let label_pos = center + dir.normalized() * (radius * 0.82 + 9.0);
+            painter.text(
+                label_pos,
+                Align2::CENTER_CENTER,
+                label,
+                egui::FontId::proportional(12.0),
+                c,
+            );
+        }
+    }
+    if camera.ortho {
+        painter.text(
+            center + egui::vec2(0.0, radius + 10.0),
+            Align2::CENTER_CENTER,
+            "ORTHO",
+            egui::FontId::proportional(10.0),
+            ACCENT,
+        );
+    }
+}
+
+pub fn draw(
+    ui: &mut egui::Ui,
+    state: &mut AppState,
+    perf: &PerfInfo,
+    camera: &mut crate::camera::CameraRig,
+) -> UiActions {
     let mut actions = UiActions::default();
     let ctx = ui.ctx().clone();
 
@@ -435,6 +581,17 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, perf: &PerfInfo) -> UiActio
                     {
                         actions.export_sequence = true;
                     }
+                    if ui
+                        .button(RichText::new("Export OpenVDB (.vdb)").size(13.0))
+                        .clicked()
+                    {
+                        actions.export_vdb = true;
+                    }
+                    ui.label(
+                        RichText::new("VDB: density/fuel/temperature grids for Blender/Houdini.")
+                            .color(TEXT_MUTED)
+                            .size(11.0),
+                    );
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
                         ui.add(
@@ -746,6 +903,12 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, perf: &PerfInfo) -> UiActio
                             );
                             color_row(ui, "Background", &mut state.params.background);
                             ui.checkbox(
+                                &mut state.params.transparent_background,
+                                RichText::new("Transparent background (export alpha)")
+                                    .color(TEXT_MAIN)
+                                    .size(12.5),
+                            );
+                            ui.checkbox(
                                 &mut state.params.show_floor,
                                 RichText::new("Studio floor").color(TEXT_MAIN).size(12.5),
                             );
@@ -909,28 +1072,32 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, perf: &PerfInfo) -> UiActio
         .show(ui, |ui| {
             let rect = ui.max_rect();
             state.viewport_rect = rect;
-            // Hint pill (bottom centre) + camera buttons (top left), painted
-            // as egui widgets in an overlay area without consuming the centre.
-            let painter = ui.painter_at(rect);
-            let hint = "Middle-drag — orbit   ·   Shift+Middle-drag — pan   ·   Ctrl+Middle-drag — dolly   ·   Wheel — zoom   ·   Numpad 1/3/7 — views · 5 — ortho · Home — frame";
-            let hint_rect = egui::Rect::from_center_size(
-                egui::pos2(rect.center().x, rect.bottom() - 22.0),
-                Vec2::new(460.0, 24.0),
-            );
-            painter.rect_filled(hint_rect, CornerRadius::same(12), Color32::from_rgba_unmultiplied(10, 13, 20, 165));
-            painter.text(
-                hint_rect.center(),
-                Align2::CENTER_CENTER,
-                hint,
-                egui::FontId::proportional(11.5),
-                TEXT_MUTED,
-            );
-            if ui.put(egui::Rect::from_min_size(egui::pos2(rect.min.x + 10.0, rect.min.y + 10.0), Vec2::new(118.0, 28.0)), egui::Button::new("Reset camera")).clicked() {
+            // Camera buttons (top left) + Blender-style view gizmo (top right).
+            if ui
+                .put(
+                    egui::Rect::from_min_size(
+                        egui::pos2(rect.min.x + 10.0, rect.min.y + 10.0),
+                        Vec2::new(118.0, 28.0),
+                    ),
+                    egui::Button::new("Reset camera"),
+                )
+                .clicked()
+            {
                 actions.frame_camera = true;
             }
-            if ui.put(egui::Rect::from_min_size(egui::pos2(rect.min.x + 136.0, rect.min.y + 10.0), Vec2::new(118.0, 28.0)), egui::Button::new("Frame domain")).clicked() {
+            if ui
+                .put(
+                    egui::Rect::from_min_size(
+                        egui::pos2(rect.min.x + 136.0, rect.min.y + 10.0),
+                        Vec2::new(118.0, 28.0),
+                    ),
+                    egui::Button::new("Frame domain"),
+                )
+                .clicked()
+            {
                 actions.frame_camera = true;
             }
+            view_gizmo(ui, rect, state, camera);
         });
 
     if state.pending_reset {
@@ -943,6 +1110,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, perf: &PerfInfo) -> UiActio
     state.want_step |= actions.step_once;
     state.want_screenshot |= actions.screenshot;
     state.want_export |= actions.export_sequence;
+    state.want_export_vdb |= actions.export_vdb;
     state.want_frame_camera |= actions.frame_camera;
     if actions.save_preset.is_some() {
         state.want_save = actions.save_preset.clone();

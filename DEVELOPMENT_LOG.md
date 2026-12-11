@@ -5,6 +5,45 @@ Newest first. Each entry: what changed, why, and how it was verified.
 
 ---
 
+## 2026-12-11 — v0.3.0: OpenVDB export, transparent rendering, view gizmo, export parity fixes
+
+- **OpenVDB export** (`src/vdb.rs`, spec in `docs/OPENVDB.md` derived
+  from OpenVDB v12.1.0 sources): hand-written minimal uncompressed
+  FloatGrid writer (file v224, COMPRESS_NONE, tag-6 buffers,
+  topology/buffers phase split, AffineMap with baked Y-up→Z-up
+  rotation, creator deliberately not "Houdini…"). Three grids per
+  file: density (smoke), fuel, temperature. Blender-first transform
+  choice is documented in OPENVDB.md §5c/§9 (Houdini users rotate
+  the object −90° about X). Escape: `--vdb-out file.vdb` (single) or
+  a directory (per-frame `frame_%04d.vdb`); UI button exports the
+  current frame to `exports/volumetric_<ts>.vdb`.
+  **Validated end-to-end in Blender 4.5**: imports without errors,
+  world bounds exactly the rotated 8-unit domain, and a Cycles
+  render through a Principled Volume shows the upright smoke plume.
+  (Blender 5.0's Python volume API changed; the file format is
+  identical.) Byte-exact layout test for the spec's 64³ worked
+  example (1,272,014 bytes, offsets 165/190158/1272014).
+- **Transparent background**: `Params.transparent_background` (+
+  `--transparent`): shader skips background/floor/vignette/bounds,
+  outputs alpha = 1−transmittance (packed in `RenderUniform.misc.z`).
+  Verified: corner pixels A=0, plume core A≈196.
+- **View gizmo**: Blender-style orientation sphere (top-right of
+  viewport) — drag to orbit with 90° angle snapping (0.12 rad
+  threshold), click an axis tip to snap to that view, ORTHO badge
+  when ortho is active. Camera passed into `ui::draw`.
+- **Export/viewport parity** (audit-driven): the big one — windowed
+  exports read back the BGRA surface-format offscreen as if RGBA,
+  swapping R↔B in every PNG (headless unaffected). Windowed
+  offscreen is now always `Rgba8UnormSrgb`. Also: steps + camera
+  frozen at export click, fixed 1/60·ts timestep during windowed
+  export (was wall-clock), readback stall no longer leaks into dt,
+  headless camera defaults now exactly the windowed defaults
+  (40.107°/18.335°), `--steps` clamped 16–384, flipbook fps default
+  60. Verified via windowed UI: 120-frame PNG sequence, first frame
+  flame pixel R−B=+157 (orange, was blue-channel-dominant).
+- **Removed the hint pill** at the bottom of the viewport (its
+  fixed-width dark bar showed behind only the middle of the text).
+
 ## 2026-12-11 — v0.2.3: invert horizontal orbit
 
 Per user feedback ("invert rotate left and right and you're good"):

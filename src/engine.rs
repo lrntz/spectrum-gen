@@ -871,7 +871,11 @@ impl Engine {
             misc: [
                 if camera.ortho { 1.0 } else { 0.0 },
                 camera.current.dist * tan_half,
-                0.0,
+                if params.transparent_background {
+                    1.0
+                } else {
+                    0.0
+                },
                 0.0,
             ],
         };
@@ -1164,6 +1168,90 @@ impl Engine {
         buffer.unmap();
         let centroid_y = if sum_s > 0.0 { sum_y / sum_s } else { 0.0 };
         Some((mx, my, mz, mv, nonzero, centroid_y, top_y))
+    }
+
+    /// Read back the current scalar fields (smoke, fuel, temperature),
+    /// each a dense `grid_res³` array with index `x + nx*(y + ny*z)`.
+    /// Used by the OpenVDB exporter.
+    pub fn readback_scalars(&self) -> Option<(Vec<f32>, Vec<f32>, Vec<f32>)> {
+        let g = self.grid_res as usize;
+        let texture = &self.scal[self.cur_scal];
+        let raw_row = (g * 8) as u32;
+        let bpr = align_up(raw_row, 256);
+        let size = bpr as u64 * (g * g) as u64;
+        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("scalars readback"),
+            size,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("scalars readback"),
+            });
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture,
+                mip_level: 0,
+                origin: Default::default(),
+                aspect: Default::default(),
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(bpr),
+                    rows_per_image: Some(g as u32),
+                },
+            },
+            wgpu::Extent3d {
+                width: g as u32,
+                height: g as u32,
+                depth_or_array_layers: g as u32,
+            },
+        );
+        self.queue.submit([encoder.finish()]);
+        let (tx, rx) = mpsc::channel();
+        buffer.slice(..).map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        loop {
+            self.device.poll(wgpu::PollType::Poll).ok();
+            match rx.try_recv() {
+                Ok(Ok(())) => break,
+                Ok(Err(_)) => return None,
+                Err(mpsc::TryRecvError::Empty) => {
+                    self.device.poll(wgpu::PollType::wait_indefinitely()).ok();
+                }
+                Err(mpsc::TryRecvError::Disconnected) => return None,
+            }
+        }
+        let slice = buffer.slice(..);
+        let mapped = slice.get_mapped_range().ok()?;
+        let mut smoke = Vec::with_capacity(g * g * g);
+        let mut fuel = Vec::with_capacity(g * g * g);
+        let mut temp = Vec::with_capacity(g * g * g);
+        for z in 0..g {
+            for y in 0..g {
+                let row_start = (z * g + y) * bpr as usize;
+                for x in 0..g {
+                    let o = row_start + x * 8;
+                    smoke.push(decode_f16(u16::from_le_bytes([mapped[o], mapped[o + 1]])));
+                    fuel.push(decode_f16(u16::from_le_bytes([
+                        mapped[o + 2],
+                        mapped[o + 3],
+                    ])));
+                    temp.push(decode_f16(u16::from_le_bytes([
+                        mapped[o + 4],
+                        mapped[o + 5],
+                    ])));
+                }
+            }
+        }
+        drop(mapped);
+        buffer.unmap();
+        Some((smoke, fuel, temp))
     }
 
     /// Read back an RGBA8 texture into tightly packed RGBA bytes (blocking).

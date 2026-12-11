@@ -142,6 +142,10 @@ pub struct Params {
     pub resolution_scale: f32,
     /// Background gradient top colour (linear HDR).
     pub background: [f32; 3],
+    /// Render with transparent background (alpha = volume coverage).
+    /// Affects exports; the viewport preview shows the volume on black.
+    #[serde(default)]
+    pub transparent_background: bool,
     pub show_floor: bool,
     pub show_bounds: bool,
     /// Automatically trade raymarch steps for frame-rate.
@@ -194,6 +198,7 @@ impl Default for Params {
             exposure: 1.05,
             resolution_scale: 1.0,
             background: v3(0.02, 0.03, 0.05),
+            transparent_background: false,
             show_floor: true,
             show_bounds: false,
             auto_quality: true,

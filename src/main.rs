@@ -11,6 +11,7 @@ mod camera;
 mod engine;
 mod params;
 mod ui;
+mod vdb;
 
 use camera::CameraRig;
 use engine::Engine;
@@ -49,6 +50,8 @@ struct Cli {
     flip_cols: Option<u32>,
     fps: f32,
     sets: Vec<String>,
+    transparent: bool,
+    vdb_out: Option<PathBuf>,
 }
 
 impl Default for Cli {
@@ -62,8 +65,8 @@ impl Default for Cli {
             height: 720,
             out: PathBuf::from("exports/sequence"),
             snapshot: None,
-            azimuth_deg: 40.0,
-            elevation_deg: 18.0,
+            azimuth_deg: 40.107,
+            elevation_deg: 18.335,
             distance: DOMAIN_SIZE * 1.38,
             steps: None,
             grid: None,
@@ -72,8 +75,10 @@ impl Default for Cli {
             dump_out: None,
             flipbook: false,
             flip_cols: None,
-            fps: 24.0,
+            fps: 60.0,
             sets: Vec::new(),
+            transparent: false,
+            vdb_out: None,
         }
     }
 }
@@ -97,9 +102,9 @@ OPTIONS:
   --width <N> --height <N>         Render size (default 1280x720)
   --out <DIR>                      Sequence output directory (default exports/sequence)
   --snapshot <FILE.png>            Save a single PNG after warmup
-  --azimuth <DEG>                  Camera azimuth (default 40)
-  --elevation <DEG>                Camera elevation (default 18)
-  --distance <F>                   Camera distance (default 14)
+  --azimuth <DEG>                  Camera azimuth (default 40.1)
+  --elevation <DEG>                Camera elevation (default 18.3)
+  --distance <F>                   Camera distance (default 11.04)
   --steps <N>                      Raymarch steps override
   --grid <N>                       Simulation grid resolution (48/64/96/128)
   --time-scale <F>                 Simulation time scale
@@ -108,11 +113,17 @@ OPTIONS:
   --flipbook                       Also pack the sequence into flipbook.png
                                    (+ flipbook.json metadata) in --out dir
   --flip-cols <N>                  Flipbook columns (default: ceil(sqrt(frames)))
-  --fps <N>                        FPS recorded in flipbook metadata (default 24)
+  --fps <N>                        FPS recorded in flipbook metadata (default 60)
   --set <KEY=VALUE>                Override a parameter (repeatable, headless).
                                    KEY is a snake_case Params field, e.g.
                                    --set buoyancy=0 --set smoke_density=3
                                    --set fire_palette=2 --set wind=[1,0,0]
+  --transparent                    Render with transparent background
+                                   (alpha = flame/smoke coverage, no floor)
+  --vdb-out <PATH>                 Export OpenVDB volumetrics (.vdb with
+                                   density/fuel/temperature grids).  A .vdb
+                                   path writes one file (single frame); a
+                                   directory writes frame_%04d.vdb per frame
   -h, --help                       Show this help
 ";
 
@@ -209,6 +220,8 @@ fn parse_cli() -> Result<Cli, String> {
                     .map_err(|_| "bad --fps".to_string())?
             }
             "--set" => cli.sets.push(next_val(&args, &mut i, a)?),
+            "--transparent" => cli.transparent = true,
+            "--vdb-out" => cli.vdb_out = Some(PathBuf::from(next_val(&args, &mut i, a)?)),
             other => {
                 if other.starts_with("--") {
                     return Err(format!("unknown option: {other}\n\n{HELP}"));
@@ -366,6 +379,52 @@ fn apply_set_overrides(par: &mut Params, sets: &[String]) -> Result<(), String> 
     Ok(())
 }
 
+fn vdb_frame_path(out: &Path, frame: u32, frames: u32) -> PathBuf {
+    let is_vdb = out.extension().is_some_and(|e| e == "vdb");
+    if frames <= 1 && is_vdb {
+        out.to_path_buf()
+    } else {
+        let dir: &Path = if is_vdb {
+            out.parent().unwrap_or(Path::new("."))
+        } else {
+            out
+        };
+        dir.join(format!("frame_{frame:04}.vdb"))
+    }
+}
+
+/// Export the current simulation fields as an OpenVDB file with
+/// density (smoke), fuel and temperature grids.
+fn write_vdb_from_engine(engine: &Engine, path: &Path) -> Result<(), String> {
+    let (smoke, fuel, temp) = engine
+        .readback_scalars()
+        .ok_or("scalar field readback failed")?;
+    let g = engine.grid_res;
+    let grids = vec![
+        vdb::GridData {
+            name: "density".into(),
+            dims: (g, g, g),
+            values: smoke,
+        },
+        vdb::GridData {
+            name: "fuel".into(),
+            dims: (g, g, g),
+            values: fuel,
+        },
+        vdb::GridData {
+            name: "temperature".into(),
+            dims: (g, g, g),
+            values: temp,
+        },
+    ];
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    vdb::write_vdb(path, &grids, DOMAIN_SIZE / g as f32).map_err(|e| e.to_string())
+}
+
 fn run_headless(cli: Cli) -> Result<(), String> {
     let merged = params::all_presets();
     let (mut par, preset_name) = load_preset_params(cli.preset.as_deref(), &merged);
@@ -381,7 +440,11 @@ fn run_headless(cli: Cli) -> Result<(), String> {
         par.time_scale = ts;
     }
     apply_set_overrides(&mut par, &cli.sets)?;
+    if cli.transparent {
+        par.transparent_background = true;
+    }
     par.clamp();
+    let steps_override = cli.steps.map(|s| s.clamp(16, 384));
 
     let (_instance, _adapter, device, queue) = pollster::block_on(init_gpu(None))?;
     let info_name = "(headless)";
@@ -460,7 +523,7 @@ fn run_headless(cli: Cli) -> Result<(), String> {
             &camera,
             &view,
             (width, height),
-            cli.steps,
+            steps_override,
         );
         engine.queue.submit([encoder.finish()]);
         let rgba = engine
@@ -468,6 +531,11 @@ fn run_headless(cli: Cli) -> Result<(), String> {
             .ok_or("readback failed")?;
         save_png(snap, &rgba, width, height)?;
         eprintln!("snapshot saved: {}", snap.display());
+        if let Some(vdb_out) = &cli.vdb_out {
+            let path = vdb_frame_path(vdb_out, 0, 1);
+            write_vdb_from_engine(&engine, &path)?;
+            eprintln!("vdb saved: {}", path.display());
+        }
         return Ok(());
     }
 
@@ -482,6 +550,22 @@ fn run_headless(cli: Cli) -> Result<(), String> {
     }
     let mut flip_frames: Vec<Vec<u8>> = Vec::new();
     for f in 0..cli.frames {
+        if let Some(vdb_out) = &cli.vdb_out {
+            // VDB mode: export fields per frame (no raster render needed).
+            let path = vdb_frame_path(vdb_out, f, cli.frames);
+            write_vdb_from_engine(&engine, &path)?;
+            if f % 20 == 0 || f + 1 == cli.frames {
+                eprintln!(
+                    "vdb frame {}/{} -> {} ({:.1}s elapsed)",
+                    f + 1,
+                    cli.frames,
+                    path.display(),
+                    t0.elapsed().as_secs_f32()
+                );
+            }
+            engine.step(&par, dt);
+            continue;
+        }
         let mut encoder = engine
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -493,7 +577,7 @@ fn run_headless(cli: Cli) -> Result<(), String> {
             &camera,
             &view,
             (width, height),
-            cli.steps,
+            steps_override,
         );
         engine.queue.submit([encoder.finish()]);
         let rgba = engine
@@ -585,6 +669,8 @@ struct Runtime {
     frame_ms_ema: f32,
     effective_steps: u32,
     last_slider_steps: u32,
+    /// Raymarch steps frozen at export start (sequence matches viewport).
+    export_steps: u32,
     adapt_timer: f32,
     export_remaining: u32,
     export_dir: PathBuf,
@@ -647,7 +733,11 @@ impl Runtime {
 
         let gpu_name = adapter.get_info().name.clone();
         let mut engine = Engine::new(device.clone(), queue.clone(), adapter.get_info());
-        engine.set_render_format(format);
+        // IMPORTANT: render the volume into an RGBA offscreen, NOT the
+        // surface format.  On many platforms the surface is BGRA; PNG
+        // readback would then swap R<->B (orange flame -> blue).  The
+        // blit to the surface handles any source format correctly.
+        engine.set_render_format(wgpu::TextureFormat::Rgba8UnormSrgb);
 
         let egui_ctx = egui::Context::default();
         ui::apply_style(&egui_ctx);
@@ -691,6 +781,7 @@ impl Runtime {
             frame_ms_ema: 16.6,
             effective_steps: init_steps,
             last_slider_steps: init_steps,
+            export_steps: init_steps,
             adapt_timer: 0.0,
             export_remaining: 0,
             export_dir: PathBuf::from("exports/sequence"),
@@ -711,7 +802,9 @@ impl Runtime {
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: self.config.format,
+            // Always RGBA here (see Runtime::create): PNG readback assumes
+            // RGBA byte order regardless of the surface format.
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT
                 | wgpu::TextureUsages::TEXTURE_BINDING
                 | wgpu::TextureUsages::COPY_SRC,
@@ -798,7 +891,14 @@ impl Runtime {
         let sim_t0 = Instant::now();
         let should_step = self.app.playing || self.export_remaining > 0;
         if should_step {
-            let frame_dt = (dt * self.app.params.time_scale).clamp(0.0001, 0.066);
+            // During sequence export use a FIXED timestep so exported
+            // frames evolve identically to headless renders (real-dt
+            // stepping made exports drift from the viewport preview).
+            let frame_dt = if self.export_remaining > 0 {
+                (1.0 / 60.0 * self.app.params.time_scale).clamp(0.0001, 0.066)
+            } else {
+                (dt * self.app.params.time_scale).clamp(0.0001, 0.066)
+            };
             self.engine.step(&self.app.params, frame_dt);
         }
         let sim_cpu_ms = sim_t0.elapsed().as_secs_f32() * 1000.0;
@@ -806,12 +906,13 @@ impl Runtime {
         // Adaptive quality: hold roughly 60fps by trading raymarch steps.
         // The slider is authoritative when it (or a preset) changes; the
         // adaptor only nudges effective steps between checks afterwards.
-        if self.app.params.raymarch_steps != self.last_slider_steps {
+        // Frozen entirely during sequence export (steps captured at click).
+        if self.export_remaining == 0 && self.app.params.raymarch_steps != self.last_slider_steps {
             self.last_slider_steps = self.app.params.raymarch_steps;
             self.effective_steps = self.app.params.raymarch_steps;
         }
         self.adapt_timer += dt;
-        if self.app.params.auto_quality && self.adapt_timer > 0.5 {
+        if self.export_remaining == 0 && self.app.params.auto_quality && self.adapt_timer > 0.5 {
             self.adapt_timer = 0.0;
             if self.frame_ms_ema > 20.0 && self.effective_steps > 32 {
                 self.effective_steps = (self.effective_steps as f32 * 0.7) as u32;
@@ -821,7 +922,7 @@ impl Runtime {
                 self.effective_steps =
                     (self.effective_steps + 16).min(self.app.params.raymarch_steps);
             }
-        } else if !self.app.params.auto_quality {
+        } else if self.export_remaining == 0 && !self.app.params.auto_quality {
             self.effective_steps = self.app.params.raymarch_steps;
         }
         if self.effective_steps > self.app.params.raymarch_steps.max(16) {
@@ -848,7 +949,7 @@ impl Runtime {
         };
         let (output, clipped, mut textures_delta) = {
             let out = self.egui_ctx.run_ui(raw_input, |ui| {
-                ui::draw(ui, &mut self.app, &perf);
+                ui::draw(ui, &mut self.app, &perf, &mut self.camera);
             });
             (out.platform_output, out.shapes, out.textures_delta)
         };
@@ -880,6 +981,10 @@ impl Runtime {
             self.export_dir = PathBuf::from(&self.app.export_dir_name);
             self.export_remaining = self.app.sequence_frames.max(1);
             self.export_counter = 0;
+            // Freeze steps + camera so the sequence matches the viewport
+            // frame the user saw when clicking Export.
+            self.export_steps = self.effective_steps;
+            self.camera.snap();
             self.app.playing = true;
             self.app.status = format!(
                 "Exporting {} frames to {}…",
@@ -887,6 +992,18 @@ impl Runtime {
                 self.export_dir.display()
             );
             let _ = std::fs::create_dir_all(&self.export_dir);
+        }
+        if self.app.want_export_vdb {
+            self.app.want_export_vdb = false;
+            let path = PathBuf::from(format!("exports/volumetric_{}.vdb", stamp()));
+            match write_vdb_from_engine(&self.engine, &path) {
+                Ok(()) => {
+                    self.app.status = format!("OpenVDB exported: {}", path.display());
+                }
+                Err(e) => {
+                    self.app.status = format!("VDB export failed: {e}");
+                }
+            }
         }
 
         // Upload egui textures *before* acquiring the surface frame: if the
@@ -949,7 +1066,11 @@ impl Runtime {
                 &self.camera,
                 &tex_view,
                 (w, h),
-                Some(self.effective_steps),
+                Some(if self.export_remaining > 0 {
+                    self.export_steps
+                } else {
+                    self.effective_steps
+                }),
             );
             self.engine.encode_blit(
                 &mut encoder,
@@ -1042,6 +1163,8 @@ impl Runtime {
                 self.app.status = "Export failed (write error)".into();
             }
         }
+        // The blocking readback stall must not leak into the next frame's dt.
+        self.last_instant = Instant::now();
     }
 
     /// Wheel/pinch zoom.  With "Zoom to mouse cursor" (Blender default in

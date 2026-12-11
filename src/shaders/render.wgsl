@@ -15,7 +15,7 @@ struct RenderU {
     smokeCol: vec4<f32>,   // smoke rgb, detail erosion
     detailBg: vec4<f32>,   // detail scale, exposure, showFloor, showBounds
     bgColor: vec4<f32>,    // background rgb, raymarch steps
-    misc: vec4<f32>,       // ortho flag, ortho half-height at target, -, -
+    misc: vec4<f32>,       // ortho flag, ortho half-height at target, transparent flag, -
 }
 
 @group(0) @binding(0) var<uniform> u: RenderU;
@@ -258,27 +258,38 @@ fn fs_main(@builtin(position) fragPos: vec4<f32>) -> @location(0) vec4<f32> {
         }
     }
 
-    var out = backgroundColor(ro, rd);
-    out = col + trans * out;
+    // Transparent mode: no background/floor — colour is the volume
+    // emission only, alpha (below) is the coverage 1-transmittance.
+    let transparent = u.misc.z > 0.5;
+    var out = vec3<f32>(0.0);
+    if (!transparent) {
+        out = col + trans * backgroundColor(ro, rd);
+    } else {
+        out = col;
+    }
 
     // Bounds helper: brighten pixels whose ray enters/exits near an edge.
-    if (u.detailBg.w > 0.5 && tFar > 0.0) {
+    if (u.detailBg.w > 0.5 && tFar > 0.0 && !transparent) {
         let eIn = clamp((ro + rd * max(hit.x, 0.0)) / domain, vec3<f32>(0.0), vec3<f32>(1.0));
         let eOut = clamp((ro + rd * tFar) / domain, vec3<f32>(0.0), vec3<f32>(1.0));
         let g = max(edgeGlow(eIn), edgeGlow(eOut));
         out += vec3<f32>(0.10, 0.35, 0.55) * g * 0.7 * trans;
     }
 
-    // Exposure + ACES-ish filmic tonemap + gentle vignette.
+    // Exposure + ACES-ish filmic tonemap + gentle vignette (SKIPPED when
+    // transparent so exported flame colour/alpha composite cleanly).
     out *= u.detailBg.y;
-    let uv = fragPos.xy / res;
-    let vig = 1.0 - 0.28 * pow(length(uv - vec2<f32>(0.5)) * 1.35, 2.2);
-    out *= max(vig, 0.55);
+    if (!transparent) {
+        let uv = fragPos.xy / res;
+        let vig = 1.0 - 0.28 * pow(length(uv - vec2<f32>(0.5)) * 1.35, 2.2);
+        out *= max(vig, 0.55);
+    }
     let a = 2.51;
     let b = 0.03;
     let c = 2.43;
     let d = 0.59;
     let e = 0.14;
     out = clamp((out * (a * out + b)) / (out * (c * out + d) + e), vec3<f32>(0.0), vec3<f32>(1.0));
-    return vec4<f32>(out, 1.0);
+    let alpha = select(1.0, clamp(1.0 - trans, 0.0, 1.0), transparent);
+    return vec4<f32>(out, alpha);
 }

@@ -113,6 +113,19 @@ impl CameraRig {
         self.ortho = !self.ortho;
     }
 
+    /// Snap goal yaw/pitch to the nearest axis-aligned angle when close
+    /// (Blender view-gizmo behaviour): 90° steps for yaw, 0 for pitch.
+    pub fn snap_angles(&mut self) {
+        let step = std::f32::consts::FRAC_PI_2;
+        let snapped_yaw = (self.goal.yaw / step).round() * step;
+        if (self.goal.yaw - snapped_yaw).abs() < 0.12 {
+            self.goal.yaw = snapped_yaw;
+        }
+        if self.goal.pitch.abs() < 0.12 {
+            self.goal.pitch = 0.0;
+        }
+    }
+
     /// Blender-style zoom centred on a world point under the cursor:
     /// move the orbit target towards that point when zooming in (and
     /// away when zooming out) so the point stays roughly under the cursor.
