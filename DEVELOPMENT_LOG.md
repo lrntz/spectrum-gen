@@ -5,6 +5,48 @@ Newest first. Each entry: what changed, why, and how it was verified.
 
 ---
 
+## 2026-12-11 — v0.2.0: preset dedupe, slider responsiveness, big resolutions, Blender camera
+
+User-reported issues addressed:
+
+- **Campfire ×3 in preset menu** — root cause: built-in + user file +
+  the same `presets/` dir found via both CWD and exe-dir search paths.
+  Fix: search dirs deduped by canonical path, user presets deduped by
+  name, and `params::all_presets()` merges user presets as *overrides*
+  of same-named built-ins (single list everywhere: UI, headless,
+  `--dump-preset` now prefers the built-in so shipped files refresh).
+  Regression test `preset_names_are_unique_after_merge`.
+- **Sliders felt dead** — audit traced every control to its shader
+  (packing verified correct; no dead uniforms). Causes were shader
+  clamps/saturation and two `main.rs` overrides. Fixes: auto-quality
+  now syncs to the steps slider on change, starts from the preset's
+  steps (was hardcoded 128), thresholds re-centred on vsync
+  (20 ms down / 17.5 ms up); resolution-scale clamp aligned at 2.5×;
+  turbulence retuned (cell-sized stencil in q-space, amplitude ∝
+  scale, speed ×~6, clamp 20, UI 0–4); vorticity replaced with the
+  normalised Fedkiw form (clamp 8) — the old h² term was ~0.01 accel
+  in smooth flow; fuel dissipation ×3 in-shader to compete with burn;
+  swirl ×2; flame threshold ×0.6→×1.6 erosion; flame-bias remap;
+  self-shadow march strengthened; ranges compressed where travel was
+  wasted (drag 0–1 default 0.30, pressure iters 0–24 default 12,
+  dissipations, detail scale 0.5–6, emitter temp 0–1.5). Verified with
+  new `--set key=value` headless overrides: buoyancy=0 pools the plume
+  on the floor (centroidY 2.95→0.26), turbulence=4 tears it apart,
+  wind=[3,0,0] bends it — all clearly visible.
+- **Resolutions**: grid options extended to 160/192/256³ (256 = the
+  wgpu 3D-texture limit) with VRAM/pass-cost warnings in the UI
+  (7 field textures × res³ × 8 B; 256³ ≈ 940 MB — 192/256 alloc +
+  step verified headlessly). Render scale now 0.25–2.5× with a live
+  "≈W×H px" readout and >4096px warning; headless validates against
+  the adapter's texture limit with a clean error (verified: 4096×1152
+  renders, 9000px rejected, no panic).
+- **Blender camera**: middle-drag orbit, Shift+middle pan,
+  Ctrl+middle dolly, wheel/pinch zoom-to-cursor (toggleable), numpad
+  1/3/7/9 views, 2/4/6/8 orbit, 5 ortho toggle (parallel-ray path in
+  the raymarcher), Home/Numpad. frame domain. Left-drag orbit and
+  right-drag pan retained for trackpads. Verified by synthetic input:
+  MMB drag orbits, numpad-7 gives a top view. Hint pill updated.
+
 ## 2026-12-11 — Round 2: smoke self-shadow, flipbook export, v0.1.0 release build
 
 - **Smoke self-shadowing**: 4-step light march toward the sun direction

@@ -22,38 +22,42 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     // curl(N) estimated with central differences in texture space.
     let turbScale = u.buoyDrag.w;
     let q = worldCenter(gid) * (turbScale / domain())
-        + vec3<f32>(-simTime() * u.turbWind.x * 0.045, -simTime() * u.turbWind.x * 0.11, 0.0);
-    let e = 1.5 / f32(grid().x);
-    let inv2e = 1.0 / (2.0 * e);
+        + vec3<f32>(-simTime() * u.turbWind.x * 0.30, -simTime() * u.turbWind.x * 0.70, 0.0);
+    // Finite-difference step = 1.5 cells in q-space, so the stencil tracks
+    // the grid (not the texture) as turbulence scale changes.
+    let e = 1.5 * turbScale / f32(grid().x);
     let dnx = gradNoise(q, vec3<f32>(1.0, 0.0, 0.0), e); // dN/dx
     let dny = gradNoise(q, vec3<f32>(0.0, 1.0, 0.0), e); // dN/dy
     let dnz = gradNoise(q, vec3<f32>(0.0, 0.0, 1.0), e); // dN/dz
-    _ = inv2e;
     // curl = (dNz/dy - dNy/dz, dNx/dz - dNz/dx, dNy/dx - dNx/dy)
     let curlNoise = vec3<f32>(
         dny.z - dnz.y,
         dnz.x - dnx.z,
         dnx.y - dny.x,
     );
-    var turbForce = curlNoise * u.buoyDrag.z * 1.4;
+    // Amplitude scales with turbScale/domain (derived wrt world space):
+    // small scale = gentle large swirls, large scale = strong fine grain.
+    // At the default scale (3) this matches the previous 1.4 multiplier.
+    var turbForce = curlNoise * (turbScale / domain()) * u.buoyDrag.z * 3.5;
     let turbLen = length(turbForce);
-    if (turbLen > 8.0) { turbForce *= 8.0 / turbLen; }
+    if (turbLen > 20.0) { turbForce *= 20.0 / turbLen; }
     force += turbForce;
 
-    // Vorticity confinement: F = eps * (omega x grad|omega|)
+    // Vorticity confinement (Fedkiw et al.): F = eps * (grad|omega|_hat x omega).
+    // The normalised gradient keeps the force ~linear in |omega| instead of
+    // quadratic (the raw cross form was crushed by the h^2 conversion and
+    // clamped away), so the slider visibly feeds small eddies.
     let vort = u.decay.w;
     if (vort > 0.001) {
         let omega = curlVel(id, h);
-        let wmag = length(omega);
         let gx = length(curlVel(id + vec3<i32>(1, 0, 0), h)) - length(curlVel(id - vec3<i32>(1, 0, 0), h));
         let gy = length(curlVel(id + vec3<i32>(0, 1, 0), h)) - length(curlVel(id - vec3<i32>(0, 1, 0), h));
         let gz = length(curlVel(id + vec3<i32>(0, 0, 1), h)) - length(curlVel(id - vec3<i32>(0, 0, 1), h));
-        let gradW = vec3<f32>(gx, gy, gz) / (2.0 * h);
-        // Grid-unit confinement converted to world units: F_world = eps*h^2*cross_w.
-        // Clamped: the raw term grows quadratically with vel and is unstable.
-        var conf = vort * cross(omega, gradW) * h * h;
+        let gradW = vec3<f32>(gx, gy, gz);
+        let gN = gradW / (length(gradW) + 1e-4);
+        var conf = vort * cross(gN, omega) * h * 4.0;
         let confLen = length(conf);
-        if (confLen > 4.0) { conf *= 4.0 / confLen; }
+        if (confLen > 8.0) { conf *= 8.0 / confLen; }
         force += conf;
     }
 

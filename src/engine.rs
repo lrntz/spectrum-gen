@@ -43,6 +43,8 @@ struct RenderUniform {
     smoke_col: [f32; 4],
     detail_bg: [f32; 4],
     bg_color: [f32; 4],
+    /// x: ortho flag (0/1), y: ortho half-height at the target, z/w unused
+    misc: [f32; 4],
 }
 
 fn write_uniform<T>(queue: &wgpu::Queue, buffer: &wgpu::Buffer, value: &T) {
@@ -865,6 +867,12 @@ impl Engine {
                 params.background[1],
                 params.background[2],
                 steps as f32,
+            ],
+            misc: [
+                if camera.ortho { 1.0 } else { 0.0 },
+                camera.current.dist * tan_half,
+                0.0,
+                0.0,
             ],
         };
         write_uniform(&self.queue, &self.render_uniform, &uniform);

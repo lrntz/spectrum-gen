@@ -15,6 +15,7 @@ struct RenderU {
     smokeCol: vec4<f32>,   // smoke rgb, detail erosion
     detailBg: vec4<f32>,   // detail scale, exposure, showFloor, showBounds
     bgColor: vec4<f32>,    // background rgb, raymarch steps
+    misc: vec4<f32>,       // ortho flag, ortho half-height at target, -, -
 }
 
 @group(0) @binding(0) var<uniform> u: RenderU;
@@ -104,21 +105,21 @@ fn hgPhase(cosT: f32, g: f32) -> f32 {
     return (1.0 - g2) / pow(max(1.0 + g2 - 2.0 * g * cosT, 1e-4), 1.5) * 0.25;
 }
 
-fn backgroundColor(rd: vec3<f32>) -> vec3<f32> {
+fn backgroundColor(ro: vec3<f32>, rd: vec3<f32>) -> vec3<f32> {
     let bg = u.bgColor.rgb;
     let top = bg * 2.4 + vec3<f32>(0.004, 0.008, 0.018);
     var col = mix(bg * 0.55, top, smoothstep(-0.35, 0.75, rd.y));
     // Camera below horizon: floor shading.
     if (u.detailBg.z > 0.5 && rd.y < -1e-4) {
-        let tFloor = -u.camPos.y / rd.y;
+        let tFloor = -ro.y / rd.y;
         if (tFloor > 0.0) {
-            let fp = u.camPos.xyz + rd * tFloor;
+            let fp = ro + rd * tFloor;
             let fade = exp(-length(fp.xz - vec2<f32>(u.camRight.w * 0.5)) * 0.045);
             // Soft studio grid with fwidth anti-aliasing.
             let guv = fp.xz * 0.5;
             let gd = abs(fract(guv - 0.5) - 0.5) / max(fwidth(guv), vec2<f32>(1e-4));
             let gridLine = 1.0 - min(min(gd.x, gd.y), 1.0);
-            let floorCol = vec3<f32>(0.028, 0.032, 0.040) + vec3<f32>(0.05, 0.055, 0.065) * gridLine;
+            let floorCol = vec3<f32>(0.028, 0.032, 0.040) + vec3<f32>(0.05, 0.055, 0.065) * gridLine + u.bgColor.rgb * 0.35;
             // Soft contact shadow under the domain footprint (sdf falloff).
             let half = u.camRight.w * 0.5;
             let q2 = abs(fp.xz - vec2<f32>(half)) - vec2<f32>(half);
@@ -172,10 +173,18 @@ fn fs_main(@builtin(position) fragPos: vec4<f32>) -> @location(0) vec4<f32> {
     // Framebuffer y grows downwards; flip to get NDC y-up for the camera basis.
     let ndc = vec2<f32>((fragPos.x / res.x) * 2.0 - 1.0, 1.0 - (fragPos.y / res.y) * 2.0);
     let tanHalf = u.camPos.w;
-    let rd = normalize(u.camFwd.xyz
+    var rd = normalize(u.camFwd.xyz
         + u.camRight.xyz * ndc.x * tanHalf / u.camFwd.w
         + u.camUp.xyz * ndc.y * tanHalf);
-    let ro = u.camPos.xyz;
+    var ro = u.camPos.xyz;
+    if (u.misc.x > 0.5) {
+        // Orthographic (Blender numpad 5): parallel rays through a window
+        // sized like the perspective frustum at the target distance.
+        let halfH = u.misc.y;
+        let halfW = halfH / u.camFwd.w;
+        ro = ro + u.camRight.xyz * (ndc.x * halfW) + u.camUp.xyz * (ndc.y * halfH);
+        rd = u.camFwd.xyz;
+    }
     let domain = u.camRight.w;
     let time = u.camUp.w;
 
@@ -213,13 +222,13 @@ fn fs_main(@builtin(position) fragPos: vec4<f32>) -> @location(0) vec4<f32> {
                 // Flame: fuel shaped by heat and noise.
                 let heat = clamp(tempF * 1.35, 0.0, 1.0);
                 var dFlame = fuelF * heat;
-                dFlame = max(dFlame - u.fireA.z * (0.35 + 0.65 * (1.0 - n)) * 0.6, 0.0) * 1.6;
+                dFlame = max(dFlame - u.fireA.z * (0.35 + 0.65 * (1.0 - n)) * 1.6, 0.0) * 1.6;
 
                 let sigma = dSmoke * u.fireB.x * 1.7 + dFlame * 2.6;
                 if (sigma > 0.001) {
                     // Colour by heat *and* remaining fuel: white-hot core at
                     // the base cooling to deep red at the fuel-starved tip.
-                    let heatT = clamp((tempF * 0.55 + u.fireA.y) * clamp(fuelF * 1.3, 0.0, 1.0), 0.0, 1.0);
+                    let heatT = clamp((tempF * 0.40 + u.fireA.y * 1.5) * clamp(fuelF * 1.3, 0.0, 1.0), 0.0, 1.0);
                     let fc = fireColor(heatT, u.fireA.w);
                     // Flame self-emission.
                     var emission = fc * dFlame * u.fireA.x * 1.15;
@@ -230,13 +239,13 @@ fn fs_main(@builtin(position) fragPos: vec4<f32>) -> @location(0) vec4<f32> {
                     if (shadowAmt > 0.01 && dSmoke > 0.02) {
                         var sh = 0.0;
                         var sp = p + sunDir * 0.18;
-                        for (var j = 0; j < 4; j++) {
+                        for (var j = 0; j < 6; j++) {
                             if (any(sp < vec3<f32>(0.0)) || any(sp > vec3<f32>(domain))) { break; }
                             let sf = textureSampleLevel(fieldsTex, clampSamp, sp / domain, 0.0);
-                            sh += max(sf.x - 0.05, 0.0) * 0.30;
-                            sp += sunDir * 0.28;
+                            sh += max(sf.x - 0.05, 0.0) * 0.22;
+                            sp += sunDir * 0.22;
                         }
-                        sunTerm *= mix(1.0, exp(-sh * 1.4), shadowAmt);
+                        sunTerm *= mix(1.0, exp(-sh * 3.0), shadowAmt);
                     }
                     let lit = smokeCol * (u.fireB.z + sunTerm)
                         + fc * (u.fireB.y * clamp(tempF, 0.0, 1.0) * 0.85);
@@ -249,7 +258,7 @@ fn fs_main(@builtin(position) fragPos: vec4<f32>) -> @location(0) vec4<f32> {
         }
     }
 
-    var out = backgroundColor(rd);
+    var out = backgroundColor(ro, rd);
     out = col + trans * out;
 
     // Bounds helper: brighten pixels whose ray enters/exits near an edge.

@@ -166,34 +166,34 @@ impl Default for Params {
             time_scale: 1.0,
             buoyancy: 5.5,
             vorticity: 1.5,
-            drag: 0.12,
+            drag: 0.30,
             turbulence: 1.25,
             turbulence_scale: 3.0,
             turbulence_speed: 0.7,
             wind: v3(0.0, 0.0, 0.0),
-            pressure_iters: 20,
+            pressure_iters: 12,
             smoke_dissipation: 0.13,
-            fuel_dissipation: 0.12,
+            fuel_dissipation: 0.15,
             temp_cooling: 1.25,
             burn_rate: 1.05,
             heat_release: 1.25,
             smoke_yield: 0.65,
             fire_palette: 0,
-            flame_intensity: 2.6,
+            flame_intensity: 2.3,
             flame_bias: 0.15,
             flame_threshold: 0.12,
             smoke_density: 0.95,
             smoke_color: v3(0.36, 0.38, 0.43),
             smoke_flame_light: 0.7,
-            ambient_light: 0.5,
-            sun_light: 0.7,
+            ambient_light: 0.35,
+            sun_light: 1.1,
             smoke_shadow: 0.7,
             detail: 0.55,
-            detail_scale: 4.0,
+            detail_scale: 3.0,
             raymarch_steps: 128,
             exposure: 1.05,
             resolution_scale: 1.0,
-            background: v3(0.012, 0.016, 0.026),
+            background: v3(0.05, 0.07, 0.11),
             show_floor: true,
             show_bounds: false,
             auto_quality: true,
@@ -205,21 +205,21 @@ impl Default for Params {
 impl Params {
     /// Clamp every field into a sane range (used after JSON load / UI edits).
     pub fn clamp(&mut self) {
-        self.grid_res = self.grid_res.clamp(32, 128);
+        self.grid_res = self.grid_res.clamp(32, 256);
         self.substeps = self.substeps.clamp(1, 8);
         self.time_scale = self.time_scale.clamp(0.0, 4.0);
         self.buoyancy = self.buoyancy.clamp(0.0, 16.0);
         self.vorticity = self.vorticity.clamp(0.0, 6.0);
-        self.drag = self.drag.clamp(0.0, 3.0);
-        self.turbulence = self.turbulence.clamp(0.0, 8.0);
+        self.drag = self.drag.clamp(0.0, 1.0);
+        self.turbulence = self.turbulence.clamp(0.0, 4.0);
         self.turbulence_scale = self.turbulence_scale.clamp(0.2, 12.0);
-        self.turbulence_speed = self.turbulence_speed.clamp(0.0, 4.0);
+        self.turbulence_speed = self.turbulence_speed.clamp(0.0, 2.0);
         for w in &mut self.wind {
             *w = w.clamp(-6.0, 6.0);
         }
-        self.pressure_iters = self.pressure_iters.clamp(0, 80);
-        self.smoke_dissipation = self.smoke_dissipation.clamp(0.0, 3.0);
-        self.fuel_dissipation = self.fuel_dissipation.clamp(0.0, 3.0);
+        self.pressure_iters = self.pressure_iters.clamp(0, 32);
+        self.smoke_dissipation = self.smoke_dissipation.clamp(0.0, 1.5);
+        self.fuel_dissipation = self.fuel_dissipation.clamp(0.0, 1.5);
         self.temp_cooling = self.temp_cooling.clamp(0.0, 6.0);
         self.burn_rate = self.burn_rate.clamp(0.0, 6.0);
         self.heat_release = self.heat_release.clamp(0.0, 8.0);
@@ -237,10 +237,10 @@ impl Params {
         self.sun_light = self.sun_light.clamp(0.0, 3.0);
         self.smoke_shadow = self.smoke_shadow.clamp(0.0, 1.0);
         self.detail = self.detail.clamp(0.0, 1.0);
-        self.detail_scale = self.detail_scale.clamp(0.5, 12.0);
+        self.detail_scale = self.detail_scale.clamp(0.5, 6.0);
         self.raymarch_steps = self.raymarch_steps.clamp(16, 384);
         self.exposure = self.exposure.clamp(0.05, 4.0);
-        self.resolution_scale = self.resolution_scale.clamp(0.25, 1.5);
+        self.resolution_scale = self.resolution_scale.clamp(0.25, 2.5);
         for c in &mut self.background {
             *c = c.clamp(0.0, 1.0);
         }
@@ -456,10 +456,17 @@ pub fn builtin_presets() -> Vec<Preset> {
     out
 }
 
-/// Load user presets from `presets/*.json` in the given directories (later
-/// files override nothing — all are appended).  Missing dirs are fine.
+/// Load user presets from `presets/*.json` in the given directories.
+/// Duplicate names (case-insensitive) keep the first occurrence — the
+/// search dirs are deduped first, but two different files in different
+/// dirs can still share a name.
 pub fn load_user_presets(dirs: &[std::path::PathBuf]) -> Vec<Preset> {
-    let mut out = Vec::new();
+    let mut out: Vec<Preset> = Vec::new();
+    let push_unique = |p: Preset, out: &mut Vec<Preset>| {
+        if !out.iter().any(|x| x.name.eq_ignore_ascii_case(&p.name)) {
+            out.push(p);
+        }
+    };
     for dir in dirs {
         let Ok(entries) = std::fs::read_dir(dir) else {
             continue;
@@ -476,18 +483,21 @@ pub fn load_user_presets(dirs: &[std::path::PathBuf]) -> Vec<Preset> {
             };
             // Accept either a full Preset object or a bare Params object.
             if let Ok(p) = serde_json::from_str::<Preset>(&text) {
-                out.push(p);
+                push_unique(p, &mut out);
             } else if let Ok(params) = Params::from_json(&text) {
                 let name = path
                     .file_stem()
                     .and_then(|s| s.to_str())
                     .unwrap_or("preset")
                     .to_string();
-                out.push(Preset {
-                    name,
-                    description: "User preset".into(),
-                    params,
-                });
+                push_unique(
+                    Preset {
+                        name,
+                        description: "User preset".into(),
+                        params,
+                    },
+                    &mut out,
+                );
             }
         }
     }
@@ -495,14 +505,49 @@ pub fn load_user_presets(dirs: &[std::path::PathBuf]) -> Vec<Preset> {
 }
 
 /// Directories searched for user presets, relative to CWD and the executable.
+/// The same physical directory found via both routes (common when running
+/// from the repo root, where CWD == exe dir) is returned only once.
 pub fn preset_search_dirs() -> Vec<std::path::PathBuf> {
-    let mut dirs = vec![std::path::PathBuf::from("presets")];
+    let mut candidates = vec![std::path::PathBuf::from("presets")];
     if let Ok(exe) = std::env::current_exe()
         && let Some(parent) = exe.parent()
     {
-        dirs.push(parent.join("presets"));
+        candidates.push(parent.join("presets"));
+    }
+    let key = |p: &std::path::Path| -> String {
+        let abs = std::fs::canonicalize(p)
+            .unwrap_or_else(|_| std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf()));
+        let s = abs.to_string_lossy().to_string();
+        if cfg!(windows) { s.to_lowercase() } else { s }
+    };
+    let mut dirs: Vec<std::path::PathBuf> = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
+    for c in candidates {
+        let k = key(&c);
+        if !seen.contains(&k) {
+            seen.push(k);
+            dirs.push(c);
+        }
     }
     dirs
+}
+
+/// Built-in presets with user presets merged in: a user preset whose name
+/// matches a built-in (case-insensitive) *replaces* it in place; new user
+/// presets are appended.  This is the single preset list used everywhere.
+pub fn all_presets() -> Vec<Preset> {
+    let mut out = builtin_presets();
+    for user in load_user_presets(&preset_search_dirs()) {
+        if let Some(existing) = out
+            .iter_mut()
+            .find(|x| x.name.eq_ignore_ascii_case(&user.name))
+        {
+            *existing = user;
+        } else {
+            out.push(user);
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -572,7 +617,7 @@ mod tests {
         p.emitters[0].radius = -5.0;
         p.clamp();
         assert!(p.buoyancy <= 16.0);
-        assert!(p.grid_res <= 128);
+        assert!(p.grid_res <= 256);
         assert!(p.fire_palette <= 3);
         assert!(p.emitters[0].radius >= 0.05);
     }
@@ -585,6 +630,22 @@ mod tests {
         value.as_object_mut().unwrap().remove("smoke_shadow");
         let back = Params::from_json(&value.to_string()).expect("legacy JSON");
         assert!((back.smoke_shadow - 0.7).abs() < 1e-6);
+    }
+
+    #[test]
+    fn preset_names_are_unique_after_merge() {
+        // Regression: Campfire appeared 3x (built-in + CWD presets/ +
+        // exe-dir presets/ pointing at the same folder).
+        let merged = all_presets();
+        let mut names: Vec<String> = merged.iter().map(|p| p.name.to_lowercase()).collect();
+        names.sort();
+        names.dedup();
+        assert_eq!(
+            names.len(),
+            merged.len(),
+            "duplicate preset names in merged list"
+        );
+        assert_eq!(names.iter().filter(|n| *n == "campfire").count(), 1);
     }
 
     #[test]

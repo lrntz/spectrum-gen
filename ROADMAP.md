@@ -225,7 +225,7 @@ verified (command/output/perf). `[ ]` = planned, `[~]` = in progress.
 - Exit: headless run produces a watchable sequence + valid flipbook;
       a third party could import the flipbook in a game engine.
 
-### M5 - Polish: camera, quality scaling, perf [partial: adaptive steps, smooth orbit, screenshot done; GPU timestamps + tooltips pending]
+### M5 - Polish: camera, quality scaling, perf [partial: adaptive steps, Blender camera (MMB/numpad/ortho/zoom-to-cursor), screenshot done; GPU timestamps + tooltips pending]
 
 - [ ] Adaptive quality: auto march steps / pressure iterations / sim res
       vs frame budget (with manual override); resolution scaling

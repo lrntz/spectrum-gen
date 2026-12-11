@@ -60,12 +60,16 @@ pub struct AppState {
     pub want_export: bool,
     pub want_frame_camera: bool,
     pub want_save: Option<String>,
+    /// Blender-style wheel zoom keeps the cursor point under the cursor.
+    pub zoom_to_cursor: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum DragKind {
     Orbit,
     Pan,
+    /// Ctrl+drag dolly (Blender-style zoom drag).
+    Dolly,
 }
 
 pub fn apply_style(ctx: &egui::Context) {
@@ -133,6 +137,7 @@ impl AppState {
             want_export: false,
             want_frame_camera: false,
             want_save: None,
+            zoom_to_cursor: true,
         }
     }
 
@@ -486,7 +491,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, perf: &PerfInfo) -> UiActio
                                 egui::ComboBox::from_id_salt("grid_res")
                                     .selected_text(format!("{}³", state.params.grid_res))
                                     .show_ui(ui, |ui| {
-                                        for r in [48u32, 64, 80, 96, 128] {
+                                        for r in [48u32, 64, 80, 96, 128, 160, 192, 256] {
                                             ui.selectable_value(
                                                 &mut state.params.grid_res,
                                                 r,
@@ -501,6 +506,16 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, perf: &PerfInfo) -> UiActio
                                 .color(TEXT_MUTED)
                                 .size(11.0),
                         );
+                        if state.params.grid_res >= 128 {
+                            // 7 field textures (vel×2, scalars×2, pressure×2, div)
+                            // of res^3 × 8 bytes (rgba16float).
+                            let mb = (state.params.grid_res as f64).powi(3) * 56.0 / 1e6;
+                            let warn = format!(
+                                "⚠ {}³ ≈ {:.0} MB of field VRAM; sim cost rises ~8× per doubling. 256³ needs a high-end GPU.",
+                                state.params.grid_res, mb
+                            );
+                            ui.label(RichText::new(warn).color(ACCENT).size(11.0));
+                        }
                         slider_u32(
                             ui,
                             "Substeps / frame",
@@ -512,17 +527,17 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, perf: &PerfInfo) -> UiActio
                             ui,
                             "Pressure iterations",
                             &mut state.params.pressure_iters,
-                            (0, 60),
+                            (0, 24),
                             "",
                         );
                         slider_f32(ui, "Buoyancy", &mut state.params.buoyancy, (0.0, 16.0), "");
                         slider_f32(ui, "Vorticity", &mut state.params.vorticity, (0.0, 6.0), "");
-                        slider_f32(ui, "Drag", &mut state.params.drag, (0.0, 3.0), " /s");
+                        slider_f32(ui, "Drag", &mut state.params.drag, (0.0, 1.0), " /s");
                         slider_f32(
                             ui,
                             "Turbulence",
                             &mut state.params.turbulence,
-                            (0.0, 8.0),
+                            (0.0, 4.0),
                             "",
                         );
                         slider_f32(
@@ -536,7 +551,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, perf: &PerfInfo) -> UiActio
                             ui,
                             "Turbulence speed",
                             &mut state.params.turbulence_speed,
-                            (0.0, 4.0),
+                            (0.0, 2.0),
                             "",
                         );
                         slider_f32(ui, "Wind X", &mut state.params.wind[0], (-6.0, 6.0), "");
@@ -546,14 +561,14 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, perf: &PerfInfo) -> UiActio
                             ui,
                             "Smoke dissip.",
                             &mut state.params.smoke_dissipation,
-                            (0.0, 3.0),
+                            (0.0, 1.2),
                             " /s",
                         );
                         slider_f32(
                             ui,
                             "Fuel dissipation",
                             &mut state.params.fuel_dissipation,
-                            (0.0, 3.0),
+                            (0.0, 1.5),
                             " /s",
                         );
                         slider_f32(
@@ -680,7 +695,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, perf: &PerfInfo) -> UiActio
                                 ui,
                                 "Detail scale",
                                 &mut state.params.detail_scale,
-                                (0.5, 12.0),
+                                (0.5, 6.0),
                                 "",
                             );
                         });
@@ -700,8 +715,34 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, perf: &PerfInfo) -> UiActio
                                 ui,
                                 "Resolution scale",
                                 &mut state.params.resolution_scale,
-                                (0.25, 1.5),
+                                (0.25, 2.5),
                                 "×",
+                            );
+                            {
+                                let ppp = ui.ctx().pixels_per_point();
+                                let ew = (state.viewport_rect.width() * ppp * state.params.resolution_scale) as u32;
+                                let eh = (state.viewport_rect.height() * ppp * state.params.resolution_scale) as u32;
+                                if ew > 4096 || eh > 4096 {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "⚠ Rendering at ≈{ew}×{eh} px (>4096): high-end GPUs only, expect slow frames."
+                                        ))
+                                        .color(ACCENT)
+                                        .size(11.0),
+                                    );
+                                } else {
+                                    ui.label(
+                                        RichText::new(format!("Rendering at ≈{ew}×{eh} px"))
+                                            .color(TEXT_MUTED)
+                                            .size(11.0),
+                                    );
+                                }
+                            }
+                            ui.checkbox(
+                                &mut state.zoom_to_cursor,
+                                RichText::new("Zoom to mouse cursor (Blender)")
+                                    .color(TEXT_MAIN)
+                                    .size(12.5),
                             );
                             color_row(ui, "Background", &mut state.params.background);
                             ui.checkbox(
@@ -765,7 +806,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, perf: &PerfInfo) -> UiActio
                                 slider_f32(ui, "Rate", &mut e.rate, (0.0, 5.0), "×");
                                 slider_f32(ui, "Fuel", &mut e.fuel, (0.0, 12.0), "");
                                 slider_f32(ui, "Smoke", &mut e.smoke, (0.0, 12.0), "");
-                                slider_f32(ui, "Temperature", &mut e.temp, (0.0, 2.0), "");
+                                slider_f32(ui, "Temperature", &mut e.temp, (0.0, 1.5), "");
                                 slider_f32(ui, "Swirl", &mut e.swirl, (0.0, 8.0), "");
                             });
                             changed = true;
@@ -871,7 +912,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, perf: &PerfInfo) -> UiActio
             // Hint pill (bottom centre) + camera buttons (top left), painted
             // as egui widgets in an overlay area without consuming the centre.
             let painter = ui.painter_at(rect);
-            let hint = "Drag — orbit   ·   Right-drag / Shift-drag — pan   ·   Wheel — zoom   ·   Space — play/pause";
+            let hint = "Middle-drag — orbit   ·   Shift+Middle-drag — pan   ·   Ctrl+Middle-drag — dolly   ·   Wheel — zoom to cursor   ·   Numpad 1/3/7 — views · 5 — ortho · Home — frame";
             let hint_rect = egui::Rect::from_center_size(
                 egui::pos2(rect.center().x, rect.bottom() - 22.0),
                 Vec2::new(460.0, 24.0),

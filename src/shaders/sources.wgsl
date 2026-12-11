@@ -38,7 +38,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let relXZ = vec3<f32>(rel.x, 0.0, rel.z);
         let rLen = max(length(relXZ), 1e-4);
         let tangent = vec3<f32>(-relXZ.z, 0.0, relXZ.x) / rLen;
-        vel += tangent * swirl * fall * dti * 3.0;
+        vel += tangent * swirl * fall * dti * 6.0;
         vel.y += fall * rate * dti * 2.4;
         // Slight inward pull at the rim keeps the column coherent.
         vel -= (relXZ / rLen) * fall * dti * 0.4;

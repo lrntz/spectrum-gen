@@ -48,6 +48,7 @@ struct Cli {
     flipbook: bool,
     flip_cols: Option<u32>,
     fps: f32,
+    sets: Vec<String>,
 }
 
 impl Default for Cli {
@@ -72,6 +73,7 @@ impl Default for Cli {
             flipbook: false,
             flip_cols: None,
             fps: 24.0,
+            sets: Vec::new(),
         }
     }
 }
@@ -107,6 +109,10 @@ OPTIONS:
                                    (+ flipbook.json metadata) in --out dir
   --flip-cols <N>                  Flipbook columns (default: ceil(sqrt(frames)))
   --fps <N>                        FPS recorded in flipbook metadata (default 24)
+  --set <KEY=VALUE>                Override a parameter (repeatable, headless).
+                                   KEY is a snake_case Params field, e.g.
+                                   --set buoyancy=0 --set smoke_density=3
+                                   --set fire_palette=2 --set wind=[1,0,0]
   -h, --help                       Show this help
 ";
 
@@ -202,6 +208,7 @@ fn parse_cli() -> Result<Cli, String> {
                     .parse()
                     .map_err(|_| "bad --fps".to_string())?
             }
+            "--set" => cli.sets.push(next_val(&args, &mut i, a)?),
             other => {
                 if other.starts_with("--") {
                     return Err(format!("unknown option: {other}\n\n{HELP}"));
@@ -217,12 +224,16 @@ fn parse_cli() -> Result<Cli, String> {
     Ok(cli)
 }
 
-/// Resolve a `--preset` value (name or JSON path) to params.
-fn load_preset_params(name: Option<&str>, user_presets: &[Preset]) -> (Params, String) {
-    let builtins = params::builtin_presets();
+/// Resolve a `--preset` value (name or JSON path) to params.  `merged` is
+/// the deduplicated built-in + user preset list (`params::all_presets`).
+fn load_preset_params(name: Option<&str>, merged: &[Preset]) -> (Params, String) {
     match name {
         None => {
-            let p = builtins.into_iter().next().unwrap();
+            let p = merged.first().cloned().unwrap_or_else(|| Preset {
+                name: "Campfire".into(),
+                description: String::new(),
+                params: Params::default(),
+            });
             let label = p.name.clone();
             (p.params, label)
         }
@@ -233,24 +244,30 @@ fn load_preset_params(name: Option<&str>, user_presets: &[Preset]) -> (Params, S
                     (p, n.to_string())
                 }
                 Err(e) => {
-                    eprintln!("warning: could not load preset file {n}: {e}; using Campfire");
+                    eprintln!(
+                        "warning: could not load preset file {n}: {e}; using Campfire defaults"
+                    );
                     (Params::default(), "Campfire".into())
                 }
             }
         }
         Some(n) => {
             let lower = n.to_lowercase();
-            if let Some(p) = builtins
+            if let Some(p) = merged.iter().find(|p| p.name.to_lowercase() == lower) {
+                return (p.params.clone(), p.name.clone());
+            }
+            if let Some(p) = merged
                 .iter()
-                .find(|p| p.name.to_lowercase() == lower || p.name.to_lowercase().contains(&lower))
+                .find(|p| p.name.to_lowercase().contains(&lower))
             {
                 return (p.params.clone(), p.name.clone());
             }
-            if let Some(p) = user_presets.iter().find(|p| p.name.to_lowercase() == lower) {
-                return (p.params.clone(), p.name.clone());
-            }
-            eprintln!("warning: unknown preset '{n}', using Campfire");
-            let d = builtins.into_iter().next().unwrap();
+            eprintln!("warning: unknown preset '{n}', using first preset");
+            let d = merged.first().cloned().unwrap_or_else(|| Preset {
+                name: "Campfire".into(),
+                description: String::new(),
+                params: Params::default(),
+            });
             let label = d.name.clone();
             (d.params, label)
         }
@@ -321,15 +338,49 @@ fn stamp() -> u64 {
 
 // --------------------------------------------------------------- headless ----
 
+/// Apply `--set key=value` overrides to params (headless/scripting).
+/// Keys are snake_case `Params` field names; values are JSON literals.
+fn apply_set_overrides(par: &mut Params, sets: &[String]) -> Result<(), String> {
+    if sets.is_empty() {
+        return Ok(());
+    }
+    let mut value = serde_json::to_value(par.clone()).map_err(|e| e.to_string())?;
+    let obj = value
+        .as_object_mut()
+        .ok_or("params did not serialise to an object")?;
+    for item in sets {
+        let (key, raw) = item
+            .split_once('=')
+            .ok_or_else(|| format!("--set expects KEY=VALUE, got '{item}'"))?;
+        let key = key.trim();
+        if !obj.contains_key(key) {
+            return Err(format!(
+                "--set: unknown parameter '{key}' (use a snake_case Params field name, e.g. buoyancy, smoke_density, wind)"
+            ));
+        }
+        let v: serde_json::Value = serde_json::from_str(raw.trim())
+            .unwrap_or_else(|_| serde_json::Value::String(raw.trim().to_string()));
+        obj.insert(key.to_string(), v);
+    }
+    *par = serde_json::from_value(value).map_err(|e| format!("--set value type error: {e}"))?;
+    Ok(())
+}
+
 fn run_headless(cli: Cli) -> Result<(), String> {
-    let user = params::load_user_presets(&params::preset_search_dirs());
-    let (mut par, preset_name) = load_preset_params(cli.preset.as_deref(), &user);
+    let merged = params::all_presets();
+    let (mut par, preset_name) = load_preset_params(cli.preset.as_deref(), &merged);
     if let Some(g) = cli.grid {
+        if g > 256 {
+            eprintln!(
+                "warning: --grid {g} exceeds the 256-cell GPU texture limit; clamping to 256"
+            );
+        }
         par.grid_res = g;
     }
     if let Some(ts) = cli.time_scale {
         par.time_scale = ts;
     }
+    apply_set_overrides(&mut par, &cli.sets)?;
     par.clamp();
 
     let (_instance, _adapter, device, queue) = pollster::block_on(init_gpu(None))?;
@@ -343,6 +394,17 @@ fn run_headless(cli: Cli) -> Result<(), String> {
 
     let width = cli.width.max(8);
     let height = cli.height.max(8);
+    let max_dim = engine.device.limits().max_texture_dimension_2d;
+    if width > max_dim || height > max_dim {
+        return Err(format!(
+            "render size {width}x{height} exceeds this GPU's {max_dim}px texture limit; try --width 4096 or smaller"
+        ));
+    }
+    if width > 4096 || height > 4096 {
+        eprintln!(
+            "warning: rendering beyond 4096px ({width}x{height}) — expect slow frames on most GPUs"
+        );
+    }
     let offscreen = engine.device.create_texture(&wgpu::TextureDescriptor {
         label: Some("headless render target"),
         size: wgpu::Extent3d {
@@ -522,6 +584,7 @@ struct Runtime {
     fps_ema: f32,
     frame_ms_ema: f32,
     effective_steps: u32,
+    last_slider_steps: u32,
     adapt_timer: f32,
     export_remaining: u32,
     export_dir: PathBuf,
@@ -598,9 +661,7 @@ impl Runtime {
         let egui_renderer =
             egui_wgpu::Renderer::new(&device, format, egui_wgpu::RendererOptions::default());
 
-        let mut presets = params::builtin_presets();
-        let user = params::load_user_presets(&params::preset_search_dirs());
-        presets.extend(user);
+        let presets = params::all_presets();
         let first = presets.first().cloned();
         let (initial_params, initial_name) = match &first {
             Some(p) => (p.params.clone(), p.name.clone()),
@@ -609,6 +670,7 @@ impl Runtime {
         if engine.grid_res != initial_params.grid_res {
             engine.alloc_grid(initial_params.grid_res);
         }
+        let init_steps = initial_params.raymarch_steps;
         let mut app = ui::AppState::new(initial_params, presets, initial_name);
         app.status = format!("GPU: {gpu_name}");
 
@@ -626,7 +688,8 @@ impl Runtime {
             last_instant: Instant::now(),
             fps_ema: 60.0,
             frame_ms_ema: 16.6,
-            effective_steps: 128,
+            effective_steps: init_steps,
+            last_slider_steps: init_steps,
             adapt_timer: 0.0,
             export_remaining: 0,
             export_dir: PathBuf::from("exports/sequence"),
@@ -681,7 +744,17 @@ impl Runtime {
         match std::fs::write(&path, text) {
             Ok(()) => {
                 self.app.status = format!("Saved preset: {}", path.display());
-                self.app.presets.push(preset);
+                // Replace same-named entry instead of duplicating it.
+                if let Some(existing) = self
+                    .app
+                    .presets
+                    .iter_mut()
+                    .find(|x| x.name.eq_ignore_ascii_case(&preset.name))
+                {
+                    *existing = preset;
+                } else {
+                    self.app.presets.push(preset);
+                }
             }
             Err(e) => {
                 self.app.status = format!("Save failed: {e}");
@@ -729,16 +802,22 @@ impl Runtime {
         let sim_cpu_ms = sim_t0.elapsed().as_secs_f32() * 1000.0;
 
         // Adaptive quality: hold roughly 60fps by trading raymarch steps.
+        // The slider is authoritative when it (or a preset) changes; the
+        // adaptor only nudges effective steps between checks afterwards.
+        if self.app.params.raymarch_steps != self.last_slider_steps {
+            self.last_slider_steps = self.app.params.raymarch_steps;
+            self.effective_steps = self.app.params.raymarch_steps;
+        }
         self.adapt_timer += dt;
         if self.app.params.auto_quality && self.adapt_timer > 0.5 {
             self.adapt_timer = 0.0;
-            if self.frame_ms_ema > 24.0 && self.effective_steps > 32 {
+            if self.frame_ms_ema > 20.0 && self.effective_steps > 32 {
                 self.effective_steps = (self.effective_steps as f32 * 0.7) as u32;
-            } else if self.frame_ms_ema < 13.0
+            } else if self.frame_ms_ema < 17.5
                 && self.effective_steps < self.app.params.raymarch_steps
             {
                 self.effective_steps =
-                    (self.effective_steps + 12).min(self.app.params.raymarch_steps);
+                    (self.effective_steps + 16).min(self.app.params.raymarch_steps);
             }
         } else if !self.app.params.auto_quality {
             self.effective_steps = self.app.params.raymarch_steps;
@@ -842,7 +921,7 @@ impl Runtime {
         let vy = (vr.min.y * ppp).max(0.0);
         let vw = (vr.width() * ppp).max(1.0);
         let vh = (vr.height() * ppp).max(1.0);
-        let scale = self.app.params.resolution_scale.clamp(0.25, 1.5);
+        let scale = self.app.params.resolution_scale.clamp(0.25, 2.5);
         let ow = ((vw * scale) as u32).max(1);
         let oh = ((vh * scale) as u32).max(1);
         let need_new = match &self.offscreen {
@@ -963,6 +1042,52 @@ impl Runtime {
         }
     }
 
+    /// Wheel/pinch zoom.  With "Zoom to mouse cursor" (Blender default in
+    /// recent versions) the orbit target shifts towards the world point
+    /// under the cursor so that point stays under the cursor while zooming.
+    fn wheel_zoom(&mut self, factor: f32) {
+        if !self.app.zoom_to_cursor {
+            self.camera.zoom(factor);
+            return;
+        }
+        let ppp = self.window.scale_factor() as f32;
+        let vr = self.app.viewport_rect;
+        let (vx, vy) = (vr.min.x * ppp, vr.min.y * ppp);
+        let (vw, vh) = ((vr.width() * ppp).max(1.0), (vr.height() * ppp).max(1.0));
+        let (cx, cy) = self.app.cursor_phys;
+        let ndc = [(cx - vx) / vw * 2.0 - 1.0, 1.0 - (cy - vy) / vh * 2.0];
+        let (fwd, right, up) = self.camera.basis();
+        let eye = self.camera.eye();
+        let tan_half = (25.0f32.to_radians()).tan();
+        let aspect = vw / vh;
+        let mut rd = [
+            fwd[0] + right[0] * ndc[0] * tan_half * aspect + up[0] * ndc[1] * tan_half,
+            fwd[1] + right[1] * ndc[0] * tan_half * aspect + up[1] * ndc[1] * tan_half,
+            fwd[2] + right[2] * ndc[0] * tan_half * aspect + up[2] * ndc[1] * tan_half,
+        ];
+        let rl = (rd[0] * rd[0] + rd[1] * rd[1] + rd[2] * rd[2])
+            .sqrt()
+            .max(1e-9);
+        for v in &mut rd {
+            *v /= rl;
+        }
+        // Intersect the cursor ray with the target's horizontal plane.
+        let ty = self.camera.goal.target[1];
+        if rd[1].abs() > 1e-4 {
+            let t = (ty - eye[1]) / rd[1];
+            if t > 0.0 {
+                let mut p = [eye[0] + rd[0] * t, ty, eye[2] + rd[2] * t];
+                // Keep the pivot near the domain so zooming at the floor
+                // far away can't fling the target across the scene.
+                p[0] = p[0].clamp(-DOMAIN_SIZE, 2.0 * DOMAIN_SIZE);
+                p[2] = p[2].clamp(-DOMAIN_SIZE, 2.0 * DOMAIN_SIZE);
+                self.camera.zoom_toward_point(p, factor);
+                return;
+            }
+        }
+        self.camera.zoom(factor);
+    }
+
     fn cursor_in_viewport(&self, x: f32, y: f32) -> bool {
         let ppp = self.window.scale_factor() as f32;
         let vr = self.app.viewport_rect;
@@ -1026,20 +1151,27 @@ impl ApplicationHandler for App {
                     match kind {
                         ui::DragKind::Orbit => rt.camera.orbit(dx, dy),
                         ui::DragKind::Pan => rt.camera.pan(dx, dy),
+                        ui::DragKind::Dolly => rt.camera.zoom((dy * 0.005).exp()),
                     }
                 }
             }
             WindowEvent::MouseInput { state, button, .. } => {
                 let (x, y) = rt.app.cursor_phys;
                 if *state == ElementState::Pressed && rt.cursor_in_viewport(x, y) {
-                    let pan = *button == MouseButton::Right
-                        || *button == MouseButton::Middle
-                        || rt.modifiers.shift_key();
-                    rt.app.dragging = Some(if pan {
-                        ui::DragKind::Pan
-                    } else {
-                        ui::DragKind::Orbit
-                    });
+                    // Blender navigation: middle-drag orbits, Shift+middle
+                    // pans, Ctrl+middle dollies.  Left-drag orbits and
+                    // right-drag / Shift+left pan are kept as conveniences
+                    // for trackpad/mouse users without a middle button.
+                    let kind = match button {
+                        MouseButton::Middle if rt.modifiers.control_key() => ui::DragKind::Dolly,
+                        MouseButton::Middle if rt.modifiers.shift_key() => ui::DragKind::Pan,
+                        MouseButton::Middle => ui::DragKind::Orbit,
+                        MouseButton::Right => ui::DragKind::Pan,
+                        _ if rt.modifiers.shift_key() => ui::DragKind::Pan,
+                        _ if rt.modifiers.control_key() => ui::DragKind::Dolly,
+                        _ => ui::DragKind::Orbit,
+                    };
+                    rt.app.dragging = Some(kind);
                 } else if *state == ElementState::Released {
                     rt.app.dragging = None;
                 }
@@ -1051,7 +1183,36 @@ impl ApplicationHandler for App {
                         MouseScrollDelta::LineDelta(_, dy) => *dy,
                         MouseScrollDelta::PixelDelta(p) => p.y as f32 * 0.02,
                     };
-                    rt.camera.zoom((-d * 0.12).exp());
+                    rt.wheel_zoom((-d * 0.12).exp());
+                }
+            }
+            WindowEvent::PinchGesture { delta, .. } => {
+                // macOS trackpad pinch: positive delta = magnify (zoom in).
+                let f = (-(*delta).clamp(-0.5, 0.5) * 2.0).exp().clamp(0.5, 2.0) as f32;
+                rt.wheel_zoom(f);
+            }
+            WindowEvent::KeyboardInput { event: key, .. } => {
+                // Blender numpad navigation.  Ignored while typing in a
+                // text field (egui_wants state from the previous frame).
+                if key.state == ElementState::Pressed && !rt.egui_ctx.egui_wants_keyboard_input() {
+                    use winit::keyboard::{KeyCode, PhysicalKey};
+                    if let PhysicalKey::Code(code) = key.physical_key {
+                        match code {
+                            KeyCode::Numpad1 if !key.repeat => rt.camera.view_front(),
+                            KeyCode::Numpad3 if !key.repeat => rt.camera.view_right(),
+                            KeyCode::Numpad7 if !key.repeat => rt.camera.view_top(),
+                            KeyCode::Numpad9 if !key.repeat => rt.camera.view_opposite(),
+                            KeyCode::Numpad5 if !key.repeat => rt.camera.toggle_ortho(),
+                            KeyCode::NumpadDecimal | KeyCode::Home if !key.repeat => {
+                                rt.camera.frame_domain()
+                            }
+                            KeyCode::Numpad4 => rt.camera.orbit(-70.0, 0.0),
+                            KeyCode::Numpad6 => rt.camera.orbit(70.0, 0.0),
+                            KeyCode::Numpad2 => rt.camera.orbit(0.0, 70.0),
+                            KeyCode::Numpad8 => rt.camera.orbit(0.0, -70.0),
+                            _ => {}
+                        }
+                    }
                 }
             }
             WindowEvent::ModifiersChanged(m) => {
@@ -1106,14 +1267,31 @@ fn main() {
         }
     };
     if let Some(name) = &cli.dump_preset {
-        let user = params::load_user_presets(&params::preset_search_dirs());
-        let (par, label) = load_preset_params(Some(name), &user);
+        // Prefer the built-in definition so `--dump-preset` can refresh a
+        // shipped preset file even when a same-named user file overrides it.
+        let builtins = params::builtin_presets();
+        let lower = name.to_lowercase();
+        let (par, label, description) = if let Some(p) = builtins
+            .iter()
+            .find(|p| p.name.to_lowercase() == lower || p.name.to_lowercase().contains(&lower))
+        {
+            (p.params.clone(), p.name.clone(), p.description.clone())
+        } else {
+            let merged = params::all_presets();
+            let (par, label) = load_preset_params(Some(name), &merged);
+            let description = merged
+                .iter()
+                .find(|p| p.name.eq_ignore_ascii_case(&label))
+                .map(|p| p.description.clone())
+                .unwrap_or_else(|| format!("Dumped preset: {label}"));
+            (par, label, description)
+        };
         let out = cli.dump_out.clone().unwrap_or_else(|| {
             PathBuf::from("presets").join(format!("{}.json", label.replace(' ', "_")))
         });
         let preset = Preset {
             name: label.clone(),
-            description: format!("Dumped preset: {label}"),
+            description,
             params: par,
         };
         let text = serde_json::to_string_pretty(&preset).unwrap_or_default();

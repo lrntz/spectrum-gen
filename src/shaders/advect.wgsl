@@ -35,7 +35,9 @@ fn advectScalars(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     // Decay / cooling (exponential).
     smoke *= exp(-u.decay.x * dti);
-    fuel *= exp(-u.decay.y * dti);
+    // Fuel dissipation is amplified x3 so this control can compete with
+    // burn consumption (~1/s where hot), which otherwise masks it.
+    fuel *= exp(-u.decay.y * 3.0 * dti);
     temp *= exp(-u.decay.z * dti);
 
     smoke = max(smoke, 0.0);

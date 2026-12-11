@@ -30,6 +30,8 @@ impl Default for Camera {
 pub struct CameraRig {
     pub goal: Camera,
     pub current: Camera,
+    /// Orthographic projection (Blender numpad 5).  Instant toggle, no smoothing.
+    pub ortho: bool,
 }
 
 impl CameraRig {
@@ -38,6 +40,7 @@ impl CameraRig {
         Self {
             goal: c,
             current: c,
+            ortho: false,
         }
     }
 
@@ -81,6 +84,36 @@ impl CameraRig {
 
     pub fn frame_domain(&mut self) {
         self.goal = Camera::default();
+    }
+
+    /// Blender numpad views (Y-up domain analogue): front / right / top.
+    pub fn view_front(&mut self) {
+        self.goal.yaw = 0.0;
+        self.goal.pitch = 0.0;
+    }
+    pub fn view_right(&mut self) {
+        self.goal.yaw = std::f32::consts::FRAC_PI_2;
+        self.goal.pitch = 0.0;
+    }
+    pub fn view_top(&mut self) {
+        self.goal.pitch = 1.45;
+    }
+    pub fn view_opposite(&mut self) {
+        self.goal.yaw += std::f32::consts::PI;
+    }
+    pub fn toggle_ortho(&mut self) {
+        self.ortho = !self.ortho;
+    }
+
+    /// Blender-style zoom centred on a world point under the cursor:
+    /// move the orbit target towards that point when zooming in (and
+    /// away when zooming out) so the point stays roughly under the cursor.
+    pub fn zoom_toward_point(&mut self, point: [f32; 3], factor: f32) {
+        let k = if factor < 1.0 { 0.35 } else { -0.20 };
+        for i in 0..3 {
+            self.goal.target[i] += (point[i] - self.goal.target[i]) * k;
+        }
+        self.zoom(factor);
     }
 
     pub fn eye(&self) -> [f32; 3] {
