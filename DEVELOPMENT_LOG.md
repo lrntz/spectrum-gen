@@ -32,10 +32,13 @@ Newest first. Each entry: what changed, why, and how it was verified.
   windowed (5 s smoke test, alive) — no bugs found in this pass beyond
   the smoke-brightness tweak above. README images in `docs/images/`
   are rendered by the packaged exe.
-- Push/release from the build sandbox was blocked by SSH credentials
-  (`Permission denied (publickey)`; `gh` unauthenticated). To publish:
-  `git push origin main`, `git tag v0.1.0 && git push origin v0.1.0` —
-  the tag triggers `release.yml` for Win/Linux/macOS binaries.
+- Push/release: SSH credentials were rejected in the sandbox
+  (`Permission denied (publickey)`), but HTTPS push worked via stored
+  credentials. `main` + tag `v0.1.0` pushed; the first Release run
+  failed only at the Ubuntu apt step (packages renamed on 24.04) —
+  trimmed the dep list in both workflows, moved the tag, and the
+  re-run published **Spectrum v0.1.0** with Windows/Linux/macOS
+  binaries + SHA256SUMS. Remote `origin` now points at HTTPS.
 
 ## 2026-12-11 — v0.1.0 baseline: GPU sim + raymarcher + UI + headless CLI
 
