@@ -18,7 +18,7 @@ use engine::Engine;
 use params::{DOMAIN_SIZE, Params, Preset};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use winit::application::ApplicationHandler;
 use winit::dpi::Size;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
@@ -289,6 +289,16 @@ fn load_preset_params(name: Option<&str>, merged: &[Preset]) -> (Params, String)
 
 // ------------------------------------------------------------- GPU init ----
 
+/// Request GPU timestamp queries when the adapter supports them
+/// (powers the GPU sim/render ms readout; gracefully absent otherwise).
+fn timestamp_feature(adapter: &wgpu::Adapter) -> wgpu::Features {
+    if adapter.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
+        wgpu::Features::TIMESTAMP_QUERY
+    } else {
+        wgpu::Features::default()
+    }
+}
+
 async fn init_gpu(
     surface: Option<&wgpu::Surface<'_>>,
 ) -> Result<(wgpu::Instance, wgpu::Adapter, wgpu::Device, wgpu::Queue), String> {
@@ -312,7 +322,7 @@ async fn init_gpu(
     let (device, queue) = adapter
         .request_device(&wgpu::DeviceDescriptor {
             label: Some("spectrum device"),
-            required_features: wgpu::Features::default(),
+            required_features: timestamp_feature(&adapter),
             required_limits: wgpu::Limits::default(),
             ..Default::default()
         })
@@ -347,6 +357,148 @@ fn stamp() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+/// Estimated GPU memory (MiB) held by simulation field textures:
+/// 7 × rgba16float volumes (vel×2, scalars×2, pressure×2, divergence)
+/// plus the 128³ RGBA8 noise texture.
+fn vram_estimate_mb(res: u32) -> f32 {
+    (7.0 * (res as f64).powi(3) * 8.0 + 128f64.powi(3) * 4.0) as f32 / 1e6
+}
+
+/// (CPU % of total core capacity, resident RAM MiB); 0.0 = unavailable.
+/// Windows and Linux are implemented; other platforms report 0 (the UI
+/// then shows only the VRAM estimate).  `state` carries the previous
+/// sample for the CPU-rate computation.
+fn process_cpu_ram(state: &mut Option<(Instant, u64)>) -> (f32, f32) {
+    let cores = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1) as f64;
+    #[cfg(windows)]
+    {
+        use std::ffi::c_void;
+        #[repr(C)]
+        struct FileTime {
+            lo: u32,
+            hi: u32,
+        }
+        #[repr(C)]
+        struct Pmc {
+            cb: u32,
+            faults: u32,
+            peak_ws: usize,
+            ws: usize,
+            qpp: usize,
+            qp: usize,
+            qpn: usize,
+            qn: usize,
+            pf: usize,
+            peak_pf: usize,
+        }
+        unsafe extern "system" {
+            fn GetCurrentProcess() -> *mut c_void;
+            fn GetProcessTimes(
+                h: *mut c_void,
+                c: *mut FileTime,
+                e: *mut FileTime,
+                k: *mut FileTime,
+                u: *mut FileTime,
+            ) -> i32;
+        }
+        #[link(name = "psapi")]
+        unsafe extern "system" {
+            fn GetProcessMemoryInfo(h: *mut c_void, p: *mut Pmc, cb: u32) -> i32;
+        }
+        unsafe {
+            let h = GetCurrentProcess();
+            let z = FileTime { lo: 0, hi: 0 };
+            let (mut c, mut e, mut k, mut u) = (
+                z,
+                FileTime { lo: 0, hi: 0 },
+                FileTime { lo: 0, hi: 0 },
+                FileTime { lo: 0, hi: 0 },
+            );
+            let ok = GetProcessTimes(h, &mut c, &mut e, &mut k, &mut u);
+            let mut pmc = Pmc {
+                cb: std::mem::size_of::<Pmc>() as u32,
+                faults: 0,
+                peak_ws: 0,
+                ws: 0,
+                qpp: 0,
+                qp: 0,
+                qpn: 0,
+                qn: 0,
+                pf: 0,
+                peak_pf: 0,
+            };
+            let mut ram = 0.0f32;
+            if GetProcessMemoryInfo(h, &mut pmc, pmc.cb) != 0 {
+                ram = pmc.ws as f32 / 1_048_576.0;
+            }
+            if ok == 0 {
+                return (0.0, ram);
+            }
+            let ticks = ((k.hi as u64) << 32 | k.lo as u64) + ((u.hi as u64) << 32 | u.lo as u64);
+            let now = Instant::now();
+            let cpu = match state {
+                Some((pt, pticks)) => {
+                    let wall = now.duration_since(*pt).as_secs_f64();
+                    if wall > 0.001 {
+                        ticks.saturating_sub(*pticks) as f64 * 100e-9 / wall * 100.0 / cores
+                    } else {
+                        0.0
+                    }
+                }
+                None => 0.0,
+            };
+            *state = Some((now, ticks));
+            (cpu as f32, ram)
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let ticks = std::fs::read_to_string("/proc/self/stat")
+            .ok()
+            .and_then(|s| {
+                let after = s.rsplit(')').next()?;
+                let fields: Vec<&str> = after.split_whitespace().collect();
+                // fields[0] is field 3 (state); utime=14 -> idx 11, stime=15 -> idx 12
+                let utime: u64 = fields.get(11)?.parse().ok()?;
+                let stime: u64 = fields.get(12)?.parse().ok()?;
+                Some(utime + stime)
+            });
+        let ram = std::fs::read_to_string("/proc/self/status")
+            .ok()
+            .and_then(|s| {
+                s.lines()
+                    .find_map(|l| l.strip_prefix("VmRSS:"))
+                    .and_then(|v| v.trim().trim_end_matches(" kB").trim().parse::<f64>().ok())
+            })
+            .map(|kb| (kb / 1024.0) as f32)
+            .unwrap_or(0.0);
+        if let Some(ticks) = ticks {
+            let now = Instant::now();
+            let cpu = match state {
+                Some((pt, pticks)) => {
+                    let wall = now.duration_since(*pt).as_secs_f64();
+                    if wall > 0.001 {
+                        (ticks.saturating_sub(*pticks)) as f64 / 100.0 / wall * 100.0 / cores
+                    } else {
+                        0.0
+                    }
+                }
+                None => 0.0,
+            };
+            *state = Some((now, ticks));
+            return (cpu as f32, ram);
+        }
+        return (0.0, ram);
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let _ = state;
+        (0.0, 0.0)
+    }
 }
 
 // --------------------------------------------------------------- headless ----
@@ -393,16 +545,39 @@ fn vdb_frame_path(out: &Path, frame: u32, frames: u32) -> PathBuf {
     }
 }
 
-/// Export the current simulation fields as an OpenVDB file with
-/// density (smoke), fuel and temperature grids.
-fn write_vdb_from_engine(engine: &Engine, path: &Path) -> Result<(), String> {
+/// Export the current simulation fields as an OpenVDB file.
+/// Grids: `density` = smoke + flame density (so flames show by default
+/// in Blender/Houdini viewers), `smoke`, `fuel`, `temperature`.
+fn write_vdb_from_engine(engine: &Engine, path: &Path, flame_threshold: f32) -> Result<(), String> {
     let (smoke, fuel, temp) = engine
         .readback_scalars()
         .ok_or("scalar field readback failed")?;
     let g = engine.grid_res;
+    // Flame density mirrors the renderer's shaping (without noise erosion):
+    // fuel burning in hot gas is what viewers should see as flame volume.
+    let mut density = Vec::with_capacity(smoke.len());
+    for i in 0..smoke.len() {
+        let heat = temp[i].clamp(0.0, 1.0) * 1.35;
+        let flame = (fuel[i] * heat - flame_threshold * 0.55).max(0.0) * 1.6;
+        density.push(smoke[i] + flame);
+    }
+    // Temperature grid: fuel-gated (only burning gas is hot — smoke above
+    // the flame stays cold) and scaled to approximate Kelvin (0..~2400)
+    // so Blender's Principled Volume blackbody (Temperature Attribute)
+    // produces flame colours without extra mapping nodes.
+    let temp_kelvin: Vec<f32> = temp
+        .iter()
+        .zip(fuel.iter())
+        .map(|(t, f)| t * (f * 1.3).clamp(0.0, 1.0) * 1200.0)
+        .collect();
     let grids = vec![
         vdb::GridData {
             name: "density".into(),
+            dims: (g, g, g),
+            values: density,
+        },
+        vdb::GridData {
+            name: "smoke".into(),
             dims: (g, g, g),
             values: smoke,
         },
@@ -414,7 +589,7 @@ fn write_vdb_from_engine(engine: &Engine, path: &Path) -> Result<(), String> {
         vdb::GridData {
             name: "temperature".into(),
             dims: (g, g, g),
-            values: temp,
+            values: temp_kelvin,
         },
     ];
     if let Some(parent) = path.parent()
@@ -533,7 +708,7 @@ fn run_headless(cli: Cli) -> Result<(), String> {
         eprintln!("snapshot saved: {}", snap.display());
         if let Some(vdb_out) = &cli.vdb_out {
             let path = vdb_frame_path(vdb_out, 0, 1);
-            write_vdb_from_engine(&engine, &path)?;
+            write_vdb_from_engine(&engine, &path, par.flame_threshold)?;
             eprintln!("vdb saved: {}", path.display());
         }
         return Ok(());
@@ -553,7 +728,7 @@ fn run_headless(cli: Cli) -> Result<(), String> {
         if let Some(vdb_out) = &cli.vdb_out {
             // VDB mode: export fields per frame (no raster render needed).
             let path = vdb_frame_path(vdb_out, f, cli.frames);
-            write_vdb_from_engine(&engine, &path)?;
+            write_vdb_from_engine(&engine, &path, par.flame_threshold)?;
             if f % 20 == 0 || f + 1 == cli.frames {
                 eprintln!(
                     "vdb frame {}/{} -> {} ({:.1}s elapsed)",
@@ -677,6 +852,10 @@ struct Runtime {
     export_counter: u32,
     modifiers: ModifiersState,
     cam_debug: bool,
+    metrics_state: Option<(Instant, u64)>,
+    metrics_cpu: f32,
+    metrics_ram: f32,
+    next_metrics: Instant,
 }
 
 impl Runtime {
@@ -699,7 +878,7 @@ impl Runtime {
             let (device, queue) = adapter
                 .request_device(&wgpu::DeviceDescriptor {
                     label: Some("spectrum device"),
-                    required_features: wgpu::Features::default(),
+                    required_features: timestamp_feature(&adapter),
                     required_limits: wgpu::Limits::default(),
                     ..Default::default()
                 })
@@ -788,6 +967,10 @@ impl Runtime {
             export_counter: 0,
             modifiers: ModifiersState::default(),
             cam_debug: std::env::var_os("SPECTRUM_DEBUG_CAMERA").is_some(),
+            metrics_state: None,
+            metrics_cpu: 0.0,
+            metrics_ram: 0.0,
+            next_metrics: Instant::now(),
         })
     }
 
@@ -880,6 +1063,7 @@ impl Runtime {
         self.frame_ms_ema += (dt_raw * 1000.0 - self.frame_ms_ema) * 0.08;
         self.app.push_frame_time(dt_raw);
         self.camera.update(dt.max(1e-3));
+        self.engine.collect_timestamps();
 
         // Grid reallocation when the inspector changed the resolution.
         if self.app.params.grid_res != self.engine.grid_res {
@@ -946,6 +1130,11 @@ impl Runtime {
             gpu_name: self.engine.adapter_info.name.clone(),
             grid_res: self.engine.grid_res,
             sim_time: self.engine.sim_time,
+            gpu_sim_ms: self.engine.gpu_times.map(|t| t.0),
+            gpu_render_ms: self.engine.gpu_times.map(|t| t.1),
+            cpu_percent: self.metrics_cpu,
+            ram_mb: self.metrics_ram,
+            vram_mb_est: vram_estimate_mb(self.engine.grid_res),
         };
         let (output, clipped, mut textures_delta) = {
             let out = self.egui_ctx.run_ui(raw_input, |ui| {
@@ -996,7 +1185,7 @@ impl Runtime {
         if self.app.want_export_vdb {
             self.app.want_export_vdb = false;
             let path = PathBuf::from(format!("exports/volumetric_{}.vdb", stamp()));
-            match write_vdb_from_engine(&self.engine, &path) {
+            match write_vdb_from_engine(&self.engine, &path, self.app.params.flame_threshold) {
                 Ok(()) => {
                     self.app.status = format!("OpenVDB exported: {}", path.display());
                 }
@@ -1124,6 +1313,15 @@ impl Runtime {
             .queue
             .submit(user_cmds.into_iter().chain([encoder.finish()]));
         self.engine.queue.present(frame);
+        // Resolve this frame's GPU timestamps (async readback, collected
+        // at the top of a later frame) and refresh process metrics 4×/s.
+        self.engine.issue_timestamp_resolve();
+        if Instant::now() >= self.next_metrics {
+            let (cpu, ram) = process_cpu_ram(&mut self.metrics_state);
+            self.metrics_cpu = cpu;
+            self.metrics_ram = ram;
+            self.next_metrics = Instant::now() + Duration::from_millis(250);
+        }
 
         // Sequence export / screenshot capture (after submit; queue
         // ordering keeps the copies after this frame's render).
@@ -1313,11 +1511,29 @@ impl ApplicationHandler for App {
             WindowEvent::MouseWheel { delta, .. } => {
                 let (x, y) = rt.app.cursor_phys;
                 if rt.cursor_in_viewport(x, y) {
-                    let d = match delta {
-                        MouseScrollDelta::LineDelta(_, dy) => *dy,
-                        MouseScrollDelta::PixelDelta(p) => p.y as f32 * 0.02,
-                    };
-                    rt.wheel_zoom((-d * 0.12).exp());
+                    match delta {
+                        // Physical mouse wheel notches: zoom (center).
+                        MouseScrollDelta::LineDelta(_, dy) => {
+                            rt.wheel_zoom((-dy * 0.12).exp());
+                        }
+                        // Trackpad two-finger drag (PixelDelta): orbit,
+                        // or pan while Shift is held (issue #2).
+                        MouseScrollDelta::PixelDelta(p) => {
+                            if rt.modifiers.shift_key() {
+                                rt.camera.pan(p.x as f32, p.y as f32);
+                            } else {
+                                rt.camera.orbit(p.x as f32, p.y as f32);
+                            }
+                            if rt.cam_debug {
+                                eprintln!(
+                                    "[cam] trackpad/two-finger dx={:.1} dy={:.1} shift={}",
+                                    p.x,
+                                    p.y,
+                                    rt.modifiers.shift_key()
+                                );
+                            }
+                        }
+                    }
                 }
             }
             WindowEvent::PinchGesture { delta, .. } => {

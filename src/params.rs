@@ -107,8 +107,12 @@ pub struct Params {
     /// Smoke produced per unit fuel burned.
     pub smoke_yield: f32,
     // ---- fire shading ----
-    /// 0 inferno, 1 ember/red, 2 blue gas, 3 toxic green.
+    /// 0 inferno, 1 ember/red, 2 blue gas, 3 toxic green, 4 custom (below).
     pub fire_palette: u32,
+    /// Custom flame ramp stops (coolest → hottest), used when
+    /// `fire_palette == 4`.  Edited with colour pickers in the UI.
+    #[serde(default = "default_custom_fire_colors")]
+    pub custom_fire_colors: [[f32; 3]; 5],
     /// Overall flame emission brightness.
     pub flame_intensity: f32,
     /// Blackbody bias: shifts the ramp hotter/cooler.
@@ -162,6 +166,16 @@ fn default_smoke_shadow() -> f32 {
     0.7
 }
 
+fn default_custom_fire_colors() -> [[f32; 3]; 5] {
+    [
+        [0.10, 0.01, 0.0],
+        [0.60, 0.08, 0.0],
+        [1.0, 0.35, 0.03],
+        [1.0, 0.65, 0.12],
+        [1.0, 0.90, 0.55],
+    ]
+}
+
 impl Default for Params {
     fn default() -> Self {
         Self {
@@ -183,6 +197,7 @@ impl Default for Params {
             heat_release: 1.25,
             smoke_yield: 0.65,
             fire_palette: 0,
+            custom_fire_colors: default_custom_fire_colors(),
             flame_intensity: 2.3,
             flame_bias: 0.15,
             flame_threshold: 0.12,
@@ -229,7 +244,12 @@ impl Params {
         self.burn_rate = self.burn_rate.clamp(0.0, 6.0);
         self.heat_release = self.heat_release.clamp(0.0, 8.0);
         self.smoke_yield = self.smoke_yield.clamp(0.0, 3.0);
-        self.fire_palette = self.fire_palette.min(3);
+        self.fire_palette = self.fire_palette.min(4);
+        for c in &mut self.custom_fire_colors {
+            for v in c.iter_mut() {
+                *v = v.clamp(0.0, 1.5);
+            }
+        }
         self.flame_intensity = self.flame_intensity.clamp(0.0, 8.0);
         self.flame_bias = self.flame_bias.clamp(-0.6, 0.9);
         self.flame_threshold = self.flame_threshold.clamp(0.0, 0.9);
@@ -623,7 +643,7 @@ mod tests {
         p.clamp();
         assert!(p.buoyancy <= 16.0);
         assert!(p.grid_res <= 256);
-        assert!(p.fire_palette <= 3);
+        assert!(p.fire_palette <= 4);
         assert!(p.emitters[0].radius >= 0.05);
     }
 

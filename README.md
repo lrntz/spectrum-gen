@@ -26,10 +26,14 @@ changes the result instantly, with no baking.
   temperature rates and swirl.
 - **Export** — PNG snapshots and PNG image sequences from the UI, or
   fully scripted headless renders from the CLI (great for pipelines/CI).
-- **OpenVDB export** — one-click `.vdb` with density/fuel/temperature
-  `FloatGrid`s (uncompressed, Blender-validated; baked Y-up→Z-up
-  transform), via the UI button or `--vdb-out` (single file or
-  per-frame sequence).
+- **OpenVDB export** — one-click `.vdb` with density (smoke + flame),
+  smoke, fuel and temperature (Kelvin, fuel-gated) `FloatGrid`s
+  (uncompressed, Blender-validated; baked Y-up→Z-up transform), via
+  the UI button or `--vdb-out` (single file or per-frame sequence).
+  In Blender: set Principled Volume *Density Attribute* = `density`
+  and *Temperature Attribute* = `temperature` for blackbody flames.
+- **Performance metrics** — live GPU sim/render ms (timestamp
+  queries), CPU %, RAM and estimated VRAM in the status bar.
 - **Transparent rendering** — alpha = volume coverage for compositing
   (no background/floor), for PNG sequences, flipbooks and snapshots.
 - **Blender-style navigation** — middle-drag orbit, Shift+middle pan,
@@ -89,6 +93,8 @@ spectrum --help
 | Shift+Middle-drag | Pan (camera moves with the drag) |
 | Ctrl+Middle-drag | Dolly zoom |
 | Mouse wheel | Zoom (center; optional zoom-to-cursor) |
+| Trackpad two-finger drag | Orbit (Shift = pan) |
+| Trackpad pinch | Zoom |
 | Numpad 1/3/7/9, 2/4/6/8, 5 | Views / orbit / ortho toggle |
 | View gizmo (top-right) | Drag to orbit (snaps), click axis to snap view |
 | `Space` | Play / pause |

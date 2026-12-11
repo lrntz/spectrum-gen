@@ -5,6 +5,33 @@ Newest first. Each entry: what changed, why, and how it was verified.
 
 ---
 
+## 2026-12-12 — v0.4.0: GitHub issues #1–#6 addressed
+
+- **#1 VDB flames**: density grid is now smoke + flame density
+  (fuel×heat shaped like the renderer), plus separate `smoke`,
+  `fuel`, and fuel-gated Kelvin `temperature` grids. Blender 4.5
+  re-validated: density-only render shows the dense flame core;
+  blackbody wiring documented in README.
+- **#2 Trackpad (Mac)**: two-finger drag (PixelDelta) orbits,
+  Shift+two-finger pans; pinch zoom already existed. Mouse wheel
+  (LineDelta) still zooms. Also benefits Windows precision touchpads.
+- **#3 Performance metrics**: GPU timestamp queries (sim/render ms,
+  feature-gated with graceful fallback), process CPU % + resident
+  RAM (Windows GetProcessTimes/GetProcessMemoryInfo, Linux /proc;
+  other platforms show "—"), estimated field VRAM — all live in the
+  status bar. Fixed at bring-up: resolve buffer needs QUERY_RESOLVE.
+- **#4 Custom flame color**: palette index 4 "Custom" with five
+  colour-picker stops (coolest→hottest), packed into the render
+  uniform; verified with a purple ramp render.
+- **#5 Viewport globe**: restyled to Blender's axis-bubble gizmo
+  (lettered endpoint discs, hollow negative rings, centre dot),
+  more compact (r=40). Drag-to-orbit with snapping and click-to-snap
+  from v0.3.0 retained and re-verified.
+- **#6 .dmg**: macOS release now builds Spectrum.app (Info.plist,
+  com.lrntz.spectrum) and ships `spectrum-vX.Y.Z-macos-arm64.dmg`
+  instead of the tarball (sub-agent workflow change, plutil-linted
+  in CI).
+
 ## 2026-12-11 — v0.3.0: OpenVDB export, transparent rendering, view gizmo, export parity fixes
 
 - **OpenVDB export** (`src/vdb.rs`, spec in `docs/OPENVDB.md` derived

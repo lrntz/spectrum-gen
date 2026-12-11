@@ -34,6 +34,15 @@ pub struct PerfInfo {
     pub gpu_name: String,
     pub grid_res: u32,
     pub sim_time: f32,
+    /// GPU timestamp timings (issue #3); None when the feature is unavailable.
+    pub gpu_sim_ms: Option<f32>,
+    pub gpu_render_ms: Option<f32>,
+    /// Process CPU % of total capacity (0 = unavailable on this platform).
+    pub cpu_percent: f32,
+    /// Process resident memory in MiB (0 = unavailable).
+    pub ram_mb: f32,
+    /// Estimated GPU field memory in MiB (7 sim textures + noise).
+    pub vram_mb_est: f32,
 }
 
 pub struct AppState {
@@ -223,7 +232,7 @@ fn color_row(ui: &mut egui::Ui, label: &str, value: &mut [f32; 3]) {
     });
 }
 
-const PALETTES: [&str; 4] = ["Inferno", "Ember", "Blue Gas", "Toxic"];
+const PALETTES: [&str; 5] = ["Inferno", "Ember", "Blue Gas", "Toxic", "Custom"];
 
 /// Blender-style view gizmo (top-right of the viewport): an orientation
 /// sphere with X/Y/Z axes.  Dragging orbits (with 90° angle snapping);
@@ -234,7 +243,7 @@ fn view_gizmo(
     state: &mut AppState,
     camera: &mut crate::camera::CameraRig,
 ) {
-    let radius = 46.0;
+    let radius = 40.0;
     let center = egui::pos2(
         viewport.max.x - radius - 16.0,
         viewport.min.y + radius + 16.0,
@@ -249,7 +258,7 @@ fn view_gizmo(
     ];
     let tip_of = |axis: [f32; 3], sign: f32| -> egui::Pos2 {
         let d = egui::vec2(dot3(axis, right) * sign, -dot3(axis, up) * sign);
-        center + d * (radius * 0.82)
+        center + d * (radius * 0.92)
     };
 
     // --- interaction ---
@@ -319,31 +328,37 @@ fn view_gizmo(
         egui::Stroke::new(1.0, Color32::from_rgb(90, 102, 120)),
     );
     for (axis, col, _) in axes {
+        // Negative axis: hollow dim ring (Blender gizmo style).
         let tip = tip_of(axis, -1.0);
-        let dim = Color32::from_rgba_unmultiplied(col.r() / 2, col.g() / 2, col.b() / 2, 140);
+        let dim = Color32::from_rgba_unmultiplied(col.r() / 2, col.g() / 2, col.b() / 2, 150);
         painter.line_segment([center, tip], egui::Stroke::new(1.5, dim));
+        painter.circle_stroke(tip, 7.0, egui::Stroke::new(1.5, dim));
     }
+    painter.circle_filled(center, 2.5, Color32::from_rgb(200, 210, 225));
     for (axis, col, label) in axes {
         let tip = tip_of(axis, 1.0);
         let facing = dot3(axis, fwd) < 0.0;
         let c = if facing {
             col
         } else {
-            Color32::from_rgba_unmultiplied(col.r() / 2, col.g() / 2, col.b() / 2, 170)
+            Color32::from_rgba_unmultiplied(col.r() / 2, col.g() / 2, col.b() / 2, 190)
         };
-        painter.line_segment([center, tip], egui::Stroke::new(2.0, c));
-        painter.circle_filled(tip, 2.5, c);
         let dir = tip - center;
-        if dir.length() > 1.0 {
-            let label_pos = center + dir.normalized() * (radius * 0.82 + 9.0);
-            painter.text(
-                label_pos,
-                Align2::CENTER_CENTER,
-                label,
-                egui::FontId::proportional(12.0),
-                c,
-            );
-        }
+        let edge = if dir.length() > 1.0 {
+            tip - dir.normalized() * 10.0
+        } else {
+            tip
+        };
+        painter.line_segment([center, edge], egui::Stroke::new(2.0, c));
+        // Lettered endpoint disc (Blender gizmo style).
+        painter.circle_filled(tip, 11.0, c);
+        painter.text(
+            tip,
+            Align2::CENTER_CENTER,
+            label,
+            egui::FontId::proportional(12.0),
+            Color32::from_rgb(10, 13, 20),
+        );
     }
     if camera.ortho {
         painter.text(
@@ -745,7 +760,7 @@ pub fn draw(
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     egui::ComboBox::from_id_salt("palette")
                                         .selected_text(
-                                            PALETTES[state.params.fire_palette.min(3) as usize],
+                                            PALETTES[state.params.fire_palette.min(4) as usize],
                                         )
                                         .show_ui(ui, |ui| {
                                             for (i, name) in PALETTES.iter().enumerate() {
@@ -758,6 +773,12 @@ pub fn draw(
                                         });
                                 });
                             });
+                            if state.params.fire_palette == 4 {
+                                let labels = ["Coolest", "Cool", "Mid", "Hot", "Hottest"];
+                                for (i, lab) in labels.iter().enumerate() {
+                                    color_row(ui, lab, &mut state.params.custom_fire_colors[i]);
+                                }
+                            }
                             slider_f32(
                                 ui,
                                 "Flame intensity",
@@ -1058,6 +1079,34 @@ pub fn draw(
                     .color(TEXT_MUTED)
                     .size(12.0),
                 );
+                match (perf.gpu_sim_ms, perf.gpu_render_ms) {
+                    (Some(s), Some(r)) => {
+                        ui.label(
+                            RichText::new(format!("GPU sim {s:.1}ms · render {r:.1}ms"))
+                                .color(TEXT_MUTED)
+                                .size(12.0),
+                        );
+                    }
+                    _ => {
+                        ui.label(RichText::new("GPU —").color(TEXT_MUTED).size(12.0));
+                    }
+                }
+                if perf.cpu_percent > 0.0 || perf.ram_mb > 0.0 {
+                    ui.label(
+                        RichText::new(format!(
+                            "CPU {:.0}% · RAM {:.0}MB · VRAM ~{:.0}MB",
+                            perf.cpu_percent, perf.ram_mb, perf.vram_mb_est
+                        ))
+                        .color(TEXT_MUTED)
+                        .size(12.0),
+                    );
+                } else {
+                    ui.label(
+                        RichText::new(format!("VRAM ~{:.0}MB", perf.vram_mb_est))
+                            .color(TEXT_MUTED)
+                            .size(12.0),
+                    );
+                }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.label(RichText::new(&perf.gpu_name).color(TEXT_MUTED).size(12.0));
                 });

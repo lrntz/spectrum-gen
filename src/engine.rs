@@ -45,6 +45,12 @@ struct RenderUniform {
     bg_color: [f32; 4],
     /// x: ortho flag (0/1), y: ortho half-height at the target, z/w unused
     misc: [f32; 4],
+    /// Custom flame ramp stops 0..5: rgb used, w unused.
+    custom0: [f32; 4],
+    custom1: [f32; 4],
+    custom2: [f32; 4],
+    custom3: [f32; 4],
+    custom4: [f32; 4],
 }
 
 fn write_uniform<T>(queue: &wgpu::Queue, buffer: &wgpu::Buffer, value: &T) {
@@ -157,6 +163,14 @@ pub struct Engine {
     cur_scal: usize,
     cur_press: usize,
     pub sim_time: f32,
+
+    // GPU timestamp queries (issue #3): [sim begin, sim end, render begin, render end]
+    query_set: Option<wgpu::QuerySet>,
+    resolve_buffer: Option<wgpu::Buffer>,
+    staging_buffer: Option<wgpu::Buffer>,
+    ts_pending: bool,
+    ts_result: std::sync::Arc<std::sync::Mutex<Option<(f32, f32)>>>,
+    pub gpu_times: Option<(f32, f32)>, // (sim ms, render ms)
 
     // renderer (built lazily for the first target format used)
     render_pipeline: Option<wgpu::RenderPipeline>,
@@ -299,6 +313,33 @@ impl Engine {
                 view_formats: &[],
             })
         };
+        // GPU timestamp queries (only when the device was created with the feature).
+        let (query_set, resolve_buffer, staging_buffer) =
+            if device.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
+                let qs = device.create_query_set(&wgpu::QuerySetDescriptor {
+                    label: Some("frame timestamps"),
+                    count: 4,
+                    ty: wgpu::QueryType::Timestamp,
+                });
+                let resolve = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("timestamp resolve"),
+                    size: 32,
+                    usage: wgpu::BufferUsages::STORAGE
+                        | wgpu::BufferUsages::COPY_SRC
+                        | wgpu::BufferUsages::QUERY_RESOLVE,
+                    mapped_at_creation: false,
+                });
+                let staging = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("timestamp staging"),
+                    size: 32,
+                    usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                (Some(qs), Some(resolve), Some(staging))
+            } else {
+                (None, None, None)
+            };
+
         let mut engine = Self {
             device: device.clone(),
             queue,
@@ -327,6 +368,12 @@ impl Engine {
             cur_scal: 0,
             cur_press: 0,
             sim_time: 0.0,
+            query_set,
+            resolve_buffer,
+            staging_buffer,
+            ts_pending: false,
+            ts_result: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            gpu_times: None,
             render_pipeline: None,
             render_layout: None,
             render_uniform: make_buffer(
@@ -680,7 +727,7 @@ impl Engine {
             return;
         }
         let groups = self.grid_res.div_ceil(4).max(1);
-        for _ in 0..substeps {
+        for sub in 0..substeps {
             let uniform = self.pack_sim_uniform(params, dt);
             write_uniform(&self.queue, &self.sim_uniform, &uniform);
 
@@ -692,9 +739,20 @@ impl Engine {
 
             // 1) forces: velocity (cur) -> other slot
             {
+                let ts = if sub == 0 {
+                    self.query_set
+                        .as_ref()
+                        .map(|qs| wgpu::ComputePassTimestampWrites {
+                            query_set: qs,
+                            beginning_of_pass_write_index: Some(0),
+                            end_of_pass_write_index: None,
+                        })
+                } else {
+                    None
+                };
                 let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some("forces"),
-                    timestamp_writes: None,
+                    timestamp_writes: ts,
                 });
                 pass.set_pipeline(&self.pipe_forces);
                 pass.set_bind_group(
@@ -785,9 +843,20 @@ impl Engine {
 
             // 7) emitters inject into scalars + velocity
             {
+                let ts = if sub + 1 == substeps {
+                    self.query_set
+                        .as_ref()
+                        .map(|qs| wgpu::ComputePassTimestampWrites {
+                            query_set: qs,
+                            beginning_of_pass_write_index: None,
+                            end_of_pass_write_index: Some(1),
+                        })
+                } else {
+                    None
+                };
                 let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some("emitters"),
-                    timestamp_writes: None,
+                    timestamp_writes: ts,
                 });
                 pass.set_pipeline(&self.pipe_sources);
                 pass.set_bind_group(
@@ -878,10 +947,48 @@ impl Engine {
                 },
                 0.0,
             ],
+            custom0: [
+                params.custom_fire_colors[0][0],
+                params.custom_fire_colors[0][1],
+                params.custom_fire_colors[0][2],
+                0.0,
+            ],
+            custom1: [
+                params.custom_fire_colors[1][0],
+                params.custom_fire_colors[1][1],
+                params.custom_fire_colors[1][2],
+                0.0,
+            ],
+            custom2: [
+                params.custom_fire_colors[2][0],
+                params.custom_fire_colors[2][1],
+                params.custom_fire_colors[2][2],
+                0.0,
+            ],
+            custom3: [
+                params.custom_fire_colors[3][0],
+                params.custom_fire_colors[3][1],
+                params.custom_fire_colors[3][2],
+                0.0,
+            ],
+            custom4: [
+                params.custom_fire_colors[4][0],
+                params.custom_fire_colors[4][1],
+                params.custom_fire_colors[4][2],
+                0.0,
+            ],
         };
         write_uniform(&self.queue, &self.render_uniform, &uniform);
         self.frame_index = self.frame_index.wrapping_add(1);
 
+        let ts = self
+            .query_set
+            .as_ref()
+            .map(|qs| wgpu::RenderPassTimestampWrites {
+                query_set: qs,
+                beginning_of_pass_write_index: Some(2),
+                end_of_pass_write_index: Some(3),
+            });
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("volume raymarch"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -899,7 +1006,7 @@ impl Engine {
                 depth_slice: None,
             })],
             depth_stencil_attachment: None,
-            timestamp_writes: None,
+            timestamp_writes: ts,
             occlusion_query_set: None,
             multiview_mask: None,
         });
@@ -1252,6 +1359,77 @@ impl Engine {
         drop(mapped);
         buffer.unmap();
         Some((smoke, fuel, temp))
+    }
+
+    /// Issue a resolve+copy of the frame timestamps (call after the
+    /// frame's submits).  No-op if timestamps are unavailable or a
+    /// previous resolve is still in flight.
+    pub fn issue_timestamp_resolve(&mut self) {
+        if self.ts_pending {
+            return;
+        }
+        let (Some(qs), Some(resolve), Some(staging)) =
+            (&self.query_set, &self.resolve_buffer, &self.staging_buffer)
+        else {
+            return;
+        };
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("timestamp resolve"),
+            });
+        encoder.resolve_query_set(qs, 0..4, resolve, 0);
+        encoder.copy_buffer_to_buffer(resolve, 0, staging, 0, 32);
+        self.queue.submit([encoder.finish()]);
+        self.ts_pending = true;
+        let staging_clone = staging.clone();
+        let result = self.ts_result.clone();
+        staging
+            .slice(0..32)
+            .map_async(wgpu::MapMode::Read, move |res| {
+                if res.is_ok() {
+                    let mut times = (0f32, 0f32);
+                    {
+                        let slice = staging_clone.slice(0..32);
+                        if let Ok(view) = slice.get_mapped_range() {
+                            let rd = |i: usize| -> u64 {
+                                u64::from_le_bytes(view[i * 8..i * 8 + 8].try_into().unwrap())
+                            };
+                            let (t0, t1, t2, t3) = (rd(0), rd(1), rd(2), rd(3));
+                            if t1 >= t0 {
+                                times.0 = (t1 - t0) as f32 / 1e6;
+                            }
+                            if t3 >= t2 {
+                                times.1 = (t3 - t2) as f32 / 1e6;
+                            }
+                        }
+                    }
+                    staging_clone.unmap();
+                    if let Ok(mut guard) = result.lock() {
+                        // Smooth a little so the readout doesn't jitter wildly.
+                        *guard = Some(match *guard {
+                            Some(prev) => {
+                                (prev.0 * 0.7 + times.0 * 0.3, prev.1 * 0.7 + times.1 * 0.3)
+                            }
+                            None => times,
+                        });
+                    }
+                }
+            });
+    }
+
+    /// Collect completed timestamp results (non-blocking poll).
+    pub fn collect_timestamps(&mut self) {
+        if !self.ts_pending {
+            return;
+        }
+        self.device.poll(wgpu::PollType::Poll).ok();
+        if let Ok(mut guard) = self.ts_result.try_lock()
+            && let Some(times) = guard.take()
+        {
+            self.gpu_times = Some(times);
+            self.ts_pending = false;
+        }
     }
 
     /// Read back an RGBA8 texture into tightly packed RGBA bytes (blocking).

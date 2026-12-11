@@ -88,8 +88,56 @@ spectrum --headless --frames 5 --width 640 --height 360 --out smoke
 
 ### macOS (Apple Silicon + Intel)
 
-- `macos-latest` GitHub runners are arm64, so CI currently ships a
+- `macos-latest` GitHub runners are arm64, so CI ships a
+  `spectrum-<version>-macos-arm64.dmg` (see below) instead of the former
   `macos-arm64` tarball. Intel support is not yet in CI.
+
+Release packaging (`.github/workflows/release.yml`, macOS leg only):
+
+1. `Stage package contents` runs as on the other OSes (binary + `presets/`
+   + `README` staged under `dist/spectrum-<version>-macos-arm64/`).
+2. `Create macOS app bundle (Spectrum.app)`
+   (`if: runner.os == 'macOS'`) builds a proper app bundle from the staged
+   contents under `dist/dmg-staging/`:
+
+   ```text
+   Spectrum.app/
+     Contents/
+       MacOS/spectrum
+       Resources/presets/     (if present in the staged package)
+       Info.plist
+   README.md                  (if present, at the .dmg root next to the app)
+   ```
+
+   `Contents/Info.plist` sets `CFBundleName` / `CFBundleDisplayName` to
+   `Spectrum`, `CFBundleIdentifier` to `com.lrntz.spectrum`,
+   `CFBundleVersion` / `CFBundleShortVersionString` from the workflow's
+   version step (leading `v` stripped; for `dev-*` workflow_dispatch builds
+   it falls back to the `version` in `Cargo.toml` via `grep`, `0.3.0`
+   placeholder), `CFBundlePackageType` to `APPL`, `CFBundleExecutable` to
+   `spectrum`, `LSMinimumSystemVersion` to `11.0`, and
+   `NSHighResolutionCapable` to `true`. No icon file exists yet, so
+   `CFBundleIconFile` is intentionally omitted. CI validates the plist with
+   `plutil -lint`.
+3. `Create disk image (.dmg) (macOS)` (`if: runner.os == 'macOS'`) creates
+   the disk image from `dist/dmg-staging/` (which contains `Spectrum.app`):
+
+   ```sh
+   hdiutil create -volname Spectrum -srcfolder dist/dmg-staging -ov -format UDZO \
+     dist/spectrum-<version>-macos-arm64.dmg
+   ```
+
+   The `.dmg` replaces the macOS `.tar.gz`: the matrix `archive_ext` for
+   macOS is `dmg`, so the existing `Upload package artifact` step uploads
+   `dist/spectrum-<version>-macos-arm64.dmg`, and the publish job picks it
+   up via its `dist/spectrum-*.dmg` glob (also included in
+   `SHA256SUMS.txt`). Windows still ships `.zip` and Linux still ships
+   `.tar.gz` (now `if: runner.os == 'Linux'`).
+
+   Install: open the `.dmg`, then drag/copy `Spectrum.app` to
+   `/Applications` (or run it from the mounted image). The app is currently
+   unsigned (see TODO below), so Gatekeeper may require right-click ->
+   Open on first launch.
 
 Universal binary (local build):
 
@@ -105,8 +153,9 @@ lipo -create -output target/universal-apple-darwin/release/spectrum \
 
 TODO (not yet automated):
 
-- Bundle as a proper `.app` (`Info.plist`, icon, `presets/` in
-  `Contents/Resources/`) instead of shipping a bare CLI binary in a tarball.
+- App icon: add a `.icns` under `Contents/Resources/` and reference it via
+  `CFBundleIconFile` (the `.app` bundle and `presets/` in
+  `Contents/Resources/` are already automated, above).
 - Codesign with Hardened Runtime + Developer ID, notarize with
   `xcrun notarytool submit` and staple (`xcrun stapler staple`), otherwise
   Gatekeeper will block unsigned downloads. Needs Apple Developer
@@ -154,10 +203,14 @@ On every push / PR, matrix over `windows-latest`, `ubuntu-latest`,
 
 1. Bump `version` in `Cargo.toml` (see [Versioning](#versioning)).
 2. Tag and push: `git tag v0.1.0 && git push origin v0.1.0`.
-3. The workflow builds Windows/Linux/macOS packages (zip / tar.gz containing
-   the binary + `presets/` + `README`), generates `SHA256SUMS.txt`, and
-   creates a GitHub Release with all assets attached
-   (`softprops/action-gh-release@v2`).
+3. The workflow builds Windows/Linux/macOS packages (Windows zip and Linux
+   tar.gz containing the binary + `presets/` + `README`; macOS `.dmg`
+   containing `Spectrum.app` -- see [macOS](#macos-apple-silicon--intel)),
+   generates `SHA256SUMS.txt`, and creates a GitHub Release with all assets
+   attached (`softprops/action-gh-release@v2`). A tag `vX.Y.Z` produces
+   `spectrum-vX.Y.Z-windows-x86_64.zip`,
+   `spectrum-vX.Y.Z-linux-x86_64.tar.gz` and
+   `spectrum-vX.Y.Z-macos-arm64.dmg`.
 4. `workflow_dispatch` (manual run) builds the same packages as workflow
    artifacts but does **not** publish a Release.
 

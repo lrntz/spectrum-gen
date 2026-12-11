@@ -16,6 +16,11 @@ struct RenderU {
     detailBg: vec4<f32>,   // detail scale, exposure, showFloor, showBounds
     bgColor: vec4<f32>,    // background rgb, raymarch steps
     misc: vec4<f32>,       // ortho flag, ortho half-height at target, transparent flag, -
+    custom0: vec4<f32>,    // custom flame ramp stop 0 (coolest), rgb
+    custom1: vec4<f32>,
+    custom2: vec4<f32>,
+    custom3: vec4<f32>,
+    custom4: vec4<f32>,    // custom flame ramp stop 4 (hottest), rgb
 }
 
 @group(0) @binding(0) var<uniform> u: RenderU;
@@ -90,14 +95,17 @@ fn fireColor(tIn: f32, palette: f32) -> vec3<f32> {
             vec3<f32>(0.08, 0.45, 1.25),
             vec3<f32>(0.35, 0.80, 1.35),
             vec3<f32>(0.85, 1.05, 1.30));
+    } else if (palette < 3.5) {
+        // Toxic / chemical green.
+        return rampStops(t,
+            vec3<f32>(0.0, 0.04, 0.0),
+            vec3<f32>(0.05, 0.45, 0.05),
+            vec3<f32>(0.25, 1.05, 0.18),
+            vec3<f32>(0.62, 1.25, 0.35),
+            vec3<f32>(1.05, 1.30, 0.70));
     }
-    // Toxic / chemical green.
-    return rampStops(t,
-        vec3<f32>(0.0, 0.04, 0.0),
-        vec3<f32>(0.05, 0.45, 0.05),
-        vec3<f32>(0.25, 1.05, 0.18),
-        vec3<f32>(0.62, 1.25, 0.35),
-        vec3<f32>(1.05, 1.30, 0.70));
+    // Custom user ramp (5 colour-picker stops).
+    return rampStops(t, u.custom0.rgb, u.custom1.rgb, u.custom2.rgb, u.custom3.rgb, u.custom4.rgb);
 }
 
 fn hgPhase(cosT: f32, g: f32) -> f32 {

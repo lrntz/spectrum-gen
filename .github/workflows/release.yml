@@ -29,12 +29,13 @@ jobs:
             binary_path: ./target/release/spectrum
             archive_ext: tar.gz
           # macos-latest is currently Apple Silicon (arm64).
+          # Ships a .dmg containing Spectrum.app (not a tar.gz).
           # Universal (arm64 + x86_64) binaries: see docs/PACKAGING.md (TODO).
           - os: macos-latest
             platform_name: macos-arm64
             binary_name: spectrum
             binary_path: ./target/release/spectrum
-            archive_ext: tar.gz
+            archive_ext: dmg
 
     steps:
       - name: Checkout
@@ -96,6 +97,72 @@ jobs:
           done
           ls -la "dist/${PACKAGE_NAME}"
 
+      # Build a proper macOS app bundle from the staged contents:
+      #   Spectrum.app/
+      #     Contents/MacOS/spectrum
+      #     Contents/Resources/presets/   (if present in the staged package)
+      #     Contents/Info.plist
+      # No icon is bundled yet, so CFBundleIconFile is intentionally omitted.
+      - name: Create macOS app bundle (Spectrum.app)
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          PACKAGE_NAME: spectrum-${{ steps.version.outputs.version }}-${{ matrix.platform_name }}
+        run: |
+          APP_DIR="dist/dmg-staging/Spectrum.app"
+          mkdir -p "${APP_DIR}/Contents/MacOS" "${APP_DIR}/Contents/Resources"
+          cp "dist/${PACKAGE_NAME}/${{ matrix.binary_name }}" "${APP_DIR}/Contents/MacOS/spectrum"
+          chmod +x "${APP_DIR}/Contents/MacOS/spectrum"
+          if [ -d "dist/${PACKAGE_NAME}/presets" ]; then
+            cp -r "dist/${PACKAGE_NAME}/presets" "${APP_DIR}/Contents/Resources/"
+          fi
+          for f in README.md README.txt README; do
+            if [ -f "dist/${PACKAGE_NAME}/$f" ]; then cp "dist/${PACKAGE_NAME}/$f" "dist/dmg-staging/"; break; fi
+          done
+          VERSION="${{ steps.version.outputs.version }}"
+          VERSION="${VERSION#v}"
+          if [[ "$VERSION" == dev-* ]]; then
+            VERSION="$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')"
+          fi
+          : "${VERSION:=0.4.0}"
+          cat > "${APP_DIR}/Contents/Info.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleName</key>
+            <string>Spectrum</string>
+            <key>CFBundleDisplayName</key>
+            <string>Spectrum</string>
+            <key>CFBundleIdentifier</key>
+            <string>com.lrntz.spectrum</string>
+            <key>CFBundleVersion</key>
+            <string>${VERSION}</string>
+            <key>CFBundleShortVersionString</key>
+            <string>${VERSION}</string>
+            <key>CFBundlePackageType</key>
+            <string>APPL</string>
+            <key>CFBundleExecutable</key>
+            <string>spectrum</string>
+            <key>LSMinimumSystemVersion</key>
+            <string>11.0</string>
+            <key>NSHighResolutionCapable</key>
+            <true/>
+          </dict>
+          </plist>
+          EOF
+          plutil -lint "${APP_DIR}/Contents/Info.plist"
+          ls -R "${APP_DIR}"
+
+      - name: Create disk image (.dmg) (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          PACKAGE_NAME: spectrum-${{ steps.version.outputs.version }}-${{ matrix.platform_name }}
+        run: |
+          hdiutil create -volname Spectrum -srcfolder "dist/dmg-staging" -ov -format UDZO "dist/${PACKAGE_NAME}.dmg"
+          ls -lh "dist/${PACKAGE_NAME}.dmg"
+
       - name: Create zip (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
@@ -103,8 +170,8 @@ jobs:
           PACKAGE_NAME: spectrum-${{ steps.version.outputs.version }}-${{ matrix.platform_name }}
         run: Compress-Archive -Path "dist/$env:PACKAGE_NAME" -DestinationPath "dist/$env:PACKAGE_NAME.zip"
 
-      - name: Create tar.gz (Linux / macOS)
-        if: runner.os != 'Windows'
+      - name: Create tar.gz (Linux)
+        if: runner.os == 'Linux'
         shell: bash
         env:
           PACKAGE_NAME: spectrum-${{ steps.version.outputs.version }}-${{ matrix.platform_name }}
@@ -138,7 +205,7 @@ jobs:
         shell: bash
         run: |
           cd dist
-          sha256sum spectrum-*.zip spectrum-*.tar.gz > SHA256SUMS.txt
+          sha256sum spectrum-*.zip spectrum-*.tar.gz spectrum-*.dmg > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Create GitHub Release and upload assets
@@ -152,4 +219,5 @@ jobs:
           files: |
             dist/spectrum-*.zip
             dist/spectrum-*.tar.gz
+            dist/spectrum-*.dmg
             dist/SHA256SUMS.txt
