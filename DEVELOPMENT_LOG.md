@@ -32,6 +32,32 @@ Newest first. Each entry: what changed, why, and how it was verified.
   instead of the tarball (sub-agent workflow change, plutil-linted
   in CI).
 
+## 2026-12-11 — v0.3.2: invert pan (up/down, left/right)
+
+Per user feedback ("invert pan controls as well, up-down,
+left-right"): both axes of `CameraRig::pan` flipped — Shift+MMB /
+right-drag right now moves the view left (scene shifts right with
+the drag); drag down moves the view up, drag up moves it down.
+Still pure screen-plane motion (right/up only, never forward).
+Orbit untouched (grab-style on both axes since v0.2.3/v0.3.1).
+Regression test `pan_both_axes_inverted_vs_drag` pins both signs
+plus the zero-forward property. Verified by `cargo test` + fmt/clippy
+clean + release build packaged to `builds/spectrum-v0.3.2-windows-x64/`
+(+ zip, SHA256SUMS); packaged exe headless snapshot smoke-tested OK.
+
+## 2026-12-11 — v0.3.1: invert vertical orbit (rotate up/down)
+
+Per user feedback ("invert rotating camera up and down"): the pitch
+sign in `CameraRig::orbit` flipped — MMB drag down now rotates the
+view down (camera orbits up, pitch increases); drag up reverses.
+Vertical is now grab-style like horizontal has been since v0.2.3.
+Pan (Shift+MMB) unchanged. Numpad 2/8 and the view-gizmo drag share
+`orbit()`, so they follow the new vertical convention automatically.
+Regression test `orbit_vertical_drag_down_raises_pitch` pins both
+axes' signs. Verified by `cargo test` (10 passed) + fmt/clippy clean
++ release build packaged to `builds/spectrum-v0.3.1-windows-x64/`
+(+ zip, SHA256SUMS); packaged exe headless snapshot smoke-tested OK.
+
 ## 2026-12-11 — v0.3.0: OpenVDB export, transparent rendering, view gizmo, export parity fixes
 
 - **OpenVDB export** (`src/vdb.rs`, spec in `docs/OPENVDB.md` derived

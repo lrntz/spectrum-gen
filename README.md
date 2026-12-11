@@ -90,7 +90,7 @@ spectrum --help
 | Input | Action |
 | --- | --- |
 | Middle-drag | Orbit camera |
-| Shift+Middle-drag | Pan (camera moves with the drag) |
+| Shift+Middle-drag | Pan (scene moves with the drag) |
 | Ctrl+Middle-drag | Dolly zoom |
 | Mouse wheel | Zoom (center; optional zoom-to-cursor) |
 | Trackpad two-finger drag | Orbit (Shift = pan) |
