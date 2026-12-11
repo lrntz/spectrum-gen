@@ -5,6 +5,33 @@ Newest first. Each entry: what changed, why, and how it was verified.
 
 ---
 
+## 2026-12-11 — v0.2.1: Blender camera direction fixes
+
+User feedback: v0.2.0 navigation was grab-world style, not Blender.
+Fixed to Blender's camera-centric convention:
+
+- **Pan (Shift+MMB)**: pure screen-plane translation along right/up
+  (never forward/back), camera moves with the drag — drag right →
+  view moves right, scene shifts left; drag up → view moves up.
+  Both axes were inverted before. Pan speed corrected to ~1:1
+  (0.0016 → 0.0010 × dist per px; was ~1.6× too fast).
+- **Orbit (MMB)**: same convention flip — drag right orbits the
+  camera right around the target, drag down orbits it downward.
+  Numpad 2/4/6/8 mapping unchanged by the flip.
+- **Wheel zoom**: now zooms to the **center** by default (Blender
+  default); zoom-to-cursor remains as an unchecked-by-default
+  Render-section toggle. Pinch gesture follows the same setting.
+
+Verified with synthetic input against a clean process (an earlier
+stale process confused the first test — always kill all `spectrum`
+instances first): debug event log confirmed Shift+MMB selects Pan,
+a 678px rightward drag panned the plume out of frame left with the
+grid angle unchanged (pure translation), and wheel zoom at an
+off-center cursor kept the plume centered while enlarging it.
+Also reverted the v0.2.0 background default brightening
+([0.05,0.07,0.11] washed out the studio look) to [0.02,0.03,0.05]
+and floor tint 0.35→0.15.
+
 ## 2026-12-11 — v0.2.0: preset dedupe, slider responsiveness, big resolutions, Blender camera
 
 User-reported issues addressed:

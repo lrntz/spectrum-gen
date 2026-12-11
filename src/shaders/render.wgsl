@@ -119,7 +119,7 @@ fn backgroundColor(ro: vec3<f32>, rd: vec3<f32>) -> vec3<f32> {
             let guv = fp.xz * 0.5;
             let gd = abs(fract(guv - 0.5) - 0.5) / max(fwidth(guv), vec2<f32>(1e-4));
             let gridLine = 1.0 - min(min(gd.x, gd.y), 1.0);
-            let floorCol = vec3<f32>(0.028, 0.032, 0.040) + vec3<f32>(0.05, 0.055, 0.065) * gridLine + u.bgColor.rgb * 0.35;
+            let floorCol = vec3<f32>(0.028, 0.032, 0.040) + vec3<f32>(0.05, 0.055, 0.065) * gridLine + u.bgColor.rgb * 0.15;
             // Soft contact shadow under the domain footprint (sdf falloff).
             let half = u.camRight.w * 0.5;
             let q2 = abs(fp.xz - vec2<f32>(half)) - vec2<f32>(half);

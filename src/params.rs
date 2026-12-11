@@ -193,7 +193,7 @@ impl Default for Params {
             raymarch_steps: 128,
             exposure: 1.05,
             resolution_scale: 1.0,
-            background: v3(0.05, 0.07, 0.11),
+            background: v3(0.02, 0.03, 0.05),
             show_floor: true,
             show_bounds: false,
             auto_quality: true,

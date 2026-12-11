@@ -66,15 +66,22 @@ impl CameraRig {
     }
 
     pub fn orbit(&mut self, dx: f32, dy: f32) {
-        self.goal.yaw -= dx * 0.005;
-        self.goal.pitch += dy * 0.005;
+        // Blender convention (camera-centric): drag right orbits the camera
+        // to the right around the target; drag down orbits it downward.
+        // (Grab-world style would use the opposite signs.)
+        self.goal.yaw += dx * 0.005;
+        self.goal.pitch -= dy * 0.005;
     }
 
     pub fn pan(&mut self, dx: f32, dy: f32) {
+        // Blender Shift+MMB pan: the camera/target move in the drag
+        // direction on screen (drag right -> view moves right, scene
+        // shifts left; drag up -> view moves up).  Pure screen-plane
+        // motion along right/up — never forwards/backwards.
         let (right, up, _) = basis(&self.goal);
-        let s = self.goal.dist * 0.0016;
+        let s = self.goal.dist * 0.0010;
         for i in 0..3 {
-            self.goal.target[i] += (-dx * right[i] + dy * up[i]) * s;
+            self.goal.target[i] += (dx * right[i] - dy * up[i]) * s;
         }
     }
 

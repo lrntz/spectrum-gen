@@ -137,7 +137,7 @@ impl AppState {
             want_export: false,
             want_frame_camera: false,
             want_save: None,
-            zoom_to_cursor: true,
+            zoom_to_cursor: false,
         }
     }
 
@@ -912,7 +912,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState, perf: &PerfInfo) -> UiActio
             // Hint pill (bottom centre) + camera buttons (top left), painted
             // as egui widgets in an overlay area without consuming the centre.
             let painter = ui.painter_at(rect);
-            let hint = "Middle-drag — orbit   ·   Shift+Middle-drag — pan   ·   Ctrl+Middle-drag — dolly   ·   Wheel — zoom to cursor   ·   Numpad 1/3/7 — views · 5 — ortho · Home — frame";
+            let hint = "Middle-drag — orbit   ·   Shift+Middle-drag — pan   ·   Ctrl+Middle-drag — dolly   ·   Wheel — zoom   ·   Numpad 1/3/7 — views · 5 — ortho · Home — frame";
             let hint_rect = egui::Rect::from_center_size(
                 egui::pos2(rect.center().x, rect.bottom() - 22.0),
                 Vec2::new(460.0, 24.0),
