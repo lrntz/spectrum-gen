@@ -5,7 +5,7 @@ Newest first. Each entry: what changed, why, and how it was verified.
 
 ---
 
-## 2026-12-12 — issue #6 reopened fix: usable macOS .dmg (UNRELEASED, pending owner test)
+## 2026-12-12 — v0.4.2: issue #6 reopened fix — usable macOS .dmg
 
 - **Why reopened (no reason recorded on the issue):** the v0.4.0/v0.4.1
   `.dmg` was well-formed, but on a real Mac (Apple M4 test) the shipped
@@ -48,9 +48,11 @@ Newest first. Each entry: what changed, why, and how it was verified.
   GUI `open` launch of the bundled app stays alive (terminated cleanly
   after test). `spctl` still reports rejected (adhoc, not notarized) —
   expected until a Developer ID identity exists.
-- **Status:** committed to `main` but deliberately **no version bump,
-  tag, or GitHub Release** until the owner tests the `builds/` package
-  on their Mac. Issue #6 intentionally not auto-closed by this commit.
+- **Status:** owner tested the `builds/` package on their Mac ("the new
+  app seems to work now") and asked for the generated app icon to be
+  removed (done: no `.icns` shipped, no `CFBundleIconFile`); package
+  rebuilt and re-verified without it. Released as **v0.4.2** (version
+  bump + tag) after that test.
 
 ## 2026-12-12 — v0.4.1: static-camera banding fix + VDB flames in Blender
 
