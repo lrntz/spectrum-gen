@@ -46,8 +46,17 @@ fn vs_main(@builtin(vertex_index) vi: u32) -> VsOut {
 }
 
 fn hash2(p: vec2<f32>, seed: f32) -> f32 {
-    let h = fract(sin(dot(p + vec2<f32>(seed * 17.31, seed * 9.17), vec2<f32>(127.1, 311.7))) * 43758.5453);
-    return h;
+    // PCG-style integer hash: fully decorrelated per pixel (the previous
+    // sin-based hash left neighbouring pixels correlated, which kept
+    // march-step planes coherent and showed up as contour-ring banding
+    // on a static camera).
+    var h = u32(p.x) * 1973u + u32(p.y) * 9277u + u32(seed * 26699.0) * 26699u;
+    h ^= h >> 16;
+    h *= 0x21f0aaadu;
+    h ^= h >> 15;
+    h *= 0x735a2d97u;
+    h ^= h >> 15;
+    return f32(h) / 4294967296.0;
 }
 
 // 3-octave detail noise from the tileable noise texture (different channels).
@@ -216,7 +225,10 @@ fn fs_main(@builtin(position) fragPos: vec4<f32>) -> @location(0) vec4<f32> {
 
         for (var i = 0; i < steps; i++) {
             if (trans < 0.02) { break; }
-            let p = ro + rd * t;
+            // Midpoint sampling: integrate each segment at its centre
+            // (with the jittered phase) — less step-plane banding than
+            // sampling at segment starts.
+            let p = ro + rd * (t + segLen * 0.5);
             let uvw = p / domain;
             let f = textureSampleLevel(fieldsTex, clampSamp, uvw, 0.0);
             let smokeF = f.x;
@@ -224,13 +236,17 @@ fn fs_main(@builtin(position) fragPos: vec4<f32>) -> @location(0) vec4<f32> {
             let tempF = f.z;
             if (smokeF > 0.002 || fuelF > 0.002) {
                 let n = detailNoise(uvw, detailScale, time);
-                // Eroded smoke density.
+                // Eroded smoke density.  Soft edge (smoothstep) instead of a
+                // hard max(): the hard clamp creates a density iso-surface
+                // that the marcher renders as contour rings on a static camera.
                 let erode = detail * (1.0 - n) * (0.10 + 0.35 * clamp(smokeF, 0.0, 1.0));
-                let dSmoke = max(smokeF - erode, 0.0);
-                // Flame: fuel shaped by heat and noise.
+                let sBody = max(smokeF - erode, 0.0);
+                let dSmoke = sBody * smoothstep(0.0, 0.25, sBody);
+                // Flame: fuel shaped by heat and noise (soft-edged, as above).
                 let heat = clamp(tempF * 1.35, 0.0, 1.0);
                 var dFlame = fuelF * heat;
-                dFlame = max(dFlame - u.fireA.z * (0.35 + 0.65 * (1.0 - n)) * 1.6, 0.0) * 1.6;
+                let fBody = max(dFlame - u.fireA.z * (0.35 + 0.65 * (1.0 - n)) * 1.6, 0.0);
+                dFlame = fBody * smoothstep(0.0, 0.18, fBody) * 1.6;
 
                 let sigma = dSmoke * u.fireB.x * 1.7 + dFlame * 2.6;
                 if (sigma > 0.001) {

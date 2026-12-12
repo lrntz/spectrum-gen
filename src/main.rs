@@ -1098,8 +1098,8 @@ impl Runtime {
         self.adapt_timer += dt;
         if self.export_remaining == 0 && self.app.params.auto_quality && self.adapt_timer > 0.5 {
             self.adapt_timer = 0.0;
-            if self.frame_ms_ema > 20.0 && self.effective_steps > 32 {
-                self.effective_steps = (self.effective_steps as f32 * 0.7) as u32;
+            if self.frame_ms_ema > 20.0 && self.effective_steps > 48 {
+                self.effective_steps = ((self.effective_steps as f32 * 0.7) as u32).max(48);
             } else if self.frame_ms_ema < 17.5
                 && self.effective_steps < self.app.params.raymarch_steps
             {
