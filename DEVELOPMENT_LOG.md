@@ -5,7 +5,7 @@ Newest first. Each entry: what changed, why, and how it was verified.
 
 ---
 
-## 2026-12-12 — macOS/Metal performance pass (UNRELEASED, pending owner test)
+## 2026-12-12 — v0.4.3: macOS/Metal performance pass
 
 - **Diagnosis (Apple M4):** the GUI at native Retina window size
   (3024x1834) decayed 82 -> ~10 fps within ~25 s; sustained headless
@@ -49,8 +49,12 @@ Newest first. Each entry: what changed, why, and how it was verified.
   28.5 s -> 15.0 s, plateau 49 -> ~98 fps. `cargo test` 13/13,
   fmt/clippy clean. Local test package in
   `builds/spectrum-v0.4.2-perf-macos-arm64/` (+ dmg/zip/SHA256SUMS).
-- **Status:** committed to `main`, deliberately **no version bump or
-  tag** until the owner tests this build.
+- **Status:** owner tested ("performance seems excellent") and asked
+  for the release; shipped as **v0.4.3** (version bump + tag). The
+  shader/sim changes are in the shared WGSL codebase, so Windows/Linux
+  builds get them too (Metal backend pinning is macOS-only); GUI
+  adaptive scale is inherited by GUI snapshot/sequence exports, while
+  headless exports always use their explicit settings.
 
 ## 2026-12-12 — v0.4.2: issue #6 reopened fix — usable macOS .dmg
 
