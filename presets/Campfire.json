@@ -16,7 +16,7 @@
       0.0,
       0.0
     ],
-    "pressure_iters": 12,
+    "pressure_iters": 6,
     "smoke_dissipation": 0.13,
     "fuel_dissipation": 0.15,
     "temp_cooling": 1.25,

@@ -1,7 +1,7 @@
 // Buoyancy + curl-noise turbulence + wind + vorticity confinement + drag.
 // Reads velocity/scalars, writes updated velocity (ping-pong slot).
 
-@compute @workgroup_size(4, 4, 4)
+@compute @workgroup_size(16, 4, 4)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (!inGrid(gid)) { return; }
     let id = vec3<i32>(gid);
@@ -50,9 +50,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let vort = u.decay.w;
     if (vort > 0.001) {
         let omega = curlVel(id, h);
-        let gx = length(curlVel(id + vec3<i32>(1, 0, 0), h)) - length(curlVel(id - vec3<i32>(1, 0, 0), h));
-        let gy = length(curlVel(id + vec3<i32>(0, 1, 0), h)) - length(curlVel(id - vec3<i32>(0, 1, 0), h));
-        let gz = length(curlVel(id + vec3<i32>(0, 0, 1), h)) - length(curlVel(id - vec3<i32>(0, 0, 1), h));
+        // |omega| gradient from vel.w (stored by sources last substep) —
+        // replaces 6 extra curlVel evaluations (36 loads) per cell.
+        let gx = loadVelC(id + vec3<i32>(1, 0, 0)).w - loadVelC(id - vec3<i32>(1, 0, 0)).w;
+        let gy = loadVelC(id + vec3<i32>(0, 1, 0)).w - loadVelC(id - vec3<i32>(0, 1, 0)).w;
+        let gz = loadVelC(id + vec3<i32>(0, 0, 1)).w - loadVelC(id - vec3<i32>(0, 0, 1)).w;
         let gradW = vec3<f32>(gx, gy, gz);
         let gN = gradW / (length(gradW) + 1e-4);
         var conf = vort * cross(gN, omega) * h * 4.0;

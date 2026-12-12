@@ -59,14 +59,15 @@ fn hash2(p: vec2<f32>, seed: f32) -> f32 {
     return f32(h) / 4294967296.0;
 }
 
-// 3-octave detail noise from the tileable noise texture (different channels).
+// 2-octave detail noise from the tileable noise texture (different channels;
+// each channel is already a 4-octave sum, so one tap less than before is
+// visually near-identical but ~33% cheaper on occupied steps).
 fn detailNoise(uvw: vec3<f32>, scale: f32, t: f32) -> f32 {
     let flow = vec3<f32>(0.0, -t * 0.035, 0.0);
     let q = uvw * scale + flow;
     let a = textureSampleLevel(noiseTex, repeatSamp, q, 0.0).x;
     let b = textureSampleLevel(noiseTex, repeatSamp, q * 2.03 + vec3<f32>(0.37, 0.11, 0.53), 0.0).y;
-    let c = textureSampleLevel(noiseTex, repeatSamp, q * 4.07 + vec3<f32>(0.71, 0.29, 0.13), 0.0).z;
-    return clamp(a * 0.55 + b * 0.30 + c * 0.15, 0.0, 1.0);
+    return clamp(a * 0.65 + b * 0.35, 0.0, 1.0);
 }
 
 fn rampStops(t: f32, c0: vec3<f32>, c1: vec3<f32>, c2: vec3<f32>, c3: vec3<f32>, c4: vec3<f32>) -> vec3<f32> {
@@ -235,7 +236,8 @@ fn fs_main(@builtin(position) fragPos: vec4<f32>) -> @location(0) vec4<f32> {
             let fuelF = f.y;
             let tempF = f.z;
             if (smokeF > 0.002 || fuelF > 0.002) {
-                let n = detailNoise(uvw, detailScale, time);
+                // detail==0 needs no noise taps at all (neutral erosion).
+                let n = select(0.5, detailNoise(uvw, detailScale, time), detail > 0.001);
                 // Eroded smoke density.  Soft edge (smoothstep) instead of a
                 // hard max(): the hard clamp creates a density iso-surface
                 // that the marcher renders as contour rings on a static camera.
@@ -261,13 +263,15 @@ fn fs_main(@builtin(position) fragPos: vec4<f32>) -> @location(0) vec4<f32> {
                     var sunTerm = u.fireB.w * sunPhase * 1.6;
                     let shadowAmt = u.viewport.w;
                     if (shadowAmt > 0.01 && dSmoke > 0.02) {
+                        // 3 taps at 0.44 spacing: same optical-depth integral
+                        // (3*0.44 = 6*0.22) at half the texture fetches.
                         var sh = 0.0;
                         var sp = p + sunDir * 0.18;
-                        for (var j = 0; j < 6; j++) {
+                        for (var j = 0; j < 3; j++) {
                             if (any(sp < vec3<f32>(0.0)) || any(sp > vec3<f32>(domain))) { break; }
                             let sf = textureSampleLevel(fieldsTex, clampSamp, sp / domain, 0.0);
-                            sh += max(sf.x - 0.05, 0.0) * 0.22;
-                            sp += sunDir * 0.22;
+                            sh += max(sf.x - 0.05, 0.0) * 0.44;
+                            sp += sunDir * 0.44;
                         }
                         sunTerm *= mix(1.0, exp(-sh * 3.0), shadowAmt);
                     }
@@ -287,7 +291,9 @@ fn fs_main(@builtin(position) fragPos: vec4<f32>) -> @location(0) vec4<f32> {
     let transparent = u.misc.z > 0.5;
     var out = vec3<f32>(0.0);
     if (!transparent) {
-        out = col + trans * backgroundColor(ro, rd);
+        // Opaque pixels (trans~0) gain <1% from the background term;
+        // skip its floor/grid evaluation there.
+        out = select(col, col + trans * backgroundColor(ro, rd), trans > 0.01);
     } else {
         out = col;
     }

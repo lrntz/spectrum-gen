@@ -1,7 +1,7 @@
 // Divergence of the velocity field (central differences), for the
 // pressure Poisson solve.  Writes divOut.x.
 
-@compute @workgroup_size(4, 4, 4)
+@compute @workgroup_size(16, 4, 4)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (!inGrid(gid)) { return; }
     let id = vec3<i32>(gid);

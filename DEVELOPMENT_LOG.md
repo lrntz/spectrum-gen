@@ -5,6 +5,53 @@ Newest first. Each entry: what changed, why, and how it was verified.
 
 ---
 
+## 2026-12-12 — macOS/Metal performance pass (UNRELEASED, pending owner test)
+
+- **Diagnosis (Apple M4):** the GUI at native Retina window size
+  (3024x1834) decayed 82 -> ~10 fps within ~25 s; sustained headless
+  decayed 145 -> 49 fps over 28 s. A Metal System Trace showed
+  per-encoder GPU times stable (not classic thermal clock decay) but
+  drawable waits growing 19 -> 59 ms/frame: total work per frame at
+  full Retina res + 120 Hz presentation exceeds the sustained power
+  envelope, so queues back up. Headless splits: raymarch step count is
+  nearly free (48->256 steps = +15%), cost scales with pixels
+  (~5.3 ms/MP); sim dominates only at grid >= 96^3.
+- **GUI/presentation (`src/main.rs`, `src/engine.rs`):** pin the Metal
+  backend on macOS (wgpu can otherwise pick MoltenVK when a Vulkan
+  loader is installed); cap windowed production at 60 fps via
+  `ControlFlow::WaitUntil` pacing (120 Hz AutoVsync otherwise doubles
+  power draw); adaptive quality now also adapts **render scale**
+  (slider stays the ceiling, floor 0.30) after steps hit their floor;
+  GPU timestamp resolves throttled to every 15th frame with lost
+  (0,0) samples treated as missing; blit bind group cached per
+  offscreen size instead of allocated per frame; `SPECTRUM_DEBUG_PERF=1`
+  env logging added (fps, frame/sim CPU ms, GPU ms, steps/scale).
+- **Raymarcher (`src/shaders/render.wgsl`):** light march 6 taps @0.22
+  -> 3 taps @0.44 (same optical-depth integral), detail noise 3 taps
+  -> 2, noise skipped entirely when detail=0, background floor skipped
+  for opaque pixels. Field stats unchanged; screenshots identical.
+- **Sim (`src/shaders/*.wgsl`, `src/engine.rs`, `src/params.rs`):**
+  workgroup size 4^3 -> 16x4x4 (swept 4^3/8x4x4/8x8x4/16x4x4/32x4x2 on
+  M4; all within a few %, 16-wide best measured); vorticity magnitude
+  now stored in the previously wasted `vel.w` by `sources`, so
+  `forces` loads |omega| neighbours directly (42 -> ~13 vel loads,
+  fields/screenshots unchanged within noise); advectScalars centre
+  velocity via exact texel load instead of a filtered tap; reset
+  clear 8 passes -> 2 (identical result); default `pressure_iters`
+  12 -> 6 (warm-started Jacobi converges temporally; A/B at 6 vs 12:
+  grid128 wall -29%, field stats near-identical, screenshot
+  identical; shipped `presets/Campfire.json` updated to match;
+  Volcano keeps its explicit 28). Tried single-channel R16F
+  pressure/divergence storage — wgpu/Metal rejects R16Float storage
+  writes, reverted.
+- **Measured after (same M4):** GUI sustained ~55 fps at scale 0.72 /
+  steps 48-64 after 35 s (was ~10 fps); sustained headless 1800 frames
+  28.5 s -> 15.0 s, plateau 49 -> ~98 fps. `cargo test` 13/13,
+  fmt/clippy clean. Local test package in
+  `builds/spectrum-v0.4.2-perf-macos-arm64/` (+ dmg/zip/SHA256SUMS).
+- **Status:** committed to `main`, deliberately **no version bump or
+  tag** until the owner tests this build.
+
 ## 2026-12-12 — v0.4.2: issue #6 reopened fix — usable macOS .dmg
 
 - **Why reopened (no reason recorded on the issue):** the v0.4.0/v0.4.1

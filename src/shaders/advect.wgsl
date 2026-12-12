@@ -3,7 +3,7 @@
 //  advectScalars: smoke/fuel/temperature advect with `velIn` (the *new*
 //                 velocity), then burn coupling + decay are applied.
 
-@compute @workgroup_size(4, 4, 4)
+@compute @workgroup_size(16, 4, 4)
 fn advectVel(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (!inGrid(gid)) { return; }
     let wp = worldCenter(gid);
@@ -13,11 +13,13 @@ fn advectVel(@builtin(global_invocation_id) gid: vec3<u32>) {
     textureStore(velOut, gid, vec4<f32>(v, 0.0));
 }
 
-@compute @workgroup_size(4, 4, 4)
+@compute @workgroup_size(16, 4, 4)
 fn advectScalars(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (!inGrid(gid)) { return; }
     let wp = worldCenter(gid);
-    let velC = sampleVel(wp).xyz;
+    // Centre velocity: worldCenter is exactly a texel centre, so an
+    // unfiltered load returns the identical value as the trilinear tap.
+    let velC = loadVel(gid).xyz;
     let back = wp - velC * dt();
     var s = sampleScal(back);
     let dti = dt();

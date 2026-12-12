@@ -189,7 +189,11 @@ impl Default for Params {
             turbulence_scale: 3.0,
             turbulence_speed: 0.7,
             wind: v3(0.0, 0.0, 0.0),
-            pressure_iters: 12,
+            // Warm-started Jacobi: the pressure field persists across
+            // steps, so 6 iterations/step converge temporally — measured
+            // field stats at 6 vs 12 are near-identical (M4 A/B) at
+            // roughly half the pressure-pass cost.
+            pressure_iters: 6,
             smoke_dissipation: 0.13,
             fuel_dissipation: 0.15,
             temp_cooling: 1.25,

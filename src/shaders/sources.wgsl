@@ -1,7 +1,7 @@
 // Emitter injection: adds fuel/smoke/heat and a swirling up-draught to the
 // advected fields (into the ping-pong slots).
 
-@compute @workgroup_size(4, 4, 4)
+@compute @workgroup_size(16, 4, 4)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (!inGrid(gid)) { return; }
     let wp = worldCenter(gid);
@@ -48,6 +48,32 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     s.y = max(s.y, 0.0);
     s.z = clamp(s.z, 0.0, 2.0);
     vel = clamp(vel, vec3<f32>(-25.0), vec3<f32>(25.0));
+
+    // Store |curl(vel)| in velOut.w for the NEXT substep's forces pass:
+    // vorticity confinement needs |omega| at the 6 neighbours, which
+    // used to cost 6 extra curl evaluations (36 loads) per cell there.
+    // Computed here from the input velocity field (6 loads, once); the
+    // only divergence from the old exact form is that it ignores the
+    // emitter delta added above (localized, negligible for a forcing
+    // gradient term).
+    var vortMag = 0.0;
+    if (u.decay.w > 0.001) {
+        let id = vec3<i32>(gid);
+        let inv2h = 1.0 / (2.0 * h);
+        let vxR = loadVelC(id + vec3<i32>(1, 0, 0)).xyz;
+        let vxL = loadVelC(id - vec3<i32>(1, 0, 0)).xyz;
+        let vyU = loadVelC(id + vec3<i32>(0, 1, 0)).xyz;
+        let vyD = loadVelC(id - vec3<i32>(0, 1, 0)).xyz;
+        let vzF = loadVelC(id + vec3<i32>(0, 0, 1)).xyz;
+        let vzB = loadVelC(id - vec3<i32>(0, 0, 1)).xyz;
+        let curl = vec3<f32>(
+            (vzF.y - vzB.y - (vyU.z - vyD.z)) * inv2h,
+            (vxR.z - vxL.z - (vzF.x - vzB.x)) * inv2h,
+            (vyU.x - vyD.x - (vxR.y - vxL.y)) * inv2h,
+        );
+        vortMag = length(curl);
+    }
+
     textureStore(scalOut, gid, vec4<f32>(s.xyz, 0.0));
-    textureStore(velOut, gid, vec4<f32>(vel, 0.0));
+    textureStore(velOut, gid, vec4<f32>(vel, vortMag));
 }

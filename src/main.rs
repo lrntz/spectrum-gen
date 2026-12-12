@@ -299,10 +299,28 @@ fn timestamp_feature(adapter: &wgpu::Adapter) -> wgpu::Features {
     }
 }
 
+/// wgpu instance with the backend pinned on macOS: with both Vulkan
+/// (MoltenVK) and Metal compiled in, wgpu's adapter ordering can pick
+/// MoltenVK on machines that have a Vulkan loader installed — a slow
+/// translation layer in front of Metal. `.with_env()` keeps
+/// `WGPU_BACKEND` overrides working for debugging.
+fn gpu_instance() -> wgpu::Instance {
+    #[cfg(target_os = "macos")]
+    let backends = wgpu::Backends::METAL;
+    #[cfg(not(target_os = "macos"))]
+    let backends = wgpu::Backends::PRIMARY;
+    let descriptor = wgpu::InstanceDescriptor {
+        backends,
+        ..wgpu::InstanceDescriptor::new_without_display_handle()
+    }
+    .with_env();
+    wgpu::Instance::new(descriptor)
+}
+
 async fn init_gpu(
     surface: Option<&wgpu::Surface<'_>>,
 ) -> Result<(wgpu::Instance, wgpu::Adapter, wgpu::Device, wgpu::Queue), String> {
-    let instance = wgpu::Instance::default();
+    let instance = gpu_instance();
     let adapter = instance
         .request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
@@ -856,6 +874,11 @@ struct Runtime {
     frame_ms_ema: f32,
     effective_steps: u32,
     last_slider_steps: u32,
+    /// Adaptive render scale (auto-quality may lower it below the slider,
+    /// which stays the ceiling). Quadratic pixel-cost lever.
+    effective_scale: f32,
+    last_slider_scale: f32,
+    ts_frames: u32,
     /// Raymarch steps frozen at export start (sequence matches viewport).
     export_steps: u32,
     adapt_timer: f32,
@@ -864,6 +887,8 @@ struct Runtime {
     export_counter: u32,
     modifiers: ModifiersState,
     cam_debug: bool,
+    perf_debug: bool,
+    perf_frames: u32,
     metrics_state: Option<(Instant, u64)>,
     metrics_cpu: f32,
     metrics_ram: f32,
@@ -872,7 +897,7 @@ struct Runtime {
 
 impl Runtime {
     fn create(window: Arc<Window>) -> Result<Self, String> {
-        let instance = wgpu::Instance::default();
+        let instance = gpu_instance();
         let surface = instance
             .create_surface(window.clone())
             .map_err(|e| format!("create surface: {e}"))?;
@@ -953,6 +978,7 @@ impl Runtime {
             engine.alloc_grid(initial_params.grid_res);
         }
         let init_steps = initial_params.raymarch_steps;
+        let init_scale = initial_params.resolution_scale.clamp(0.25, 2.5);
         let mut app = ui::AppState::new(initial_params, presets, initial_name);
         app.status = format!("GPU: {gpu_name}");
 
@@ -972,6 +998,9 @@ impl Runtime {
             frame_ms_ema: 16.6,
             effective_steps: init_steps,
             last_slider_steps: init_steps,
+            effective_scale: init_scale,
+            last_slider_scale: init_scale,
+            ts_frames: 0,
             export_steps: init_steps,
             adapt_timer: 0.0,
             export_remaining: 0,
@@ -979,6 +1008,8 @@ impl Runtime {
             export_counter: 0,
             modifiers: ModifiersState::default(),
             cam_debug: std::env::var_os("SPECTRUM_DEBUG_CAMERA").is_some(),
+            perf_debug: std::env::var_os("SPECTRUM_DEBUG_PERF").is_some(),
+            perf_frames: 0,
             metrics_state: None,
             metrics_cpu: 0.0,
             metrics_ram: 0.0,
@@ -1006,6 +1037,7 @@ impl Runtime {
             view_formats: &[],
         });
         self.offscreen = Some((texture, w, h));
+        self.engine.invalidate_blit_cache();
     }
 
     fn save_preset_json(&mut self, name: &str) {
@@ -1103,30 +1135,65 @@ impl Runtime {
         }
         let sim_cpu_ms = sim_t0.elapsed().as_secs_f32() * 1000.0;
 
-        // Adaptive quality: hold roughly 60fps by trading raymarch steps.
-        // The slider is authoritative when it (or a preset) changes; the
-        // adaptor only nudges effective steps between checks afterwards.
-        // Frozen entirely during sequence export (steps captured at click).
+        // Adaptive quality: hold roughly 60fps by trading raymarch steps
+        // first, then render scale (the quadratic pixel-cost lever — at
+        // Retina resolutions scale is what actually sustains frame rate
+        // under sustained load). The sliders are authoritative when they
+        // (or a preset) change; the adaptor only nudges the effective
+        // values between checks afterwards. Frozen during sequence
+        // export (steps captured at click).
         if self.export_remaining == 0 && self.app.params.raymarch_steps != self.last_slider_steps {
             self.last_slider_steps = self.app.params.raymarch_steps;
             self.effective_steps = self.app.params.raymarch_steps;
         }
+        if self.export_remaining == 0 && self.app.params.resolution_scale != self.last_slider_scale
+        {
+            self.last_slider_scale = self.app.params.resolution_scale;
+            self.effective_scale = self.last_slider_scale.clamp(0.25, 2.5);
+        }
         self.adapt_timer += dt;
         if self.export_remaining == 0 && self.app.params.auto_quality && self.adapt_timer > 0.5 {
             self.adapt_timer = 0.0;
-            if self.frame_ms_ema > 20.0 && self.effective_steps > 48 {
-                self.effective_steps = ((self.effective_steps as f32 * 0.7) as u32).max(48);
-            } else if self.frame_ms_ema < 17.5
-                && self.effective_steps < self.app.params.raymarch_steps
-            {
-                self.effective_steps =
-                    (self.effective_steps + 16).min(self.app.params.raymarch_steps);
+            if self.frame_ms_ema > 20.0 {
+                if self.effective_steps > 48 {
+                    self.effective_steps = ((self.effective_steps as f32 * 0.7) as u32).max(48);
+                } else if self.effective_scale > 0.30 {
+                    self.effective_scale = (self.effective_scale * 0.85).max(0.30);
+                }
+            } else if self.frame_ms_ema < 17.5 {
+                if self.effective_steps < self.app.params.raymarch_steps {
+                    self.effective_steps =
+                        (self.effective_steps + 16).min(self.app.params.raymarch_steps);
+                } else if self.effective_scale < self.last_slider_scale.clamp(0.25, 2.5) {
+                    self.effective_scale =
+                        (self.effective_scale * 1.12).min(self.last_slider_scale.clamp(0.25, 2.5));
+                }
             }
         } else if self.export_remaining == 0 && !self.app.params.auto_quality {
             self.effective_steps = self.app.params.raymarch_steps;
+            self.effective_scale = self.last_slider_scale.clamp(0.25, 2.5);
         }
         if self.effective_steps > self.app.params.raymarch_steps.max(16) {
             self.effective_steps = self.app.params.raymarch_steps;
+        }
+        if self.perf_debug {
+            self.perf_frames += 1;
+            if self.perf_frames >= 60 {
+                self.perf_frames = 0;
+                let (gs, gr) = self.engine.gpu_times.unwrap_or((-1.0, -1.0));
+                let win = self.window.inner_size();
+                eprintln!(
+                    "[perf] fps={:.1} frame_ms={:.2} sim_cpu_ms={:.2} gpu_sim_ms={gs:.2} gpu_render_ms={gr:.2} steps={} scale={:.2} grid={} win={}x{}",
+                    self.fps_ema,
+                    self.frame_ms_ema,
+                    sim_cpu_ms,
+                    self.effective_steps,
+                    self.effective_scale,
+                    self.engine.grid_res,
+                    win.width,
+                    win.height
+                );
+            }
         }
 
         let size = self.window.inner_size();
@@ -1142,7 +1209,8 @@ impl Runtime {
             sim_cpu_ms,
             effective_steps: self.effective_steps,
             auto_quality_active: self.app.params.auto_quality
-                && self.effective_steps < self.app.params.raymarch_steps,
+                && (self.effective_steps < self.app.params.raymarch_steps
+                    || self.effective_scale < self.last_slider_scale.clamp(0.25, 2.5)),
             gpu_name: self.engine.adapter_info.name.clone(),
             grid_res: self.engine.grid_res,
             sim_time: self.engine.sim_time,
@@ -1247,7 +1315,7 @@ impl Runtime {
         let vy = (vr.min.y * ppp).max(0.0);
         let vw = (vr.width() * ppp).max(1.0);
         let vh = (vr.height() * ppp).max(1.0);
-        let scale = self.app.params.resolution_scale.clamp(0.25, 2.5);
+        let scale = self.effective_scale.clamp(0.25, 2.5);
         let ow = ((vw * scale) as u32).max(1);
         let oh = ((vh * scale) as u32).max(1);
         let need_new = match &self.offscreen {
@@ -1285,6 +1353,7 @@ impl Runtime {
                 &frame_view,
                 self.config.format,
                 (size.width, size.height),
+                (w, h),
                 (vx, vy, vw, vh),
             );
         }
@@ -1331,9 +1400,14 @@ impl Runtime {
             .queue
             .submit(user_cmds.into_iter().chain([encoder.finish()]));
         self.engine.queue.present(frame);
-        // Resolve this frame's GPU timestamps (async readback, collected
-        // at the top of a later frame) and refresh process metrics 4×/s.
-        self.engine.issue_timestamp_resolve();
+        // Resolve GPU timestamps only ~4x/s (every 15th frame): the
+        // readout is display-only, and a resolve submit + map each frame
+        // is a needless queue tax (notably on Metal). Async readback,
+        // collected at the top of a later frame.
+        self.ts_frames = self.ts_frames.wrapping_add(1);
+        if self.ts_frames % 15 == 1 {
+            self.engine.issue_timestamp_resolve();
+        }
         if Instant::now() >= self.next_metrics {
             let (cpu, ram) = process_cpu_ram(&mut self.metrics_state);
             self.metrics_cpu = cpu;
@@ -1606,9 +1680,20 @@ impl ApplicationHandler for App {
         }
     }
 
-    fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         if let Some(rt) = &mut self.runtime {
-            rt.window.request_redraw();
+            // Frame pacing: cap production at ~60fps. On 120Hz displays
+            // AutoVsync would otherwise let the app chase 120fps, drawing
+            // ~2x power for motion the sim doesn't need — under sustained
+            // load that heats/throttles the GPU and ends up far below 60.
+            let deadline = rt.last_instant + Duration::from_secs_f32(1.0 / 60.0);
+            let now = Instant::now();
+            if now < deadline {
+                event_loop.set_control_flow(winit::event_loop::ControlFlow::WaitUntil(deadline));
+            } else {
+                event_loop.set_control_flow(winit::event_loop::ControlFlow::Poll);
+                rt.window.request_redraw();
+            }
         }
     }
 }

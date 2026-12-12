@@ -1,7 +1,7 @@
 // One Jacobi iteration for the pressure Poisson equation  lap(p) = div.
 // Boundary: clamped (zero-gradient / Neumann) neighbours.
 
-@compute @workgroup_size(4, 4, 4)
+@compute @workgroup_size(16, 4, 4)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (!inGrid(gid)) { return; }
     let id = vec3<i32>(gid);

@@ -2,7 +2,8 @@
 // each pass file (include_str! + concat!) so every pipeline module is complete.
 //
 // Field textures (all rgba16float 3D):
-//   velocity: xyz = velocity (world units/s), w unused
+//   velocity: xyz = velocity (world units/s), w = |curl(vel)| stored by
+//             sources each substep for the next forces pass (vorticity)
 //   scalars:  x = smoke density, y = fuel, z = temperature, w unused
 // Bind-group contract (single layout for every sim pipeline):
 //   0 uniform SimU | 1 velIn | 2 scalIn | 3 pressIn | 4 divIn | 5 noise

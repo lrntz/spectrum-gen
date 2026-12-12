@@ -179,6 +179,9 @@ pub struct Engine {
     render_bg: [Option<wgpu::BindGroup>; 2],
     render_format: Option<wgpu::TextureFormat>,
     blit_cache: HashMap<wgpu::TextureFormat, (wgpu::BindGroupLayout, wgpu::RenderPipeline)>,
+    /// Cached blit bind group keyed by source (offscreen) size; invalidated
+    /// whenever the offscreen texture is recreated.
+    blit_bg: Option<((u32, u32), wgpu::BindGroup)>,
     pub frame_index: u32,
 }
 
@@ -384,6 +387,7 @@ impl Engine {
             render_bg: [None, None],
             render_format: None,
             blit_cache: HashMap::new(),
+            blit_bg: None,
             frame_index: 0,
         };
 
@@ -646,6 +650,19 @@ impl Engine {
         }
     }
 
+    /// Workgroup dispatch counts per axis. MUST match the
+    /// `@workgroup_size` in src/shaders/*.wgsl (currently 16,4,4;
+    /// swept on Apple M4 vs 4,4,4 / 8,4,4 / 8,8,4 / 32,4,2 — all within
+    /// a few %; 16-wide x is the best measured and coalesces rows).
+    fn dispatch_groups(&self) -> (u32, u32, u32) {
+        let r = self.grid_res;
+        (
+            r.div_ceil(16).max(1),
+            r.div_ceil(4).max(1),
+            r.div_ceil(4).max(1),
+        )
+    }
+
     fn bg(&self, vel: usize, scal: usize, press: usize, div_storage: bool) -> &wgpu::BindGroup {
         &self.sim_bg[((vel * 2 + scal) * 2 + press) * 2 + div_storage as usize]
     }
@@ -657,19 +674,19 @@ impl Engine {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("reset"),
             });
-        let groups = self.grid_res.div_ceil(4).max(1);
-        for v in 0..2 {
-            for s in 0..2 {
-                for p in 0..2 {
-                    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                        label: Some("clear fields"),
-                        timestamp_writes: None,
-                    });
-                    pass.set_pipeline(&self.pipe_clear);
-                    pass.set_bind_group(0, self.bg(v, s, p, true), &[]);
-                    pass.dispatch_workgroups(groups, groups, groups);
-                }
-            }
+        let (gx, gy, gz) = self.dispatch_groups();
+        // Two passes suffice: clear.wgsl writes every Out slot, so
+        // (0,0,0) zeroes slot-1 fields and (1,1,1) zeroes slot-0 fields
+        // (divOut is a single texture written by both). The previous
+        // 8-combination loop rewrote each field four times.
+        for i in 0..2 {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("clear fields"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.pipe_clear);
+            pass.set_bind_group(0, self.bg(i, i, i, true), &[]);
+            pass.dispatch_workgroups(gx, gy, gz);
         }
         self.queue.submit([encoder.finish()]);
         self.device.poll(wgpu::PollType::wait_indefinitely()).ok();
@@ -726,7 +743,7 @@ impl Engine {
         if dt <= 0.0 {
             return;
         }
-        let groups = self.grid_res.div_ceil(4).max(1);
+        let (gx, gy, gz) = self.dispatch_groups();
         for sub in 0..substeps {
             let uniform = self.pack_sim_uniform(params, dt);
             write_uniform(&self.queue, &self.sim_uniform, &uniform);
@@ -760,7 +777,7 @@ impl Engine {
                     self.bg(self.cur_vel, self.cur_scal, self.cur_press, false),
                     &[],
                 );
-                pass.dispatch_workgroups(groups, groups, groups);
+                pass.dispatch_workgroups(gx, gy, gz);
             }
             self.cur_vel = 1 - self.cur_vel;
 
@@ -776,7 +793,7 @@ impl Engine {
                     self.bg(self.cur_vel, self.cur_scal, self.cur_press, true),
                     &[],
                 );
-                pass.dispatch_workgroups(groups, groups, groups);
+                pass.dispatch_workgroups(gx, gy, gz);
             }
 
             // 3) pressure Jacobi iterations (warm-started)
@@ -788,7 +805,7 @@ impl Engine {
                 });
                 pass.set_pipeline(&self.pipe_pressure);
                 pass.set_bind_group(0, self.bg(self.cur_vel, self.cur_scal, p_in, false), &[]);
-                pass.dispatch_workgroups(groups, groups, groups);
+                pass.dispatch_workgroups(gx, gy, gz);
                 p_in = 1 - p_in;
             }
             self.cur_press = p_in;
@@ -805,7 +822,7 @@ impl Engine {
                     self.bg(self.cur_vel, self.cur_scal, self.cur_press, false),
                     &[],
                 );
-                pass.dispatch_workgroups(groups, groups, groups);
+                pass.dispatch_workgroups(gx, gy, gz);
             }
             self.cur_vel = 1 - self.cur_vel;
 
@@ -821,7 +838,7 @@ impl Engine {
                     self.bg(self.cur_vel, self.cur_scal, self.cur_press, false),
                     &[],
                 );
-                pass.dispatch_workgroups(groups, groups, groups);
+                pass.dispatch_workgroups(gx, gy, gz);
             }
             self.cur_vel = 1 - self.cur_vel;
 
@@ -837,7 +854,7 @@ impl Engine {
                     self.bg(self.cur_vel, self.cur_scal, self.cur_press, false),
                     &[],
                 );
-                pass.dispatch_workgroups(groups, groups, groups);
+                pass.dispatch_workgroups(gx, gy, gz);
             }
             self.cur_scal = 1 - self.cur_scal;
 
@@ -864,7 +881,7 @@ impl Engine {
                     self.bg(self.cur_vel, self.cur_scal, self.cur_press, false),
                     &[],
                 );
-                pass.dispatch_workgroups(groups, groups, groups);
+                pass.dispatch_workgroups(gx, gy, gz);
             }
             self.cur_vel = 1 - self.cur_vel;
             self.cur_scal = 1 - self.cur_scal;
@@ -1031,6 +1048,13 @@ impl Engine {
     }
 
     /// Blit `src` texture view into `dst` within `rect` (x, y, w, h) pixels.
+    /// Drop the cached blit bind group (call when the offscreen source
+    /// texture is recreated, even at the same size).
+    pub fn invalidate_blit_cache(&mut self) {
+        self.blit_bg = None;
+    }
+
+    #[allow(clippy::too_many_arguments)] // texture views/sizes are the API here
     pub fn encode_blit(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
@@ -1038,6 +1062,7 @@ impl Engine {
         dst: &wgpu::TextureView,
         dst_format: wgpu::TextureFormat,
         dst_size: (u32, u32),
+        src_size: (u32, u32),
         rect: (f32, f32, f32, f32),
     ) {
         let (layout, pipeline) = self.blit_cache.entry(dst_format).or_insert_with(|| {
@@ -1108,20 +1133,30 @@ impl Engine {
                 });
             (layout, pipeline)
         });
-        let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("blit bind group"),
-            layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(src),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Sampler(&self.clamp_samp),
-                },
-            ],
-        });
+        // Cache the bind group per source size (created once per
+        // offscreen texture; invalidated on recreation via
+        // invalidate_blit_cache) instead of allocating one per frame.
+        let bg = match &self.blit_bg {
+            Some((size, bg)) if *size == src_size => bg.clone(),
+            _ => {
+                let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("blit bind group"),
+                    layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::TextureView(src),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::Sampler(&self.clamp_samp),
+                        },
+                    ],
+                });
+                self.blit_bg = Some((src_size, bg.clone()));
+                bg
+            }
+        };
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("blit to surface"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -1389,6 +1424,7 @@ impl Engine {
             .map_async(wgpu::MapMode::Read, move |res| {
                 if res.is_ok() {
                     let mut times = (0f32, 0f32);
+                    let mut valid = (false, false);
                     {
                         let slice = staging_clone.slice(0..32);
                         if let Ok(view) = slice.get_mapped_range() {
@@ -1396,21 +1432,37 @@ impl Engine {
                                 u64::from_le_bytes(view[i * 8..i * 8 + 8].try_into().unwrap())
                             };
                             let (t0, t1, t2, t3) = (rd(0), rd(1), rd(2), rd(3));
-                            if t1 >= t0 {
+                            // (0,0) pairs mean the sample was lost (seen on
+                            // macOS 26+ Metal) — treat them as missing rather
+                            // than smoothing the readout toward 0ms.
+                            if t0 != 0 && t1 > t0 {
                                 times.0 = (t1 - t0) as f32 / 1e6;
+                                valid.0 = true;
                             }
-                            if t3 >= t2 {
+                            if t2 != 0 && t3 > t2 {
                                 times.1 = (t3 - t2) as f32 / 1e6;
+                                valid.1 = true;
                             }
                         }
                     }
                     staging_clone.unmap();
-                    if let Ok(mut guard) = result.lock() {
+                    if (valid.0 || valid.1)
+                        && let Ok(mut guard) = result.lock()
+                    {
                         // Smooth a little so the readout doesn't jitter wildly.
                         *guard = Some(match *guard {
-                            Some(prev) => {
-                                (prev.0 * 0.7 + times.0 * 0.3, prev.1 * 0.7 + times.1 * 0.3)
-                            }
+                            Some(prev) => (
+                                if valid.0 {
+                                    prev.0 * 0.7 + times.0 * 0.3
+                                } else {
+                                    prev.0
+                                },
+                                if valid.1 {
+                                    prev.1 * 0.7 + times.1 * 0.3
+                                } else {
+                                    prev.1
+                                },
+                            ),
                             None => times,
                         });
                     }
