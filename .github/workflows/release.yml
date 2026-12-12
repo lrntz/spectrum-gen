@@ -102,7 +102,10 @@ jobs:
       #     Contents/MacOS/spectrum
       #     Contents/Resources/presets/   (if present in the staged package)
       #     Contents/Info.plist
-      # No icon is bundled yet, so CFBundleIconFile is intentionally omitted.
+      # The bundle is then ad-hoc codesigned (see below) so the signature
+      # seals the bundle resources, not just the executable. This is NOT
+      # notarization: there is no Developer ID identity in CI (see
+      # docs/PACKAGING.md).
       - name: Create macOS app bundle (Spectrum.app)
         if: runner.os == 'macOS'
         shell: bash
@@ -124,7 +127,10 @@ jobs:
           if [[ "$VERSION" == dev-* ]]; then
             VERSION="$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')"
           fi
-          : "${VERSION:=0.4.0}"
+          if [ -z "${VERSION}" ]; then
+            echo "::error::Could not determine bundle version: version step output is empty and no version was found in Cargo.toml" >&2
+            exit 1
+          fi
           cat > "${APP_DIR}/Contents/Info.plist" <<EOF
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -152,6 +158,14 @@ jobs:
           </plist>
           EOF
           plutil -lint "${APP_DIR}/Contents/Info.plist"
+          # Ad-hoc sign the assembled bundle so the signature seals its
+          # resources (Info.plist, presets/). Signing only the linker
+          # output leaves "code has no resources but signature indicates
+          # they must be present" and fails codesign --verify / spctl.
+          # Ad-hoc only: no Developer ID certificate/secrets in CI, so this
+          # is not notarized (see docs/PACKAGING.md TODO).
+          codesign --force --deep --sign - --timestamp=none "${APP_DIR}"
+          codesign --verify --deep --strict --verbose=2 "${APP_DIR}"
           ls -R "${APP_DIR}"
 
       - name: Create disk image (.dmg) (macOS)
@@ -160,8 +174,56 @@ jobs:
         env:
           PACKAGE_NAME: spectrum-${{ steps.version.outputs.version }}-${{ matrix.platform_name }}
         run: |
+          ln -s /Applications dist/dmg-staging/Applications
           hdiutil create -volname Spectrum -srcfolder "dist/dmg-staging" -ov -format UDZO "dist/${PACKAGE_NAME}.dmg"
           ls -lh "dist/${PACKAGE_NAME}.dmg"
+
+      # Mount the .dmg and verify the app exactly as shipped. Split from the
+      # GPU smoke test below: a codesign failure here must fail the job
+      # (no continue-on-error), while the headless GPU render is best-effort
+      # on hosted runners. Both steps detach via trap; the always() cleanup
+      # step below is a backstop.
+      - name: Verify codesigned app from DMG (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          PACKAGE_NAME: spectrum-${{ steps.version.outputs.version }}-${{ matrix.platform_name }}
+        run: |
+          DMG="dist/${PACKAGE_NAME}.dmg"
+          MOUNT_POINT="/Volumes/Spectrum"
+          cleanup() { hdiutil detach "${MOUNT_POINT}" >/dev/null 2>&1 || true; }
+          trap cleanup EXIT
+          hdiutil attach -nobrowse -readonly "${DMG}"
+          test -d "${MOUNT_POINT}/Spectrum.app"
+          codesign --verify --deep --strict --verbose=2 "${MOUNT_POINT}/Spectrum.app"
+
+      - name: Smoke-test app from DMG headless (macOS, best-effort GPU)
+        if: runner.os == 'macOS'
+        continue-on-error: true
+        shell: bash
+        env:
+          PACKAGE_NAME: spectrum-${{ steps.version.outputs.version }}-${{ matrix.platform_name }}
+        run: |
+          DMG="dist/${PACKAGE_NAME}.dmg"
+          MOUNT_POINT="/Volumes/Spectrum"
+          BIN="${MOUNT_POINT}/Spectrum.app/Contents/MacOS/spectrum"
+          SMOKE_DIR="$(mktemp -d)"
+          SNAPSHOT="${SMOKE_DIR}/smoke.png"
+          cleanup() { hdiutil detach "${MOUNT_POINT}" >/dev/null 2>&1 || true; }
+          trap cleanup EXIT
+          hdiutil attach -nobrowse -readonly "${DMG}"
+          test -x "${BIN}"
+          cd /
+          "${BIN}" --headless --preset Campfire --snapshot "${SNAPSHOT}" --warmup 30 --width 320 --height 180
+          test -s "${SNAPSHOT}"
+          file "${SNAPSHOT}"
+          ls -lh "${SNAPSHOT}"
+
+      - name: Detach DMG (macOS cleanup)
+        if: always() && runner.os == 'macOS'
+        shell: bash
+        run: |
+          hdiutil detach "/Volumes/Spectrum" >/dev/null 2>&1 || true
 
       - name: Create zip (Windows)
         if: runner.os == 'Windows'

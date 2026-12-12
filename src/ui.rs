@@ -5,7 +5,7 @@
 //! actions the window loop must perform (reset, screenshot, sequence
 //! export) are returned in `UiActions`.
 
-use crate::params::{DOMAIN_SIZE, MAX_EMITTERS, Params, Preset};
+use crate::params::{DOMAIN_SIZE, MAX_EMITTERS, Params, Preset, user_exports_dir};
 use egui::{Align, Color32, CornerRadius, Layout, RichText, ScrollArea, Slider, Vec2};
 
 pub const ACCENT: Color32 = Color32::from_rgb(0xFF, 0x7A, 0x29);
@@ -141,7 +141,9 @@ impl AppState {
             frame_times: Vec::with_capacity(180),
             status: "Ready".to_string(),
             sequence_frames: 120,
-            export_dir_name: "exports/sequence".to_string(),
+            // Bundle-aware default (per-user app-support dir inside a
+            // macOS .app, ./exports otherwise); user-editable in the UI.
+            export_dir_name: user_exports_dir().join("sequence").display().to_string(),
             save_name: "My Preset".to_string(),
             cursor_phys: (0.0, 0.0),
             dragging: None,
@@ -617,7 +619,7 @@ pub fn draw(
                         }
                     });
                     ui.label(
-                        RichText::new("Presets save to presets/ as JSON.")
+                        RichText::new("Presets save as JSON files.")
                             .color(TEXT_MUTED)
                             .size(11.0),
                     );

@@ -371,6 +371,9 @@ fn vram_estimate_mb(res: u32) -> f32 {
 /// then shows only the VRAM estimate).  `state` carries the previous
 /// sample for the CPU-rate computation.
 fn process_cpu_ram(state: &mut Option<(Instant, u64)>) -> (f32, f32) {
+    // Only the Windows/Linux implementations below use the core count;
+    // computing it unconditionally warns as unused on macOS.
+    #[cfg(any(windows, target_os = "linux"))]
     let cores = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1) as f64;
@@ -972,7 +975,7 @@ impl Runtime {
             export_steps: init_steps,
             adapt_timer: 0.0,
             export_remaining: 0,
-            export_dir: PathBuf::from("exports/sequence"),
+            export_dir: params::user_exports_dir().join("sequence"),
             export_counter: 0,
             modifiers: ModifiersState::default(),
             cam_debug: std::env::var_os("SPECTRUM_DEBUG_CAMERA").is_some(),
@@ -1006,9 +1009,11 @@ impl Runtime {
     }
 
     fn save_preset_json(&mut self, name: &str) {
-        let dir = PathBuf::from("presets");
+        // Bundle-aware: a Finder-launched .app saves to the per-user
+        // app-support dir, not the (arbitrary/read-only) CWD.
+        let dir = params::user_presets_dir();
         if std::fs::create_dir_all(&dir).is_err() {
-            self.app.status = "Could not create presets/ folder".into();
+            self.app.status = format!("Could not create {} folder", dir.display());
             return;
         }
         let safe: String = name
@@ -1055,7 +1060,9 @@ impl Runtime {
         };
         let (w, h) = (*w, *h);
         if let Some(rgba) = self.engine.readback_rgba(tex, w, h) {
-            let path = PathBuf::from(format!("exports/snapshot_{}.png", stamp()));
+            let dir = params::user_exports_dir();
+            let _ = std::fs::create_dir_all(&dir);
+            let path = dir.join(format!("snapshot_{}.png", stamp()));
             match save_png(&path, &rgba, w, h) {
                 Ok(()) => self.app.status = format!("Snapshot saved: {}", path.display()),
                 Err(e) => self.app.status = format!("Snapshot failed: {e}"),
@@ -1193,7 +1200,9 @@ impl Runtime {
         }
         if self.app.want_export_vdb {
             self.app.want_export_vdb = false;
-            let path = PathBuf::from(format!("exports/volumetric_{}.vdb", stamp()));
+            let dir = params::user_exports_dir();
+            let _ = std::fs::create_dir_all(&dir);
+            let path = dir.join(format!("volumetric_{}.vdb", stamp()));
             match write_vdb_from_engine(&self.engine, &path, self.app.params.flame_threshold) {
                 Ok(()) => {
                     self.app.status = format!("OpenVDB exported: {}", path.display());

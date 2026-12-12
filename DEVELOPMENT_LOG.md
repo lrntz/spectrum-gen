@@ -5,6 +5,53 @@ Newest first. Each entry: what changed, why, and how it was verified.
 
 ---
 
+## 2026-12-12 — issue #6 reopened fix: usable macOS .dmg (UNRELEASED, pending owner test)
+
+- **Why reopened (no reason recorded on the issue):** the v0.4.0/v0.4.1
+  `.dmg` was well-formed, but on a real Mac (Apple M4 test) the shipped
+  `Spectrum.app` had only the linker's adhoc signature: no
+  `_CodeSignature`, `codesign --verify`/`spctl` failed with "code has no
+  resources but signature indicates they must be present" (the
+  "damaged app" Gatekeeper failure). Bundled presets sat in
+  `Contents/Resources/presets/` where the code never looked (it searched
+  `<exe-dir>/presets` = `Contents/MacOS/presets`), and preset-save /
+  snapshot / VDB / sequence exports were CWD-relative (arbitrary or
+  read-only for a Finder-launched app).
+- **Code (`src/params.rs`, `src/main.rs`, `src/ui.rs`):** preset search
+  now includes bundle `Contents/Resources/presets`; when running inside
+  a macOS `.app`, saves/exports go to
+  `~/Library/Application Support/Spectrum/{presets,exports}` (dev/CLI
+  behavior unchanged: `./presets`, `./exports`). Snapshot/VDB export dirs
+  are now created before writing. Also fixed the macOS unused-`cores`
+  warning in `process_cpu_ram` (cfg-gated to Windows/Linux). Two new
+  bundle-path unit tests pin the Resources resolution.
+- **Packaging (`.github/workflows/release.yml`, `docs/PACKAGING.md`,
+  `README.md`):** bundle is ad-hoc codesigned
+  after assembly (`codesign --force --deep --sign -`) and verified;
+  DMG gains an `Applications -> /Applications` drag shortcut; stale
+  hardcoded fallback version
+  removed (step fails if no version can be derived); release workflow
+  now mounts the finished DMG and hard-fails on bad codesign, plus a
+  best-effort headless smoke run from `CWD=/`. Still **not notarized**
+  (no Developer ID certs/secrets exist) — docs/README say
+  right-click → Open on first launch, and prebuilt is arm64-only
+  (Intel claims corrected).
+- **Verified on Apple M4 / macOS (this machine):** `cargo test` 13/13,
+  `cargo fmt --check` + `cargo clippy -- -D warnings` clean. Local
+  package built in the previous manual convention:
+  `builds/spectrum-v0.4.1-macos-arm64/` (+ `.dmg`, `.zip`,
+  `SHA256SUMS`). `hdiutil verify` VALID; mounted DMG:
+  `codesign --verify --deep --strict` OK, headless render from `CWD=/`
+  loads the shipped `Campfire.json` from bundle Resources (sky pixel
+  identical to bare binary run in repo: RGB(68,88,119)); sim stats match
+  the known-good anchors (centroidY 3.41, topY 6.69 @300 warmup).
+  GUI `open` launch of the bundled app stays alive (terminated cleanly
+  after test). `spctl` still reports rejected (adhoc, not notarized) —
+  expected until a Developer ID identity exists.
+- **Status:** committed to `main` but deliberately **no version bump,
+  tag, or GitHub Release** until the owner tests the `builds/` package
+  on their Mac. Issue #6 intentionally not auto-closed by this commit.
+
 ## 2026-12-12 — v0.4.1: static-camera banding fix + VDB flames in Blender
 
 - **March-step contour banding** (user screenshot): rings appeared

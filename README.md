@@ -61,6 +61,19 @@ Download the latest release for your OS from
 [GitHub Releases](https://github.com/lrntz/spectrum-gen/releases) and run
 `spectrum`.
 
+**macOS (prebuilt `.dmg`, Apple Silicon / arm64 only):**
+
+1. Download `spectrum-<version>-macos-arm64.dmg` — the prebuilt download is
+   for Apple Silicon (arm64) Macs only; there is no Intel prebuilt yet
+   (build from source below on Intel).
+2. Open the `.dmg` and drag `Spectrum.app` onto the `Applications` shortcut
+   in the disk image (or copy it to `/Applications`).
+3. First launch only: the app is ad-hoc signed but **not yet notarized**
+   (no Developer ID certificate yet), so Gatekeeper will warn. Right-click
+   (or Control-click) `Spectrum.app` in Finder → **Open**, then confirm
+   **Open**. After that first launch it opens normally. See
+   [`docs/PACKAGING.md`](docs/PACKAGING.md) for signing/notarization status.
+
 ### Build from source
 
 Requires a stable Rust toolchain (1.95+) and a Vulkan / Metal / DX12 GPU.
@@ -73,7 +86,7 @@ cargo build --release
 | Platform | Notes |
 | --- | --- |
 | Windows | Vulkan or DX12 driver |
-| macOS | Metal (Apple Silicon & Intel) |
+| macOS | Metal (prebuilt: Apple Silicon/arm64 only; Intel: build from source) |
 | Linux | Vulkan driver; Wayland or X11 |
 
 ### Headless rendering

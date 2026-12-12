@@ -529,15 +529,82 @@ pub fn load_user_presets(dirs: &[std::path::PathBuf]) -> Vec<Preset> {
     out
 }
 
-/// Directories searched for user presets, relative to CWD and the executable.
-/// The same physical directory found via both routes (common when running
-/// from the repo root, where CWD == exe dir) is returned only once.
-pub fn preset_search_dirs() -> Vec<std::path::PathBuf> {
-    let mut candidates = vec![std::path::PathBuf::from("presets")];
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(parent) = exe.parent()
+/// True when `exe` lives inside a macOS `.app` bundle
+/// (`.../Spectrum.app/Contents/MacOS/spectrum`).
+pub(crate) fn is_in_app_bundle(exe: &std::path::Path) -> bool {
+    exe.components()
+        .any(|c| c.as_os_str().to_string_lossy().ends_with(".app"))
+}
+
+/// Bundled-resources presets dir for a bundle exe:
+/// `Contents/MacOS/spectrum` -> `Contents/Resources/presets`.
+/// The release `.dmg` ships presets there, so the app must look there —
+/// `<exe-dir>/presets` alone would miss them (issue #6).
+fn bundle_resources_presets_dir(exe: &std::path::Path) -> Option<std::path::PathBuf> {
+    let macos_dir = exe.parent()?;
+    if macos_dir.file_name()?.to_str()? != "MacOS" {
+        return None;
+    }
+    let contents = macos_dir.parent()?;
+    if contents.file_name()?.to_str()? != "Contents" {
+        return None;
+    }
+    Some(contents.join("Resources").join("presets"))
+}
+
+/// Writable per-user data dir for a Finder-launched macOS bundle
+/// (`~/Library/Application Support/Spectrum`). A bundled app has an
+/// arbitrary CWD (often `/`) and its bundle may be read-only, so
+/// CWD-relative writes would fail or land in unexpected places.
+fn bundled_app_support_dir() -> Option<std::path::PathBuf> {
+    #[cfg(target_os = "macos")]
     {
-        candidates.push(parent.join("presets"));
+        let exe = std::env::current_exe().ok()?;
+        if !is_in_app_bundle(&exe) {
+            return None;
+        }
+        let home = std::env::var_os("HOME")?;
+        if home.is_empty() {
+            return None;
+        }
+        Some(std::path::PathBuf::from(home).join("Library/Application Support/Spectrum"))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
+/// Directory user presets are saved to: the per-user app-support dir when
+/// running as a bundled macOS app, otherwise `./presets` (dev workflow).
+pub fn user_presets_dir() -> std::path::PathBuf {
+    bundled_app_support_dir()
+        .map(|d| d.join("presets"))
+        .unwrap_or_else(|| std::path::PathBuf::from("presets"))
+}
+
+/// Base directory for GUI exports (snapshots, VDB, sequences): same
+/// bundle-aware rule as [`user_presets_dir`].
+pub fn user_exports_dir() -> std::path::PathBuf {
+    bundled_app_support_dir()
+        .map(|d| d.join("exports"))
+        .unwrap_or_else(|| std::path::PathBuf::from("exports"))
+}
+
+/// Directories searched for user presets: the writable user dir first
+/// (so a user's own saved preset wins), then CWD, then bundle resources
+/// (macOS `.app`), then the executable's directory. The same physical
+/// directory found via several routes (common when running from the
+/// repo root, where CWD == exe dir) is returned only once.
+pub fn preset_search_dirs() -> Vec<std::path::PathBuf> {
+    let mut candidates = vec![user_presets_dir(), std::path::PathBuf::from("presets")];
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(resources) = bundle_resources_presets_dir(&exe) {
+            candidates.push(resources);
+        }
+        if let Some(parent) = exe.parent() {
+            candidates.push(parent.join("presets"));
+        }
     }
     let key = |p: &std::path::Path| -> String {
         let abs = std::fs::canonicalize(p)
@@ -671,6 +738,30 @@ mod tests {
             "duplicate preset names in merged list"
         );
         assert_eq!(names.iter().filter(|n| *n == "campfire").count(), 1);
+    }
+
+    #[test]
+    fn bundle_resources_dir_found_inside_app() {
+        // Issue #6: the .dmg ships presets in Contents/Resources/, which
+        // <exe-dir>/presets (Contents/MacOS/presets) never matches.
+        let exe = std::path::Path::new("/Applications/Spectrum.app/Contents/MacOS/spectrum");
+        assert_eq!(
+            bundle_resources_presets_dir(exe),
+            Some(std::path::PathBuf::from(
+                "/Applications/Spectrum.app/Contents/Resources/presets"
+            ))
+        );
+        assert!(is_in_app_bundle(exe));
+    }
+
+    #[test]
+    fn bundle_helpers_reject_plain_binary_paths() {
+        let exe = std::path::Path::new("/usr/local/bin/spectrum");
+        assert_eq!(bundle_resources_presets_dir(exe), None);
+        assert!(!is_in_app_bundle(exe));
+        // A "MacOS" dir that is not <bundle>/Contents/MacOS must not resolve.
+        let fake = std::path::Path::new("/tmp/MacOS/spectrum");
+        assert_eq!(bundle_resources_presets_dir(fake), None);
     }
 
     #[test]
