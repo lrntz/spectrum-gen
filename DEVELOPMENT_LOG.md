@@ -5,6 +5,32 @@ Newest first. Each entry: what changed, why, and how it was verified.
 
 ---
 
+## 2026-12-12 — v0.4.1: static-camera banding fix + VDB flames in Blender
+
+- **March-step contour banding** (user screenshot): rings appeared
+  after idling on a static camera and vanished temporarily when
+  changing raymarch steps. Root causes: sin-based jitter hash
+  (neighbour-correlated; f32 `sin()` precision collapses as the
+  frame counter grows), hard `max()` erosion clamps creating a
+  sharp density iso-surface, and segment-start sampling. Fixed with
+  a PCG integer hash, midpoint sampling, soft `smoothstep` density
+  edges, and auto-quality step floor 32→48. Verified close-up:
+  rings gone at 48/128 steps.
+- **VDB flames (#1 reopened)**: investigation (`docs/VDB_BLENDER.md`,
+  Blender 4.5+5.0 experiments) proved drag-drop creates *no
+  material* and defaults render density grey with blackbody off —
+  no grid combination can show fire colours on a bare drop.
+  Fixes on our side: `density` already includes flame density;
+  added a `flame` grid (Volume Info → Emission route, works in
+  both Cycles versions); temperature grid rescaled to **Kelvin/1000**
+  (Blender's PV Temperature *Attribute* path multiplies by 1000 —
+  our previous 0–2400 values became 2.4 MK and blew out white).
+  Shipped `presets/spectrum-fire.blend` (Principled Volume:
+  Density Attribute=density, Temperature Attribute=temperature,
+  Blackbody Intensity 0.6) — validated by Cycles renders in both
+  Blender 4.5 and 5.0 showing the orange flame core in grey smoke.
+  Vec3 `color` grids deliberately not emitted (black in 5.0 Cycles).
+
 ## 2026-12-12 — v0.4.0: GitHub issues #1–#6 addressed
 
 - **#1 VDB flames**: density grid is now smoke + flame density

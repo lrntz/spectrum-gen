@@ -547,7 +547,8 @@ fn vdb_frame_path(out: &Path, frame: u32, frames: u32) -> PathBuf {
 
 /// Export the current simulation fields as an OpenVDB file.
 /// Grids: `density` = smoke + flame density (so flames show by default
-/// in Blender/Houdini viewers), `smoke`, `fuel`, `temperature`.
+/// in Blender/Houdini viewers), `smoke`, `fuel`, `flame` (for Volume
+/// Info emission wiring) and `temperature` (Kelvin/1000, fuel-gated).
 fn write_vdb_from_engine(engine: &Engine, path: &Path, flame_threshold: f32) -> Result<(), String> {
     let (smoke, fuel, temp) = engine
         .readback_scalars()
@@ -555,20 +556,23 @@ fn write_vdb_from_engine(engine: &Engine, path: &Path, flame_threshold: f32) -> 
     let g = engine.grid_res;
     // Flame density mirrors the renderer's shaping (without noise erosion):
     // fuel burning in hot gas is what viewers should see as flame volume.
+    // Kept as its own `flame` grid too (Volume Info -> Emission route).
     let mut density = Vec::with_capacity(smoke.len());
+    let mut flame = Vec::with_capacity(smoke.len());
     for i in 0..smoke.len() {
         let heat = temp[i].clamp(0.0, 1.0) * 1.35;
-        let flame = (fuel[i] * heat - flame_threshold * 0.55).max(0.0) * 1.6;
-        density.push(smoke[i] + flame);
+        let f = (fuel[i] * heat - flame_threshold * 0.55).max(0.0) * 1.6;
+        flame.push(f);
+        density.push(smoke[i] + f);
     }
-    // Temperature grid: fuel-gated (only burning gas is hot — smoke above
-    // the flame stays cold) and scaled to approximate Kelvin (0..~2400)
-    // so Blender's Principled Volume blackbody (Temperature Attribute)
-    // produces flame colours without extra mapping nodes.
-    let temp_kelvin: Vec<f32> = temp
+    // Temperature grid: fuel-gated (only burning gas is hot) and stored as
+    // Kelvin/1000 — Blender's Principled Volume Temperature *Attribute*
+    // path multiplies attribute values by 1000 (proven in
+    // docs/VDB_BLENDER.md), so 0..2.4 here means 0..2400 K there.
+    let temp_scaled: Vec<f32> = temp
         .iter()
         .zip(fuel.iter())
-        .map(|(t, f)| t * (f * 1.3).clamp(0.0, 1.0) * 1200.0)
+        .map(|(t, f)| t * (f * 1.3).clamp(0.0, 1.0) * 1.2)
         .collect();
     let grids = vec![
         vdb::GridData {
@@ -587,9 +591,14 @@ fn write_vdb_from_engine(engine: &Engine, path: &Path, flame_threshold: f32) -> 
             values: fuel,
         },
         vdb::GridData {
+            name: "flame".into(),
+            dims: (g, g, g),
+            values: flame,
+        },
+        vdb::GridData {
             name: "temperature".into(),
             dims: (g, g, g),
-            values: temp_kelvin,
+            values: temp_scaled,
         },
     ];
     if let Some(parent) = path.parent()

@@ -26,12 +26,12 @@ changes the result instantly, with no baking.
   temperature rates and swirl.
 - **Export** — PNG snapshots and PNG image sequences from the UI, or
   fully scripted headless renders from the CLI (great for pipelines/CI).
-- **OpenVDB export** — one-click `.vdb` with density (smoke + flame),
-  smoke, fuel and temperature (Kelvin, fuel-gated) `FloatGrid`s
-  (uncompressed, Blender-validated; baked Y-up→Z-up transform), via
-  the UI button or `--vdb-out` (single file or per-frame sequence).
-  In Blender: set Principled Volume *Density Attribute* = `density`
-  and *Temperature Attribute* = `temperature` for blackbody flames.
+- **OpenVDB export** — `.vdb` with density (smoke + flame), smoke,
+  fuel, flame and temperature (Kelvin/1000, fuel-gated) grids.
+  Blender: assign the included `presets/spectrum-fire.blend`
+  material (Principled Volume blackbody) to see flames — a bare
+  drag-drop has no material in Blender, so fire colours are
+  material-driven by design (see `docs/VDB_BLENDER.md`).
 - **Performance metrics** — live GPU sim/render ms (timestamp
   queries), CPU %, RAM and estimated VRAM in the status bar.
 - **Transparent rendering** — alpha = volume coverage for compositing
