@@ -492,7 +492,7 @@ fn process_cpu_ram(state: &mut Option<(Instant, u64)>) -> (f32, f32) {
             *state = Some((now, ticks));
             return (cpu as f32, ram);
         }
-        return (0.0, ram);
+        (0.0, ram)
     }
     #[cfg(not(any(windows, target_os = "linux")))]
     {
