@@ -5,6 +5,41 @@ Newest first. Each entry: what changed, why, and how it was verified.
 
 ---
 
+## 2026-12-13 — v0.9.0 follow-up fix (pre-release): subtractive colliders are pass-through absorbers
+
+Owner feedback on the first #33 cut: a subtractive collider still
+deflected/blocked the flow like a solid, so subtracted smoke pooled
+and mushroomed around the sphere instead of entering and vanishing.
+
+- **Semantics change**: a collider with either subtract flag is now
+  NON-SOLID. `collider_vel.wgsl` and `collider_scal.wgsl` (both
+  dedicated passes, so stock shaders stay untouched) skip
+  flag-bearing colliders entirely: velocity is never deflected,
+  zeroed or friction-damped by them, and there is no interior
+  scalar kill. Flagged channels still die in the 2-cell contact
+  band (`collider_subtract.wgsl`, unchanged — band includes the
+  interior). Unflagged channels also pass through untouched:
+  solidity cannot be per-channel in this solver (one shared
+  velocity field advects all scalars), so selective absorption is
+  expressed only in the scalar removal. Documented in the field
+  docs, shader headers, UI hint and README; overlap a separate
+  plain collider if a solid boundary is wanted alongside.
+- **Verified**: all-8 default hashes still identical to v0.8.0;
+  plain (unflagged) collider render hash-identical to the
+  pre-change capture (flag checks are inert when flags are false —
+  no reassociation fallout). New matrix (Campfire, sphere r1.3 at
+  y=3, warmup 600) vs none (nonzero 50725, topY 7.81) / plain
+  (33389, topY 2.81): smoke-only → velocity and flame maxima
+  exactly the no-collider values (flow truly untouched), smoke
+  stripped at the band (nonzero 25142, topY 1.56 ≈ band underside),
+  snapshot shows the flame column passing straight through the
+  sphere with smoke gone above the base; flame-only → flame cut
+  off at the sphere, cold smoke transits through (nonzero 41681,
+  topY 5.44 vs plain 2.81 — no more mushroom deflection);
+  both → absorber (nonzero 2294, only the sub-sphere base flame
+  remains). `cargo test` 75/75, fmt/clippy clean. Supersedes the
+  #33 bullet in the v0.9.0 entry below.
+
 ## 2026-12-13 — v0.9.0 (on main, release pending owner review): subtractive colliders, resizable domain, object outlines
 
 Batch from #33, #32, #31 (the three newest issues, filed together

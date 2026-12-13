@@ -4,6 +4,9 @@
 // during development). Dispatched after forces and after advectVel:
 // projection/advection can leak velocity back into solids between
 // enforcement points. Identity copy when no collider is enabled.
+// Subtractive colliders (issue #33) are skipped: they are non-solid
+// absorbers — flow passes through instead of deflecting, and
+// collider_subtract.wgsl removes the flagged channels on contact.
 
 @compute @workgroup_size(16, 4, 4)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -59,6 +62,9 @@ fn applyColliders(wp: vec3<f32>, vel0: vec3<f32>) -> vec3<f32> {
     for (var i = 0u; i < 4u; i++) {
         let b = i * 3u;
         if (u.colliders[b + 1u].w < 0.5) { continue; }
+        // Subtractive = pass-through absorber, not a solid (issue #33).
+        let flags = u.collider_flags[i];
+        if (flags.x > 0.5 || flags.y > 0.5) { continue; }
         let d = colliderSdf(b, wp);
         if (d < 0.0) { return vec3<f32>(0.0); }
         if (d >= band) { continue; }

@@ -2427,7 +2427,8 @@ pub fn draw(
                                 if c.subtract_smoke || c.subtract_flame {
                                     ui.label(
                                         RichText::new(
-                                            "Flagged channels are removed on contact \
+                                            "Non-solid absorber: flow passes through, \
+                                             flagged channels are removed on contact \
                                              (2-cell band); don't overlap emitters",
                                         )
                                         .color(TEXT_MUTED)

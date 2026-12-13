@@ -32,8 +32,9 @@ changes the result instantly, with no baking.
 - **Force objects & colliders** — up to 8 point/vortex/line forces
   (attract, repel, curl a plume, or duct-blow along a segment) and 4
   analytic colliders (sphere/box/plane) that deflect the flow around
-  solids. Colliders can also be *subtractive*: smoke and/or flame
-  (separate toggles) reaching the surface are removed entirely.
+  solids. Colliders can also be *subtractive*: flagged smoke/flame
+  (separate toggles) flows through and is removed on contact — the
+  collider turns non-solid instead of deflecting the flow.
 - **Resizable domain & object outlines** — the cubic domain edge is
   a preset field (2–32 world units, Simulation panel; object
   positions stay absolute world units). Viewport outlines for

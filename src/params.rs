@@ -84,8 +84,9 @@ impl ColliderKind {
 /// An analytic solid the flow cannot penetrate (issue #10), enforced
 /// as an SDF in the forces and advect passes; scalars inside are
 /// killed each substep. With `subtract_smoke`/`subtract_flame`
-/// (issue #33) flagged channels are also removed in a 2-cell contact
-/// band around the surface. `Plane` is an infinite half-space: the solid
+/// (issue #33) the collider instead becomes a non-solid absorber:
+/// flow passes through and flagged channels are removed in a 2-cell
+/// contact band around the surface. `Plane` is an infinite half-space: the solid
 /// is the side opposite `normal` (a ceiling at y=6 needs normal
 /// [0,-1,0]). Shape-conditional fields are ignored by other kinds
 /// (like `Emitter.height`).
@@ -113,11 +114,18 @@ pub struct Collider {
     /// Subtractive collider (issue #33): smoke density reaching the
     /// contact band (surface ± 2 cells) is removed entirely. Flame
     /// (fuel + temperature) is unaffected and keeps burning.
+    /// Setting either flag makes the collider NON-SOLID: the flow
+    /// passes through instead of deflecting, flagged channels
+    /// disappear on contact, and unflagged channels also pass
+    /// through untouched (one shared velocity field — solidity
+    /// cannot be per-channel; overlap a separate plain collider if
+    /// a solid boundary is needed alongside).
     #[serde(default)]
     pub subtract_smoke: bool,
     /// Subtractive collider (issue #33): flame reaching the contact
     /// band is removed entirely — fuel and temperature are both
     /// zeroed, so nothing reignites downstream; smoke passes on cold.
+    /// See `subtract_smoke` for the non-solid pass-through semantics.
     #[serde(default)]
     pub subtract_flame: bool,
 }

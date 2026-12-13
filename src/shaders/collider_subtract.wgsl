@@ -1,6 +1,9 @@
 // Subtractive colliders (issue #33): flagged channels that reach a
 // collider's contact band (surface ± 2 cells, matching the velocity
-// band in collider_vel.wgsl) are removed entirely. Own pass after
+// band in collider_vel.wgsl) are removed entirely. A subtractive
+// collider is non-solid (collider_vel/collider_scal skip it): the
+// flow passes through and flagged channels disappear on contact;
+// unflagged channels flow through untouched. Own pass after
 // sources (see collider_vel.wgsl header for why enforcement is
 // isolated from the stock shaders), so freshly injected smoke/flame
 // is scrubbed the same substep — don't overlap emitters with
