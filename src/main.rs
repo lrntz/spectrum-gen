@@ -44,6 +44,7 @@ struct Cli {
     steps: Option<u32>,
     grid: Option<u32>,
     time_scale: Option<f32>,
+    fov_deg: Option<f32>,
     dump_preset: Option<String>,
     dump_out: Option<PathBuf>,
     flipbook: bool,
@@ -71,6 +72,7 @@ impl Default for Cli {
             steps: None,
             grid: None,
             time_scale: None,
+            fov_deg: None,
             dump_preset: None,
             dump_out: None,
             flipbook: false,
@@ -105,6 +107,8 @@ OPTIONS:
   --azimuth <DEG>                  Camera azimuth (default 40.1)
   --elevation <DEG>                Camera elevation (default 18.3)
   --distance <F>                   Camera distance (default 11.04)
+  --fov <DEG>                      Camera vertical FOV in degrees (default:
+                                   preset value, else 50)
   --steps <N>                      Raymarch steps override
   --grid <N>                       Simulation grid resolution (48/64/96/128)
   --time-scale <F>                 Simulation time scale
@@ -202,6 +206,13 @@ fn parse_cli() -> Result<Cli, String> {
                     next_val(&args, &mut i, a)?
                         .parse()
                         .map_err(|_| "bad --time-scale".to_string())?,
+                )
+            }
+            "--fov" => {
+                cli.fov_deg = Some(
+                    next_val(&args, &mut i, a)?
+                        .parse()
+                        .map_err(|_| "bad --fov".to_string())?,
                 )
             }
             "--dump-preset" => cli.dump_preset = Some(next_val(&args, &mut i, a)?),
@@ -645,6 +656,10 @@ fn run_headless(cli: Cli) -> Result<(), String> {
         par.time_scale = ts;
     }
     apply_set_overrides(&mut par, &cli.sets)?;
+    // Explicit --fov wins over preset and --set (documented precedence).
+    if let Some(f) = cli.fov_deg {
+        par.camera_fov_deg = f;
+    }
     if cli.transparent {
         par.transparent_background = true;
     }
@@ -1473,7 +1488,7 @@ impl Runtime {
         let ndc = [(cx - vx) / vw * 2.0 - 1.0, 1.0 - (cy - vy) / vh * 2.0];
         let (fwd, right, up) = self.camera.basis();
         let eye = self.camera.eye();
-        let tan_half = (25.0f32.to_radians()).tan();
+        let tan_half = (self.app.params.camera_fov_deg * 0.5).to_radians().tan();
         let aspect = vw / vh;
         let mut rd = [
             fwd[0] + right[0] * ndc[0] * tan_half * aspect + up[0] * ndc[1] * tan_half,

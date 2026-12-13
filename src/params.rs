@@ -144,6 +144,12 @@ pub struct Params {
     pub exposure: f32,
     /// Fraction of the surface rendered volumetrically.
     pub resolution_scale: f32,
+    /// Vertical camera field of view in degrees (full angle between the
+    /// top and bottom frustum edges). The half-angle feeds both the
+    /// perspective raymarcher and the orthographic view height. Default
+    /// 50° reproduces the former fixed 25° half-angle framing exactly.
+    #[serde(default = "default_camera_fov_deg")]
+    pub camera_fov_deg: f32,
     /// Background gradient top colour (linear HDR).
     pub background: [f32; 3],
     /// Render with transparent background (alpha = volume coverage).
@@ -164,6 +170,10 @@ fn v3(x: f32, y: f32, z: f32) -> [f32; 3] {
 
 fn default_smoke_shadow() -> f32 {
     0.7
+}
+
+fn default_camera_fov_deg() -> f32 {
+    50.0
 }
 
 fn default_custom_fire_colors() -> [[f32; 3]; 5] {
@@ -216,6 +226,7 @@ impl Default for Params {
             raymarch_steps: 128,
             exposure: 1.05,
             resolution_scale: 1.0,
+            camera_fov_deg: default_camera_fov_deg(),
             background: v3(0.02, 0.03, 0.05),
             transparent_background: false,
             show_floor: true,
@@ -270,6 +281,7 @@ impl Params {
         self.raymarch_steps = self.raymarch_steps.clamp(16, 384);
         self.exposure = self.exposure.clamp(0.05, 4.0);
         self.resolution_scale = self.resolution_scale.clamp(0.25, 2.5);
+        self.camera_fov_deg = self.camera_fov_deg.clamp(10.0, 120.0);
         for c in &mut self.background {
             *c = c.clamp(0.0, 1.0);
         }
@@ -534,7 +546,10 @@ pub fn load_user_presets(dirs: &[std::path::PathBuf]) -> Vec<Preset> {
 }
 
 /// True when `exe` lives inside a macOS `.app` bundle
-/// (`.../Spectrum.app/Contents/MacOS/spectrum`).
+/// (`.../Spectrum.app/Contents/MacOS/spectrum`). Only called from the
+/// macOS app-support path and from tests, so cfg-gate it to keep
+/// `clippy -D warnings` clean on Windows/Linux prod builds.
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn is_in_app_bundle(exe: &std::path::Path) -> bool {
     exe.components()
         .any(|c| c.as_os_str().to_string_lossy().ends_with(".app"))
@@ -687,11 +702,13 @@ mod tests {
     fn params_json_roundtrip() {
         let mut p = Params::default();
         p.buoyancy = 7.25;
+        p.camera_fov_deg = 35.0;
         p.emitters
             .push(Emitter::new([1.0, 0.2, 2.0], 0.5, 1.5, 3.0, 1.0, 1.1, 0.4));
         let text = p.to_json();
         let back = Params::from_json(&text).expect("roundtrip");
         assert!((back.buoyancy - 7.25).abs() < 1e-6);
+        assert!((back.camera_fov_deg - 35.0).abs() < 1e-6);
         assert_eq!(back.emitters.len(), p.emitters.len());
         assert!((back.emitters[1].position[2] - 2.0).abs() < 1e-6);
     }
@@ -710,12 +727,25 @@ mod tests {
         p.buoyancy = 1000.0;
         p.grid_res = 9999;
         p.fire_palette = 99;
+        p.camera_fov_deg = 999.0;
         p.emitters[0].radius = -5.0;
         p.clamp();
         assert!(p.buoyancy <= 16.0);
         assert!(p.grid_res <= 256);
         assert!(p.fire_palette <= 4);
+        assert!(p.camera_fov_deg <= 120.0);
         assert!(p.emitters[0].radius >= 0.05);
+    }
+
+    #[test]
+    fn old_preset_json_without_camera_fov_loads() {
+        // Preset files saved before `camera_fov_deg` existed must still
+        // load with the default (50° = the former fixed framing).
+        let text = Params::default().to_json();
+        let mut value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        value.as_object_mut().unwrap().remove("camera_fov_deg");
+        let back = Params::from_json(&value.to_string()).expect("legacy JSON");
+        assert!((back.camera_fov_deg - 50.0).abs() < 1e-6);
     }
 
     #[test]

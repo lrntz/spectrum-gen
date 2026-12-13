@@ -893,6 +893,13 @@ pub fn draw(
                             slider_f32(ui, "Exposure", &mut state.params.exposure, (0.05, 4.0), "");
                             slider_f32(
                                 ui,
+                                "Camera FOV",
+                                &mut state.params.camera_fov_deg,
+                                (10.0, 120.0),
+                                "°",
+                            );
+                            slider_f32(
+                                ui,
                                 "Resolution scale",
                                 &mut state.params.resolution_scale,
                                 (0.25, 2.5),

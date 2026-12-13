@@ -911,7 +911,7 @@ impl Engine {
         let eye = camera.eye();
         let (w, h) = size;
         let aspect = (w.max(1) as f32) / (h.max(1) as f32);
-        let tan_half = (25.0f32.to_radians()).tan();
+        let tan_half = (params.camera_fov_deg * 0.5).to_radians().tan();
         let steps = steps_override.unwrap_or(params.raymarch_steps);
         let uniform = RenderUniform {
             cam_pos: [eye[0], eye[1], eye[2], tan_half],
