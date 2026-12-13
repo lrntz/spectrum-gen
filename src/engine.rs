@@ -182,6 +182,9 @@ pub struct Engine {
     cur_scal: usize,
     cur_press: usize,
     pub sim_time: f32,
+    /// Count of `step()` calls since reset (repeat-loop bound, #11).
+    /// CPU-only; unlike `sim_time` it is exact under variable dt.
+    pub sim_frame: u64,
 
     // GPU timestamp queries (issue #3): [sim begin, sim end, render begin, render end]
     query_set: Option<wgpu::QuerySet>,
@@ -373,6 +376,7 @@ impl Engine {
             cur_scal: 0,
             cur_press: 0,
             sim_time: 0.0,
+            sim_frame: 0,
             query_set,
             resolve_buffer,
             staging_buffer,
@@ -696,6 +700,7 @@ impl Engine {
         self.cur_scal = 0;
         self.cur_press = 0;
         self.sim_time = 0.0;
+        self.sim_frame = 0;
     }
 
     /// Regenerate the turbulence/detail noise for a new seed. Does not
@@ -760,6 +765,7 @@ impl Engine {
         if dt <= 0.0 {
             return;
         }
+        self.sim_frame = self.sim_frame.wrapping_add(1);
         let (gx, gy, gz) = self.dispatch_groups();
         for sub in 0..substeps {
             let uniform = self.pack_sim_uniform(params, dt);

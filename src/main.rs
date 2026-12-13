@@ -51,6 +51,7 @@ struct Cli {
     flipbook: bool,
     flip_cols: Option<u32>,
     fps: Option<f32>,
+    loop_frames: Option<u32>,
     sets: Vec<String>,
     transparent: bool,
     vdb_out: Option<PathBuf>,
@@ -80,6 +81,7 @@ impl Default for Cli {
             flipbook: false,
             flip_cols: None,
             fps: None,
+            loop_frames: None,
             sets: Vec::new(),
             transparent: false,
             vdb_out: None,
@@ -124,6 +126,8 @@ OPTIONS:
   --flip-cols <N>                  Flipbook columns (default: ceil(sqrt(frames)))
   --fps <N>                        Scene FPS: deterministic step cadence +
                                    flipbook metadata (default: preset fps, else 60)
+  --loop-frames <N>                Repeat loop: hard-reset the sim every N
+                                   frames (0 = off, default: preset value)
   --set <KEY=VALUE>                Override a parameter (repeatable, headless).
                                    KEY is a snake_case Params field, e.g.
                                    --set buoyancy=0 --set smoke_density=3
@@ -243,6 +247,13 @@ fn parse_cli() -> Result<Cli, String> {
                     next_val(&args, &mut i, a)?
                         .parse()
                         .map_err(|_| "bad --fps".to_string())?,
+                )
+            }
+            "--loop-frames" => {
+                cli.loop_frames = Some(
+                    next_val(&args, &mut i, a)?
+                        .parse()
+                        .map_err(|_| "bad --loop-frames".to_string())?,
                 )
             }
             "--set" => cli.sets.push(next_val(&args, &mut i, a)?),
@@ -671,7 +682,7 @@ fn run_headless(cli: Cli) -> Result<(), String> {
         par.time_scale = ts;
     }
     apply_set_overrides(&mut par, &cli.sets)?;
-    // Explicit --fov/--seed/--fps win over preset and --set (documented precedence).
+    // Explicit --fov/--seed/--fps/--loop-frames win over preset and --set.
     if let Some(f) = cli.fov_deg {
         par.camera_fov_deg = f;
     }
@@ -680,6 +691,9 @@ fn run_headless(cli: Cli) -> Result<(), String> {
     }
     if let Some(f) = cli.fps {
         par.fps = f;
+    }
+    if let Some(l) = cli.loop_frames {
+        par.loop_frames = l;
     }
     if cli.transparent {
         par.transparent_background = true;
@@ -806,6 +820,9 @@ fn run_headless(cli: Cli) -> Result<(), String> {
                 );
             }
             engine.step(&par, dt);
+            if par.loop_frames > 0 && (f + 1) % par.loop_frames == 0 {
+                engine.reset();
+            }
             continue;
         }
         let mut encoder = engine
@@ -840,6 +857,9 @@ fn run_headless(cli: Cli) -> Result<(), String> {
             );
         }
         engine.step(&par, dt);
+        if par.loop_frames > 0 && (f + 1) % par.loop_frames == 0 {
+            engine.reset();
+        }
     }
     if cli.flipbook {
         let cols = cli
@@ -1159,6 +1179,17 @@ impl Runtime {
         }
     }
 
+    /// Step the sim once, then hard-reset if the repeat-loop bound
+    /// was reached (issue #11). Never during sequence export — a
+    /// mid-export pop would corrupt the linear capture.
+    fn step_and_maybe_loop(&mut self, frame_dt: f32) {
+        self.engine.step(&self.app.params, frame_dt);
+        let lf = self.app.params.loop_frames;
+        if self.export_remaining == 0 && lf > 0 && self.engine.sim_frame >= lf as u64 {
+            self.engine.reset();
+        }
+    }
+
     fn redraw(&mut self) {
         let now = Instant::now();
         let dt_raw = (now - self.last_instant).as_secs_f32();
@@ -1197,7 +1228,7 @@ impl Runtime {
             } else {
                 (dt * self.app.params.time_scale).clamp(0.0001, 0.066)
             };
-            self.engine.step(&self.app.params, frame_dt);
+            self.step_and_maybe_loop(frame_dt);
         }
         let sim_cpu_ms = sim_t0.elapsed().as_secs_f32() * 1000.0;
 
@@ -1291,6 +1322,7 @@ impl Runtime {
             gpu_name: self.engine.adapter_info.name.clone(),
             grid_res: self.engine.grid_res,
             sim_time: self.engine.sim_time,
+            sim_frame: self.engine.sim_frame,
             gpu_sim_ms: self.engine.gpu_times.map(|t| t.0),
             gpu_render_ms: self.engine.gpu_times.map(|t| t.1),
             cpu_percent: self.metrics_cpu,
@@ -1319,9 +1351,8 @@ impl Runtime {
         }
         if self.app.want_step {
             self.app.want_step = false;
-            let p = self.app.params.clone();
-            let sdt = p.frame_dt().clamp(0.0001, 0.25);
-            self.engine.step(&p, sdt);
+            let sdt = self.app.params.frame_dt().clamp(0.0001, 0.25);
+            self.step_and_maybe_loop(sdt);
         }
         if self.app.want_screenshot {
             // Render the snapshot frame at the slider scale, not an
@@ -1903,6 +1934,13 @@ mod tests {
         let mut p = Params::default();
         apply_set_overrides(&mut p, &["fps=24".to_string()]).expect("fps override");
         assert!((p.fps - 24.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn set_override_applies_loop_frames() {
+        let mut p = Params::default();
+        apply_set_overrides(&mut p, &["loop_frames=90".to_string()]).expect("loop override");
+        assert_eq!(p.loop_frames, 90);
     }
 
     #[test]

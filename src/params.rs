@@ -146,6 +146,11 @@ pub struct Params {
     /// the former hard-coded cadence exactly (issue #11).
     #[serde(default = "default_fps")]
     pub fps: f32,
+    /// Repeat-loop length in frames (0 = off, the default). When a
+    /// stepped frame count reaches the bound the sim hard-resets —
+    /// a clean restart (issue #11); seamless crossfade is deferred.
+    #[serde(default)]
+    pub loop_frames: u32,
     /// Buoyant acceleration of hot gas (world units/s² at temp = 1).
     pub buoyancy: f32,
     /// Vorticity confinement strength (keeps small eddies alive).
@@ -278,6 +283,7 @@ impl Default for Params {
             substeps: 2,
             time_scale: 1.0,
             fps: default_fps(),
+            loop_frames: 0,
             buoyancy: 5.5,
             vorticity: 1.5,
             drag: 0.30,
@@ -335,6 +341,7 @@ impl Params {
             self.fps = 60.0;
         }
         self.fps = self.fps.clamp(12.0, 240.0);
+        self.loop_frames = self.loop_frames.min(3600);
         self.buoyancy = self.buoyancy.clamp(0.0, 16.0);
         self.vorticity = self.vorticity.clamp(0.0, 6.0);
         self.drag = self.drag.clamp(0.0, 1.0);
@@ -818,6 +825,7 @@ mod tests {
         p.sun_direction = [0.0, 1.0, 0.0];
         p.seed = 42;
         p.fps = 24.0;
+        p.loop_frames = 120;
         p.emitters[0].shape = EmitterShape::Box;
         p.emitters[0].height = 2.5;
         p.emitters
@@ -829,6 +837,7 @@ mod tests {
         assert_eq!(back.sun_direction, [0.0, 1.0, 0.0]);
         assert_eq!(back.seed, 42);
         assert!((back.fps - 24.0).abs() < 1e-6);
+        assert_eq!(back.loop_frames, 120);
         assert_eq!(back.emitters[0].shape, EmitterShape::Box);
         assert!((back.emitters[0].height - 2.5).abs() < 1e-6);
         assert_eq!(back.emitters.len(), p.emitters.len());
@@ -948,6 +957,20 @@ mod tests {
         p.fps = 9999.0;
         p.clamp();
         assert!((p.fps - 240.0).abs() < 1e-6);
+        p.loop_frames = 99999;
+        p.clamp();
+        assert_eq!(p.loop_frames, 3600);
+    }
+
+    #[test]
+    fn old_preset_json_without_loop_frames_loads() {
+        // Preset files saved before `loop_frames` existed load with
+        // looping off (0).
+        let text = Params::default().to_json();
+        let mut value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        value.as_object_mut().unwrap().remove("loop_frames");
+        let back = Params::from_json(&value.to_string()).expect("legacy JSON");
+        assert_eq!(back.loop_frames, 0);
     }
 
     #[test]

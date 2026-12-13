@@ -37,6 +37,8 @@ pub struct PerfInfo {
     pub gpu_name: String,
     pub grid_res: u32,
     pub sim_time: f32,
+    /// Steps since reset (repeat-loop counter display, issue #11).
+    pub sim_frame: u64,
     /// GPU timestamp timings (issue #3); None when the feature is unavailable.
     pub gpu_sim_ms: Option<f32>,
     pub gpu_render_ms: Option<f32>,
@@ -567,10 +569,33 @@ pub fn draw(
                         "×",
                     );
                     slider_f32(ui, "Scene FPS", &mut state.params.fps, (12.0, 240.0), "");
+                    {
+                        let mut loop_on = state.params.loop_frames > 0;
+                        if ui
+                            .checkbox(
+                                &mut loop_on,
+                                RichText::new("Loop playback (hard reset at bound)")
+                                    .color(TEXT_MAIN)
+                                    .size(12.5),
+                            )
+                            .changed()
+                        {
+                            state.params.loop_frames = if loop_on { 120 } else { 0 };
+                        }
+                        if loop_on {
+                            slider_u32(
+                                ui,
+                                "Loop frames",
+                                &mut state.params.loop_frames,
+                                (1, 600),
+                                " fr",
+                            );
+                        }
+                    }
                     ui.label(
                         RichText::new(format!(
-                            "Sim time: {:.1} s · grid {}³",
-                            perf.sim_time, perf.grid_res
+                            "Frame {} · sim time: {:.1} s · grid {}³",
+                            perf.sim_frame, perf.sim_time, perf.grid_res
                         ))
                         .color(TEXT_MUTED)
                         .size(12.0),
