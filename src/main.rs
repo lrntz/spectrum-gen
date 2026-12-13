@@ -1216,6 +1216,14 @@ struct Runtime {
     export_steps: u32,
     /// Frame format frozen at export start (TGA vs PNG, issue #17).
     export_tga: bool,
+    /// Flipbook export mode + frozen metadata (issue #21). The packer
+    /// itself is created lazily on the first captured frame (tile size
+    /// is only authoritative then — see capture_sequence_frame).
+    export_is_flipbook: bool,
+    export_total: u32,
+    export_fps: f32,
+    export_preset: String,
+    flip_packer: Option<FlipbookPacker>,
     adapt_timer: f32,
     export_remaining: u32,
     export_dir: PathBuf,
@@ -1339,6 +1347,11 @@ impl Runtime {
             ts_frames: 0,
             export_steps: init_steps,
             export_tga: false,
+            export_is_flipbook: false,
+            export_total: 0,
+            export_fps: 60.0,
+            export_preset: String::new(),
+            flip_packer: None,
             adapt_timer: 0.0,
             export_remaining: 0,
             export_dir: params::user_exports_dir().join("sequence"),
@@ -1625,8 +1638,10 @@ impl Runtime {
         if let Some(name) = self.app.want_save.take() {
             self.save_preset_json(&name);
         }
-        if self.app.want_export {
+        if self.app.want_export || self.app.want_export_flipbook {
+            let flipbook = self.app.want_export_flipbook;
             self.app.want_export = false;
+            self.app.want_export_flipbook = false;
             self.export_dir = PathBuf::from(&self.app.export_dir_name);
             self.export_remaining = self.app.sequence_frames.max(1);
             self.export_counter = 0;
@@ -1634,17 +1649,33 @@ impl Runtime {
             // frame the user saw when clicking Export.
             self.export_steps = self.effective_steps;
             self.export_tga = self.app.export_tga;
+            self.export_is_flipbook = flipbook;
+            self.export_total = self.export_remaining;
+            self.export_fps = {
+                let f = self.app.params.fps;
+                if f.is_finite() && f > 0.0 { f } else { 60.0 }
+            };
+            self.export_preset = self.app.active_preset.clone();
+            self.flip_packer = None;
             // Restore the slider scale for the export (issue #28):
             // offline rendering has no fps to trade, so frames must not
             // inherit whatever the adaptor had decayed to.
             self.effective_scale = self.last_slider_scale.clamp(0.25, 2.5);
             self.camera.snap();
             self.app.playing = true;
-            self.app.status = format!(
-                "Exporting {} frames to {}…",
-                self.export_remaining,
-                self.export_dir.display()
-            );
+            self.app.status = if flipbook {
+                format!(
+                    "Exporting flipbook: {} frames to {}…",
+                    self.export_remaining,
+                    self.export_dir.display()
+                )
+            } else {
+                format!(
+                    "Exporting {} frames to {}…",
+                    self.export_remaining,
+                    self.export_dir.display()
+                )
+            };
             let _ = std::fs::create_dir_all(&self.export_dir);
         }
         if self.app.want_export_vdb {
@@ -1818,25 +1849,115 @@ impl Runtime {
         let (w, h) = (*w, *h);
         let _ = std::fs::create_dir_all(&self.export_dir);
         if let Some(rgba) = self.engine.readback_rgba(tex, w, h) {
-            let ext = if self.export_tga { "tga" } else { "png" };
-            let path = self
-                .export_dir
-                .join(format!("frame_{:04}.{ext}", self.export_counter));
-            if save_frame(&path, &rgba, w, h, self.export_tga).is_ok() {
+            // Flipbook mode: tile into the packer instead of saving
+            // per-frame files (sheet itself always PNG, like headless).
+            // The packer is created lazily here: tile dims are only
+            // authoritative from this first readback (the export-start
+            // scale restore above can still change offscreen size).
+            let flip_ok: Option<Result<(), String>> = if self.export_is_flipbook {
+                if self.flip_packer.is_none() {
+                    match FlipbookPacker::new(
+                        self.export_total,
+                        w,
+                        h,
+                        None,
+                        self.export_fps,
+                        &self.export_preset.clone(),
+                    ) {
+                        Ok(p) => self.flip_packer = Some(p),
+                        Err(e) => {
+                            self.export_remaining = 0;
+                            self.app.status = format!("Flipbook export failed: {e}");
+                            self.last_instant = Instant::now();
+                            return;
+                        }
+                    }
+                }
+                Some(self.flip_packer.as_mut().unwrap().push_frame(&rgba))
+            } else {
+                None
+            };
+            let saved_ok = match &flip_ok {
+                Some(r) => r.is_ok(),
+                None => {
+                    let ext = if self.export_tga { "tga" } else { "png" };
+                    let path = self
+                        .export_dir
+                        .join(format!("frame_{:04}.{ext}", self.export_counter));
+                    save_frame(&path, &rgba, w, h, self.export_tga).is_ok()
+                }
+            };
+            if saved_ok {
                 self.export_counter += 1;
                 self.export_remaining -= 1;
                 if self.export_remaining == 0 {
-                    self.app.status = format!("Sequence exported to {}", self.export_dir.display());
+                    if self.export_is_flipbook {
+                        self.finish_flipbook_export();
+                    } else {
+                        self.app.status =
+                            format!("Sequence exported to {}", self.export_dir.display());
+                    }
+                } else if self.export_is_flipbook {
+                    self.app.status =
+                        format!("Exporting flipbook… {} frames left", self.export_remaining);
                 } else {
                     self.app.status = format!("Exporting… {} frames left", self.export_remaining);
                 }
             } else {
                 self.export_remaining = 0;
-                self.app.status = "Export failed (write error)".into();
+                self.flip_packer = None;
+                self.app.status = if self.export_is_flipbook {
+                    match &flip_ok {
+                        Some(Err(e)) => format!("Flipbook export failed: {e}"),
+                        _ => "Flipbook export failed (write error)".into(),
+                    }
+                } else {
+                    "Export failed (write error)".into()
+                };
             }
         }
         // The blocking readback stall must not leak into the next frame's dt.
         self.last_instant = Instant::now();
+    }
+
+    /// Finish a GUI flipbook export: write flipbook.png/.json via the
+    /// packer, then hand the sheet to the inspector preview (issue #21).
+    fn finish_flipbook_export(&mut self) {
+        let Some(packer) = self.flip_packer.take() else {
+            self.app.status = format!("Sequence exported to {}", self.export_dir.display());
+            return;
+        };
+        let meta = (
+            packer.cols,
+            packer.frame_w,
+            packer.frame_h,
+            packer.frames_total,
+            packer.fps,
+            packer.total_w(),
+            packer.total_h(),
+        );
+        let dir = self.export_dir.clone();
+        match packer.finish(&dir) {
+            Ok((path, sheet)) => {
+                self.app.flip_sheet = Some(crate::ui::FlipbookSheet {
+                    rgba: sheet,
+                    total_w: meta.5,
+                    cols: meta.0,
+                    frame_w: meta.1,
+                    frame_h: meta.2,
+                    frames: meta.3,
+                    fps: meta.4,
+                });
+                self.app.flip_frame = 0;
+                self.app.flip_playing = false;
+                self.app.flip_accum = 0.0;
+                self.app.flip_shown_frame = None;
+                self.app.status = format!("Flipbook exported: {}", path.display());
+            }
+            Err(e) => {
+                self.app.status = format!("Flipbook export failed: {e}");
+            }
+        }
     }
 
     /// Wheel/pinch zoom.  With "Zoom to mouse cursor" (Blender default in

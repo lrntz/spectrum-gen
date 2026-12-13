@@ -23,9 +23,21 @@ pub struct UiActions {
     pub step_once: bool,
     pub screenshot: bool,
     pub export_sequence: bool,
+    pub export_flipbook: bool,
     pub export_vdb: bool,
     pub frame_camera: bool,
     pub save_preset: Option<String>,
+}
+
+/// A finished flipbook sheet kept for the inspector preview (#21).
+pub struct FlipbookSheet {
+    pub rgba: Vec<u8>,
+    pub total_w: u32,
+    pub cols: u32,
+    pub frame_w: u32,
+    pub frame_h: u32,
+    pub frames: u32,
+    pub fps: f32,
 }
 
 pub struct PerfInfo {
@@ -86,7 +98,15 @@ pub struct AppState {
     pub want_step: bool,
     pub want_screenshot: bool,
     pub want_export: bool,
+    pub want_export_flipbook: bool,
     pub want_export_vdb: bool,
+    // Flipbook inspector state (issue #21)
+    pub flip_sheet: Option<FlipbookSheet>,
+    pub flip_frame: u32,
+    pub flip_playing: bool,
+    pub flip_accum: f32,
+    pub flip_texture: Option<egui::TextureHandle>,
+    pub flip_shown_frame: Option<u32>,
     pub want_frame_camera: bool,
     pub want_save: Option<String>,
     /// Blender-style wheel zoom keeps the cursor point under the cursor.
@@ -176,6 +196,13 @@ impl AppState {
             want_step: false,
             want_screenshot: false,
             want_export: false,
+            want_export_flipbook: false,
+            flip_sheet: None,
+            flip_frame: 0,
+            flip_playing: false,
+            flip_accum: 0.0,
+            flip_texture: None,
+            flip_shown_frame: None,
             want_export_vdb: false,
             want_frame_camera: false,
             want_save: None,
@@ -717,6 +744,12 @@ pub fn draw(
                         actions.export_sequence = true;
                     }
                     if ui
+                        .button(RichText::new("Render flipbook").size(13.0))
+                        .clicked()
+                    {
+                        actions.export_flipbook = true;
+                    }
+                    if ui
                         .button(RichText::new("Export OpenVDB (.vdb)").size(13.0))
                         .clicked()
                     {
@@ -771,6 +804,122 @@ pub fn draw(
                             .size(11.0)
                             .strong(),
                     );
+
+                    // Flipbook inspector-lite (issue #21): preview the
+                    // last GUI-exported sheet frame by frame.
+                    egui::CollapsingHeader::new(
+                        RichText::new("Flipbook preview").strong().color(TEXT_MAIN),
+                    )
+                    .default_open(true)
+                    .show(ui, |ui| {
+                        if state.flip_sheet.is_none() {
+                            ui.label(
+                                RichText::new(
+                                    "Export a flipbook (left panel) to preview it here.",
+                                )
+                                .color(TEXT_MUTED)
+                                .size(11.0),
+                            );
+                            return;
+                        }
+                        let (frames, fps, frame_w, frame_h, cols, total_w) = {
+                            let s = state.flip_sheet.as_ref().unwrap();
+                            (s.frames, s.fps, s.frame_w, s.frame_h, s.cols, s.total_w)
+                        };
+                        if frames == 0 {
+                            return;
+                        }
+                        if state.flip_frame >= frames {
+                            state.flip_frame = 0;
+                        }
+                        if state.flip_playing {
+                            let fps_eff = if fps.is_finite() && fps > 0.0 { fps } else { 60.0 };
+                            state.flip_accum += ui.input(|i| i.predicted_dt);
+                            let step = 1.0 / fps_eff;
+                            while state.flip_accum >= step {
+                                state.flip_accum -= step;
+                                state.flip_frame = (state.flip_frame + 1) % frames;
+                            }
+                        }
+                        ui.horizontal(|ui| {
+                            let label = if state.flip_playing { "Pause" } else { "Play" };
+                            if ui.button(label).clicked() {
+                                state.flip_playing = !state.flip_playing;
+                            }
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} / {} · {:.0} fps",
+                                    state.flip_frame + 1,
+                                    frames,
+                                    fps
+                                ))
+                                .color(TEXT_MUTED)
+                                .size(12.0),
+                            );
+                        });
+                        slider_u32(
+                            ui,
+                            "Frame",
+                            &mut state.flip_frame,
+                            (0, frames.saturating_sub(1)),
+                            "",
+                        );
+                        // Upload a downsampled tile only when the shown
+                        // frame changes (stored handle; fresh load_texture
+                        // per change frees the previous one on drop).
+                        if state.flip_shown_frame != Some(state.flip_frame)
+                            || state.flip_texture.is_none()
+                        {
+                            let mut crop: Vec<u8> = Vec::new();
+                            let cropped = {
+                                let s = state.flip_sheet.as_ref().unwrap();
+                                crate::flipbook_crop(
+                                    &s.rgba,
+                                    total_w,
+                                    frame_w,
+                                    frame_h,
+                                    cols,
+                                    state.flip_frame,
+                                    &mut crop,
+                                )
+                            };
+                            if cropped.is_ok() {
+                                // Downsample to <=512px for preview (also
+                                // stays safely under egui's texture limit).
+                                let scale = ((frame_w.max(frame_h) as f32) / 512.0)
+                                    .ceil()
+                                    .max(1.0) as u32;
+                                let tw = frame_w.div_ceil(scale);
+                                let th = frame_h.div_ceil(scale);
+                                let mut small = vec![0u8; tw as usize * th as usize * 4];
+                                for y in 0..th {
+                                    for x in 0..tw {
+                                        let sx = (x * scale).min(frame_w - 1) as usize;
+                                        let sy = (y * scale).min(frame_h - 1) as usize;
+                                        let si = (sy * frame_w as usize + sx) * 4;
+                                        let di = (y as usize * tw as usize + x as usize) * 4;
+                                        small[di..di + 4]
+                                            .copy_from_slice(&crop[si..si + 4]);
+                                    }
+                                }
+                                state.flip_texture = Some(ui.ctx().load_texture(
+                                    "flipbook_preview",
+                                    egui::ColorImage::from_rgba_unmultiplied(
+                                        [tw as usize, th as usize],
+                                        &small,
+                                    ),
+                                    egui::TextureOptions::LINEAR,
+                                ));
+                                state.flip_shown_frame = Some(state.flip_frame);
+                            }
+                        }
+                        if let Some(tex) = &state.flip_texture {
+                            ui.add(
+                                egui::Image::from_texture(tex)
+                                    .max_width(ui.available_width()),
+                            );
+                        }
+                    });
 
                     egui::CollapsingHeader::new(
                         RichText::new("Simulation").strong().color(TEXT_MAIN),
@@ -1586,6 +1735,7 @@ pub fn draw(
     state.want_step |= actions.step_once;
     state.want_screenshot |= actions.screenshot;
     state.want_export |= actions.export_sequence;
+    state.want_export_flipbook |= actions.export_flipbook;
     state.want_export_vdb |= actions.export_vdb;
     state.want_frame_camera |= actions.frame_camera;
     if actions.save_preset.is_some() {
