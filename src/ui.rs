@@ -30,6 +30,9 @@ pub struct PerfInfo {
     pub frame_ms: f32,
     pub sim_cpu_ms: f32,
     pub effective_steps: u32,
+    /// Render scale actually in effect (may be below the slider value
+    /// when auto-quality has traded pixels; issue #28).
+    pub effective_scale: f32,
     pub auto_quality_active: bool,
     pub gpu_name: String,
     pub grid_res: u32,
@@ -453,7 +456,10 @@ pub fn draw(
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let badge = if perf.auto_quality_active {
-                        format!("AUTO · {} steps", perf.effective_steps)
+                        format!(
+                            "AUTO · {} steps · ×{:.2}",
+                            perf.effective_steps, perf.effective_scale
+                        )
                     } else {
                         format!("{} steps", perf.effective_steps)
                     };
@@ -951,22 +957,37 @@ pub fn draw(
                                 "×",
                             );
                             {
+                                // Show the EFFECTIVE size (issue #28): when
+                                // auto-quality has traded scale, the slider
+                                // value would overstate the real render size.
                                 let ppp = ui.ctx().pixels_per_point();
-                                let ew = (state.viewport_rect.width() * ppp * state.params.resolution_scale) as u32;
-                                let eh = (state.viewport_rect.height() * ppp * state.params.resolution_scale) as u32;
+                                let ew = (state.viewport_rect.width() * ppp * perf.effective_scale) as u32;
+                                let eh = (state.viewport_rect.height() * ppp * perf.effective_scale) as u32;
+                                let reduced_note = if perf.auto_quality_active
+                                    && perf.effective_scale < state.params.resolution_scale - 0.01
+                                {
+                                    format!(
+                                        " (auto-quality reduced from {:.2}×)",
+                                        state.params.resolution_scale
+                                    )
+                                } else {
+                                    String::new()
+                                };
                                 if ew > 4096 || eh > 4096 {
                                     ui.label(
                                         RichText::new(format!(
-                                            "⚠ Rendering at ≈{ew}×{eh} px (>4096): high-end GPUs only, expect slow frames."
+                                            "⚠ Rendering at ≈{ew}×{eh} px (>4096){reduced_note}: high-end GPUs only, expect slow frames."
                                         ))
                                         .color(ACCENT)
                                         .size(11.0),
                                     );
                                 } else {
                                     ui.label(
-                                        RichText::new(format!("Rendering at ≈{ew}×{eh} px"))
-                                            .color(TEXT_MUTED)
-                                            .size(11.0),
+                                        RichText::new(format!(
+                                            "Rendering at ≈{ew}×{eh} px{reduced_note}"
+                                        ))
+                                        .color(TEXT_MUTED)
+                                        .size(11.0),
                                     );
                                 }
                             }
@@ -993,7 +1014,7 @@ pub fn draw(
                             );
                             ui.checkbox(
                                 &mut state.params.auto_quality,
-                                RichText::new("Auto quality (adaptive steps)")
+                                RichText::new("Auto quality (adaptive steps & scale)")
                                     .color(TEXT_MAIN)
                                     .size(12.5),
                             );

@@ -886,6 +886,25 @@ fn run_headless(cli: Cli) -> Result<(), String> {
     Ok(())
 }
 
+/// Adaptive render-scale floor in absolute pixels (issue #28): the
+/// auto-quality adaptor may shrink the offscreen target, but never
+/// below this size on any monitor. Previously a fixed 0.30 relative
+/// floor let a high-resolution (e.g. Retina) viewport decay to a
+/// ~960x540 render bilinearly upscaled — softer than a 1080p display
+/// that never triggered the adaptor at all.
+const MIN_VIEWPORT_W: f32 = 1280.0;
+const MIN_VIEWPORT_H: f32 = 720.0;
+
+/// Lowest render scale the adaptor may reach for a physical viewport
+/// of `vw`x`vh` px: the scale that yields MIN_VIEWPORT_W x
+/// MIN_VIEWPORT_H, clamped to [0.30, 1.0] (small windows keep
+/// steps-only adaption, as before v0.4.3).
+fn adaptive_scale_floor(vw: f32, vh: f32) -> f32 {
+    (MIN_VIEWPORT_W / vw.max(1.0))
+        .max(MIN_VIEWPORT_H / vh.max(1.0))
+        .clamp(0.30, 1.0)
+}
+
 // --------------------------------------------------------------- windowed ----
 
 struct Runtime {
@@ -1181,7 +1200,8 @@ impl Runtime {
         // under sustained load). The sliders are authoritative when they
         // (or a preset) change; the adaptor only nudges the effective
         // values between checks afterwards. Frozen during sequence
-        // export (steps captured at click).
+        // export (steps captured at click); the scale lever is floored
+        // at an absolute pixel size (see adaptive_scale_floor, #28).
         if self.export_remaining == 0 && self.app.params.raymarch_steps != self.last_slider_steps {
             self.last_slider_steps = self.app.params.raymarch_steps;
             self.effective_steps = self.app.params.raymarch_steps;
@@ -1192,13 +1212,22 @@ impl Runtime {
             self.effective_scale = self.last_slider_scale.clamp(0.25, 2.5);
         }
         self.adapt_timer += dt;
+        // Issue #28: bound the scale lever by absolute pixels (last
+        // frame's physical viewport), not a fixed relative floor, so
+        // the resting render size is the same on every monitor.
+        let vp_ppp = self.window.scale_factor() as f32;
+        let vp_rect = self.app.viewport_rect;
+        let scale_floor = adaptive_scale_floor(
+            (vp_rect.width() * vp_ppp).max(1.0),
+            (vp_rect.height() * vp_ppp).max(1.0),
+        );
         if self.export_remaining == 0 && self.app.params.auto_quality && self.adapt_timer > 0.5 {
             self.adapt_timer = 0.0;
             if self.frame_ms_ema > 20.0 {
                 if self.effective_steps > 48 {
                     self.effective_steps = ((self.effective_steps as f32 * 0.7) as u32).max(48);
-                } else if self.effective_scale > 0.30 {
-                    self.effective_scale = (self.effective_scale * 0.85).max(0.30);
+                } else if self.effective_scale > scale_floor {
+                    self.effective_scale = (self.effective_scale * 0.85).max(scale_floor);
                 }
             } else if self.frame_ms_ema < 17.5 {
                 if self.effective_steps < self.app.params.raymarch_steps {
@@ -1248,6 +1277,7 @@ impl Runtime {
             frame_ms: self.frame_ms_ema,
             sim_cpu_ms,
             effective_steps: self.effective_steps,
+            effective_scale: self.effective_scale,
             auto_quality_active: self.app.params.auto_quality
                 && (self.effective_steps < self.app.params.raymarch_steps
                     || self.effective_scale < self.last_slider_scale.clamp(0.25, 2.5)),
@@ -1286,6 +1316,11 @@ impl Runtime {
             let sdt = (1.0 / 60.0 * p.time_scale).clamp(0.0001, 0.066);
             self.engine.step(&p, sdt);
         }
+        if self.app.want_screenshot {
+            // Render the snapshot frame at the slider scale, not an
+            // adaptor-decayed one (issue #28; flag consumed after submit).
+            self.effective_scale = self.last_slider_scale.clamp(0.25, 2.5);
+        }
         if let Some(name) = self.app.want_save.take() {
             self.save_preset_json(&name);
         }
@@ -1297,6 +1332,10 @@ impl Runtime {
             // Freeze steps + camera so the sequence matches the viewport
             // frame the user saw when clicking Export.
             self.export_steps = self.effective_steps;
+            // Restore the slider scale for the export (issue #28):
+            // offline rendering has no fps to trade, so frames must not
+            // inherit whatever the adaptor had decayed to.
+            self.effective_scale = self.last_slider_scale.clamp(0.25, 2.5);
             self.camera.snap();
             self.app.playing = true;
             self.app.status = format!(
@@ -1708,6 +1747,18 @@ impl ApplicationHandler for App {
                     rt.offscreen = None;
                 }
             }
+            // Moving the window between differently-scaled monitors
+            // (issue #28, H4): reconfigure the surface at the new
+            // physical size and force offscreen recreation, like Resized.
+            WindowEvent::ScaleFactorChanged { .. } => {
+                let inner_size = rt.window.inner_size();
+                if inner_size.width > 0 && inner_size.height > 0 {
+                    rt.config.width = inner_size.width;
+                    rt.config.height = inner_size.height;
+                    rt.surface.configure(&rt.engine.device, &rt.config);
+                    rt.offscreen = None;
+                }
+            }
             WindowEvent::CloseRequested => {
                 event_loop.exit();
             }
@@ -1814,8 +1865,24 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::apply_set_overrides;
+    use super::{adaptive_scale_floor, apply_set_overrides};
     use crate::params::Params;
+
+    /// Issue #28: the adaptor's scale floor is an absolute pixel size,
+    /// identical on every monitor.
+    #[test]
+    fn adaptive_scale_floor_is_absolute_pixels() {
+        // Retina-class viewport: 1280/3200 = 0.40 resting floor.
+        assert!((adaptive_scale_floor(3200.0, 1800.0) - 0.40).abs() < 1e-6);
+        // 1080p: 1280/1920 = 2/3.
+        assert!((adaptive_scale_floor(1920.0, 1080.0) - 2.0 / 3.0).abs() < 1e-6);
+        // Small windows: steps-only adaption (floor clamped to 1.0).
+        assert!((adaptive_scale_floor(800.0, 500.0) - 1.0).abs() < 1e-6);
+        // Huge displays: never below the legacy 0.30 relative bound.
+        assert!((adaptive_scale_floor(7680.0, 4320.0) - 0.30).abs() < 1e-6);
+        // Zero/degenerate viewport must not divide by zero.
+        assert!((adaptive_scale_floor(0.0, 0.0) - 1.0).abs() < 1e-6);
+    }
 
     #[test]
     fn set_override_applies_seed() {
