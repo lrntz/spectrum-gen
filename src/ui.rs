@@ -5,7 +5,10 @@
 //! actions the window loop must perform (reset, screenshot, sequence
 //! export) are returned in `UiActions`.
 
-use crate::params::{DOMAIN_SIZE, EmitterShape, MAX_EMITTERS, Params, Preset, user_exports_dir};
+use crate::params::{
+    DOMAIN_SIZE, EmitterShape, ForceKind, MAX_EMITTERS, MAX_FORCES, Params, Preset,
+    user_exports_dir,
+};
 use egui::{Align, Color32, CornerRadius, Layout, RichText, ScrollArea, Slider, Vec2};
 
 pub const ACCENT: Color32 = Color32::from_rgb(0xFF, 0x7A, 0x29);
@@ -1161,6 +1164,91 @@ pub fn draw(
                         && i < state.params.emitters.len()
                     {
                         state.params.emitters.remove(i);
+                    }
+
+                    // Forces (issue #9; empty list = stock behaviour)
+                    let mut remove_force_idx: Option<usize> = None;
+                    egui::CollapsingHeader::new(
+                        RichText::new(format!("Forces ({})", state.params.forces.len()))
+                            .strong()
+                            .color(TEXT_MAIN),
+                    )
+                    .default_open(true)
+                    .show(ui, |ui| {
+                        for (i, f) in state.params.forces.iter_mut().enumerate() {
+                            ui.group(|ui| {
+                                ui.horizontal(|ui| {
+                                    ui.checkbox(
+                                        &mut f.enabled,
+                                        RichText::new(format!("Force {}", i + 1))
+                                            .strong()
+                                            .color(TEXT_MAIN)
+                                            .size(12.5),
+                                    );
+                                    ui.with_layout(
+                                        Layout::right_to_left(Align::Center),
+                                        |ui| {
+                                            if ui.small_button("Remove").clicked() {
+                                                remove_force_idx = Some(i);
+                                            }
+                                        },
+                                    );
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new("Type")
+                                            .color(TEXT_MAIN)
+                                            .size(12.5),
+                                    );
+                                    egui::ComboBox::from_id_salt(format!("force_type_{i}"))
+                                        .selected_text(f.kind.label())
+                                        .show_ui(ui, |ui| {
+                                            for k in ForceKind::ALL {
+                                                ui.selectable_value(&mut f.kind, k, k.label());
+                                            }
+                                        });
+                                });
+                                slider_f32(ui, "Position X", &mut f.position[0], (0.0, DOMAIN_SIZE), "");
+                                slider_f32(ui, "Position Y", &mut f.position[1], (0.0, DOMAIN_SIZE), "");
+                                slider_f32(ui, "Position Z", &mut f.position[2], (0.0, DOMAIN_SIZE), "");
+                                slider_f32(ui, "Radius", &mut f.radius, (0.05, 4.0), "");
+                                slider_f32(ui, "Strength", &mut f.strength, (-80.0, 80.0), "");
+                                ui.label(
+                                    RichText::new(
+                                        "Point: + repel / − attract (fights the pressure projection — bending a plume takes |60+|) · Vortex: + CCW about axis / − CW (typical 1–4)",
+                                    )
+                                    .color(TEXT_MUTED)
+                                    .size(11.0),
+                                );
+                                if f.kind == ForceKind::Vortex {
+                                    slider_f32(ui, "Axis X", &mut f.axis[0], (-1.0, 1.0), "");
+                                    slider_f32(ui, "Axis Y", &mut f.axis[1], (-1.0, 1.0), "");
+                                    slider_f32(ui, "Axis Z", &mut f.axis[2], (-1.0, 1.0), "");
+                                    slider_f32(
+                                        ui,
+                                        "Axial half-length",
+                                        &mut f.axial_half_len,
+                                        (0.0, 8.0),
+                                        "",
+                                    );
+                                }
+                            });
+                        }
+                        if ui.button("Add force").clicked()
+                            && state.params.forces.len() < MAX_FORCES
+                        {
+                            state.params.forces.push(crate::params::ForceObject::new(
+                                ForceKind::Point,
+                                [DOMAIN_SIZE * 0.5, 4.5, DOMAIN_SIZE * 0.5],
+                                1.5,
+                                -20.0,
+                            ));
+                        }
+                    });
+                    if let Some(i) = remove_force_idx
+                        && i < state.params.forces.len()
+                    {
+                        state.params.forces.remove(i);
                     }
                 });
         });

@@ -1,4 +1,5 @@
 // Buoyancy + curl-noise turbulence + wind + vorticity confinement + drag.
+// (Force objects live in gradient.wgsl — post-projection, issue #9.)
 // Reads velocity/scalars, writes updated velocity (ping-pong slot).
 
 @compute @workgroup_size(16, 4, 4)
@@ -10,6 +11,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let temp = clamp(scal.z, 0.0, 1.6);
     let h = cell();
     let dti = dt();
+    let wp = worldCenter(gid);
 
     var force = vec3<f32>(0.0);
     // Buoyancy: hot gas accelerates upwards.
@@ -21,7 +23,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     // Vector potential N = (noise.r, noise.g, noise.b);
     // curl(N) estimated with central differences in texture space.
     let turbScale = u.buoyDrag.w;
-    let q = worldCenter(gid) * (turbScale / domain())
+    let q = wp * (turbScale / domain())
         + vec3<f32>(-simTime() * u.turbWind.x * 0.30, -simTime() * u.turbWind.x * 0.70, 0.0);
     // Finite-difference step = 1.5 cells in q-space, so the stencil tracks
     // the grid (not the texture) as turbulence scale changes.
@@ -69,7 +71,6 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     // Soft walls: damp velocity near the domain sides and floor so the
     // plume does not smear along boundaries (ceiling stays open-ish).
-    let wp = worldCenter(gid);
     let wall = min(min(wp.x, domain() - wp.x), min(wp.z, domain() - wp.z));
     let wallK = smoothstep(0.0, h * 2.5, wall);
     vel.x *= mix(0.15, 1.0, wallK);

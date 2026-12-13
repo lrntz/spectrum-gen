@@ -8,7 +8,7 @@
 //!   pressure  x = pressure (Jacobi warm-start persists across steps)
 
 use crate::camera::CameraRig;
-use crate::params::{DOMAIN_SIZE, MAX_EMITTERS, Params};
+use crate::params::{DOMAIN_SIZE, MAX_EMITTERS, MAX_FORCES, Params};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::mpsc;
@@ -28,6 +28,9 @@ struct SimUniform {
     decay: [f32; 4],
     burn: [f32; 4],
     emitters: [[f32; 4]; MAX_EMITTERS * 4],
+    /// Force objects (issue #9), 3 vec4 rows each — see sim_common.wgsl.
+    /// Trailing append: existing offsets unchanged from v0.5.0.
+    forces: [[f32; 4]; MAX_FORCES * 3],
 }
 
 #[repr(C)]
@@ -74,6 +77,22 @@ fn effective_substeps(frame_dt: f32, want: u32) -> u32 {
     }
     let by_dt = (frame_dt / 0.05).ceil() as u32;
     want.max(by_dt).max(1)
+}
+
+/// Normalize a direction in f64 (returns `fallback` for degenerate /
+/// non-finite input). Host-side normalization keeps packed directions
+/// stable across backends (see the sun pack site below).
+fn normalize3_f64(v: [f32; 3], fallback: [f32; 3]) -> [f32; 3] {
+    let len2 = v[0] as f64 * v[0] as f64 + v[1] as f64 * v[1] as f64 + v[2] as f64 * v[2] as f64;
+    if !len2.is_finite() || len2 < 1e-12 {
+        return fallback;
+    }
+    let inv = 1.0 / len2.sqrt();
+    [
+        (v[0] as f64 * inv) as f32,
+        (v[1] as f64 * inv) as f32,
+        (v[2] as f64 * inv) as f32,
+    ]
 }
 
 fn make_buffer(device: &wgpu::Device, label: &str, size: u64) -> wgpu::Buffer {
@@ -727,6 +746,19 @@ impl Engine {
                 e.height,
             ];
         }
+        let mut forces = [[0.0; 4]; MAX_FORCES * 3];
+        for (i, f) in params.forces.iter().take(MAX_FORCES).enumerate() {
+            let b = i * 3;
+            forces[b] = [f.position[0], f.position[1], f.position[2], f.radius];
+            forces[b + 1] = [
+                f.strength,
+                f.kind.code(),
+                if f.enabled { 1.0 } else { 0.0 },
+                f.axial_half_len,
+            ];
+            let ax = normalize3_f64(f.axis, [0.0, 1.0, 0.0]);
+            forces[b + 2] = [ax[0], ax[1], ax[2], 0.0];
+        }
         SimUniform {
             grid_dt: [dt, self.sim_time, DOMAIN_SIZE / grid as f32, DOMAIN_SIZE],
             grid_dim: [grid, grid, grid, params.pressure_iters],
@@ -755,6 +787,7 @@ impl Engine {
                 0.0,
             ],
             emitters,
+            forces,
         }
     }
 
@@ -1799,6 +1832,15 @@ mod tests {
         // Degenerate inputs keep the requested count.
         assert_eq!(super::effective_substeps(0.0, 3), 3);
         assert_eq!(super::effective_substeps(-1.0, 0), 1);
+    }
+
+    /// The WGSL `SimU` struct must mirror this layout; `forces` was
+    /// appended trailing (issue #9) so v0.5.0 offsets stay put.
+    #[test]
+    fn sim_uniform_layout_matches_wgsl() {
+        assert_eq!(std::mem::size_of::<super::SimUniform>(), 736);
+        assert_eq!(std::mem::offset_of!(super::SimUniform, emitters), 96);
+        assert_eq!(std::mem::offset_of!(super::SimUniform, forces), 352);
     }
 
     /// The WGSL `RenderU` struct must mirror this layout field-for-field;

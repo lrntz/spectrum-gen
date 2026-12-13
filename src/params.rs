@@ -11,6 +11,102 @@ use serde::{Deserialize, Serialize};
 pub const DOMAIN_SIZE: f32 = 8.0;
 /// Maximum emitters the GPU shaders accept.
 pub const MAX_EMITTERS: usize = 4;
+/// Maximum force objects the GPU shaders accept (issue #9).
+pub const MAX_FORCES: usize = 8;
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_y_axis() -> [f32; 3] {
+    [0.0, 1.0, 0.0]
+}
+
+/// Force-object kind (issue #9), serialized lowercase like emitters'
+/// shapes. `Point` falls back for legacy/hand-edited JSON.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ForceKind {
+    #[default]
+    Point,
+    Vortex,
+}
+
+impl ForceKind {
+    pub const ALL: [ForceKind; 2] = [ForceKind::Point, ForceKind::Vortex];
+
+    /// Numeric code packed into the sim uniform (forces.wgsl).
+    pub fn code(self) -> f32 {
+        match self {
+            ForceKind::Point => 0.0,
+            ForceKind::Vortex => 1.0,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ForceKind::Point => "Point",
+            ForceKind::Vortex => "Vortex",
+        }
+    }
+}
+
+/// A localized force volume (issue #9), applied post-projection in
+/// `gradient.wgsl` (a pre-projection point field is mostly cancelled
+/// by the pressure solve — measured during development).
+/// Sign conventions: Point — strength > 0 repels from the centre,
+/// < 0 attracts; point forces fight the projection every substep, so
+/// bending a plume typically takes |strength| ≈ 60–120 (clamp ±150).
+/// Vortex — positive strength rotates in the `cross(perp, axis)`
+/// sense about `axis` (the emitter-swirl sense); ~1–4 is typical.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ForceObject {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(rename = "type", default)]
+    pub kind: ForceKind,
+    /// World-space centre the field is measured from.
+    pub position: [f32; 3],
+    /// Influence radius in world units (point falloff scale; vortex
+    /// radius where tangential acceleration peaks).
+    pub radius: f32,
+    /// Signed acceleration in world units/s².
+    pub strength: f32,
+    /// Vortex axis (raw vector, normalized at pack time; ignored by
+    /// point forces). Degenerate vectors fall back to +Y.
+    #[serde(default = "default_y_axis")]
+    pub axis: [f32; 3],
+    /// Vortex only: half-length of the column along `axis`
+    /// (0 = infinite column through the whole domain).
+    #[serde(default)]
+    pub axial_half_len: f32,
+}
+
+impl Default for ForceObject {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            kind: ForceKind::Point,
+            position: [DOMAIN_SIZE * 0.5, 4.5, DOMAIN_SIZE * 0.5],
+            radius: 1.5,
+            strength: 6.0,
+            axis: default_y_axis(),
+            axial_half_len: 0.0,
+        }
+    }
+}
+
+impl ForceObject {
+    pub fn new(kind: ForceKind, position: [f32; 3], radius: f32, strength: f32) -> Self {
+        Self {
+            kind,
+            position,
+            radius,
+            strength,
+            ..Self::default()
+        }
+    }
+}
 
 /// Emitter volume shape (issue #7). Serialized as a lowercase string
 /// so preset JSON stays hand-readable; `Disc` is the legacy squashed
@@ -244,6 +340,9 @@ pub struct Params {
     pub auto_quality: bool,
     // ---- emitters ----
     pub emitters: Vec<Emitter>,
+    // ---- force objects (issue #9; empty = stock behaviour) ----
+    #[serde(default)]
+    pub forces: Vec<ForceObject>,
 }
 
 fn v3(x: f32, y: f32, z: f32) -> [f32; 3] {
@@ -327,6 +426,7 @@ impl Default for Params {
             show_bounds: false,
             auto_quality: true,
             emitters: vec![Emitter::default()],
+            forces: Vec::new(),
         }
     }
 }
@@ -403,6 +503,21 @@ impl Params {
             e.smoke = e.smoke.clamp(0.0, 12.0);
             e.temp = e.temp.clamp(0.0, 2.0);
             e.swirl = e.swirl.clamp(0.0, 8.0);
+        }
+        self.forces.truncate(MAX_FORCES);
+        for f in &mut self.forces {
+            for p in &mut f.position {
+                *p = p.clamp(-1.0, DOMAIN_SIZE + 1.0);
+            }
+            f.radius = f.radius.clamp(0.05, 4.0);
+            f.strength = f.strength.clamp(-150.0, 150.0);
+            f.axial_half_len = f.axial_half_len.clamp(0.0, 8.0);
+            // Direction is scale-invariant: no component clamp, only a
+            // degenerate/non-finite axis resets (sun_direction pattern).
+            let ax_len2: f32 = f.axis.iter().map(|c| c * c).sum();
+            if !ax_len2.is_finite() || ax_len2 < 1e-12 {
+                f.axis = default_y_axis();
+            }
         }
     }
 
@@ -971,6 +1086,46 @@ mod tests {
         value.as_object_mut().unwrap().remove("loop_frames");
         let back = Params::from_json(&value.to_string()).expect("legacy JSON");
         assert_eq!(back.loop_frames, 0);
+    }
+
+    #[test]
+    fn old_preset_json_without_forces_loads() {
+        // Preset files saved before force objects existed load with an
+        // empty list (stock behaviour).
+        let text = Params::default().to_json();
+        let mut value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        value.as_object_mut().unwrap().remove("forces");
+        let back = Params::from_json(&value.to_string()).expect("legacy JSON");
+        assert!(back.forces.is_empty());
+    }
+
+    #[test]
+    fn forces_roundtrip_and_clamp() {
+        let mut p = Params::default();
+        p.forces.push(ForceObject::new(
+            ForceKind::Vortex,
+            [4.0, 2.5, 4.0],
+            1.5,
+            -10.0,
+        ));
+        p.forces[0].axis = [0.0, 0.0, 0.0];
+        p.forces[0].axial_half_len = 2.0;
+        p.clamp();
+        assert_eq!(
+            p.forces[0].axis,
+            [0.0, 1.0, 0.0],
+            "degenerate axis resets to +Y"
+        );
+        let back = Params::from_json(&p.to_json()).expect("roundtrip");
+        assert_eq!(back.forces.len(), 1);
+        assert_eq!(back.forces[0].kind, ForceKind::Vortex);
+        assert!((back.forces[0].strength + 10.0).abs() < 1e-6);
+        assert!((back.forces[0].axial_half_len - 2.0).abs() < 1e-6);
+        for _ in 0..20 {
+            p.forces.push(ForceObject::default());
+        }
+        p.clamp();
+        assert_eq!(p.forces.len(), MAX_FORCES);
     }
 
     #[test]

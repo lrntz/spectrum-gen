@@ -2053,6 +2053,18 @@ mod tests {
     }
 
     #[test]
+    fn set_override_applies_forces() {
+        let mut p = Params::default();
+        apply_set_overrides(
+            &mut p,
+            &["forces=[{\"type\":\"vortex\",\"enabled\":true,\"position\":[4,2.5,4],\"radius\":1.5,\"strength\":10,\"axis\":[0,1,0]}]".to_string()],
+        )
+        .expect("forces override");
+        assert_eq!(p.forces.len(), 1);
+        assert_eq!(p.forces[0].kind, crate::params::ForceKind::Vortex);
+    }
+
+    #[test]
     fn set_override_rejects_unknown_key() {
         let mut p = Params::default();
         assert!(apply_set_overrides(&mut p, &["bogus=1".to_string()]).is_err());

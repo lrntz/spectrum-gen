@@ -27,6 +27,10 @@ struct SimU {
     burn: vec4<f32>,
     // 4 emitters x 4 vec4 rows: [pos.xyz, radius] [fuel, smoke, temp, rate] [swirl, enabled, shape code, height] [spare]
     emitters: array<vec4<f32>, 16>,
+    // 8 force objects x 3 vec4 rows (issue #9):
+    //   [pos.xyz, radius] [strength, kind code, enabled, axial_half_len] [axis.xyz (normalized), spare]
+    // kind: 0 = point (strength>0 repel, <0 attract), 1 = vortex about axis.
+    forces: array<vec4<f32>, 24>,
 }
 
 @group(0) @binding(0) var<uniform> u: SimU;
