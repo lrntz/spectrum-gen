@@ -159,6 +159,9 @@ fn sim_shader(pass: &str) -> String {
             "divergence" => include_str!("shaders/divergence.wgsl"),
             "pressure" => include_str!("shaders/pressure.wgsl"),
             "gradient" => include_str!("shaders/gradient.wgsl"),
+            "object_forces" => include_str!("shaders/object_forces.wgsl"),
+            "collider_vel" => include_str!("shaders/collider_vel.wgsl"),
+            "collider_scal" => include_str!("shaders/collider_scal.wgsl"),
             "advect" => include_str!("shaders/advect.wgsl"),
             "sources" => include_str!("shaders/sources.wgsl"),
             "clear" => include_str!("shaders/clear.wgsl"),
@@ -178,6 +181,9 @@ pub struct Engine {
     pipe_divergence: wgpu::ComputePipeline,
     pipe_pressure: wgpu::ComputePipeline,
     pipe_gradient: wgpu::ComputePipeline,
+    pipe_object_forces: wgpu::ComputePipeline,
+    pipe_collider_vel: wgpu::ComputePipeline,
+    pipe_collider_scal: wgpu::ComputePipeline,
     pipe_advect_vel: wgpu::ComputePipeline,
     pipe_advect_scal: wgpu::ComputePipeline,
     pipe_sources: wgpu::ComputePipeline,
@@ -279,6 +285,9 @@ impl Engine {
         let pipe_divergence = make_compute("divergence", "divergence", "main");
         let pipe_pressure = make_compute("pressure", "pressure", "main");
         let pipe_gradient = make_compute("gradient", "gradient", "main");
+        let pipe_object_forces = make_compute("object forces", "object_forces", "main");
+        let pipe_collider_vel = make_compute("collider vel", "collider_vel", "main");
+        let pipe_collider_scal = make_compute("collider scal", "collider_scal", "main");
         let pipe_advect_vel = make_compute("advect vel", "advect", "advectVel");
         let pipe_advect_scal = make_compute("advect scalars", "advect", "advectScalars");
         let pipe_sources = make_compute("sources", "sources", "main");
@@ -378,6 +387,9 @@ impl Engine {
             pipe_divergence,
             pipe_pressure,
             pipe_gradient,
+            pipe_object_forces,
+            pipe_collider_vel,
+            pipe_collider_scal,
             pipe_advect_vel,
             pipe_advect_scal,
             pipe_sources,
@@ -861,6 +873,24 @@ impl Engine {
             }
             self.cur_vel = 1 - self.cur_vel;
 
+            // 1b) collider velocity enforcement (issue #10; own pass
+            // so stock shaders stay bit-identical — identity copy
+            // when no collider is enabled)
+            {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("collider vel"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(&self.pipe_collider_vel);
+                pass.set_bind_group(
+                    0,
+                    self.bg(self.cur_vel, self.cur_scal, self.cur_press, false),
+                    &[],
+                );
+                pass.dispatch_workgroups(gx, gy, gz);
+            }
+            self.cur_vel = 1 - self.cur_vel;
+
             // 2) divergence of the new velocity
             {
                 let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -906,6 +936,24 @@ impl Engine {
             }
             self.cur_vel = 1 - self.cur_vel;
 
+            // 4b) force objects post-projection (issue #9): own pass so
+            // the stock gradient/forces shaders stay bit-identical;
+            // identity copy when no forces are configured.
+            {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("object forces"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(&self.pipe_object_forces);
+                pass.set_bind_group(
+                    0,
+                    self.bg(self.cur_vel, self.cur_scal, self.cur_press, false),
+                    &[],
+                );
+                pass.dispatch_workgroups(gx, gy, gz);
+            }
+            self.cur_vel = 1 - self.cur_vel;
+
             // 5) advect velocity by itself
             {
                 let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -922,6 +970,23 @@ impl Engine {
             }
             self.cur_vel = 1 - self.cur_vel;
 
+            // 5b) collider velocity re-enforcement after advection
+            // (backtraced samples can pull velocity out of solids)
+            {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("collider vel 2"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(&self.pipe_collider_vel);
+                pass.set_bind_group(
+                    0,
+                    self.bg(self.cur_vel, self.cur_scal, self.cur_press, false),
+                    &[],
+                );
+                pass.dispatch_workgroups(gx, gy, gz);
+            }
+            self.cur_vel = 1 - self.cur_vel;
+
             // 6) advect scalars with the new velocity (velIn = cur_vel)
             {
                 let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -929,6 +994,22 @@ impl Engine {
                     timestamp_writes: None,
                 });
                 pass.set_pipeline(&self.pipe_advect_scal);
+                pass.set_bind_group(
+                    0,
+                    self.bg(self.cur_vel, self.cur_scal, self.cur_press, false),
+                    &[],
+                );
+                pass.dispatch_workgroups(gx, gy, gz);
+            }
+            self.cur_scal = 1 - self.cur_scal;
+
+            // 6b) collider scalar kill (solids hold no smoke/fuel/temp)
+            {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("collider scal"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(&self.pipe_collider_scal);
                 pass.set_bind_group(
                     0,
                     self.bg(self.cur_vel, self.cur_scal, self.cur_press, false),

@@ -1,5 +1,5 @@
 // Buoyancy + curl-noise turbulence + wind + vorticity confinement + drag.
-// (Force objects live in gradient.wgsl — post-projection, issue #9.)
+// (Force objects live in object_forces.wgsl — post-projection, issue #9.)
 // Reads velocity/scalars, writes updated velocity (ping-pong slot).
 
 @compute @workgroup_size(16, 4, 4)
@@ -11,7 +11,6 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let temp = clamp(scal.z, 0.0, 1.6);
     let h = cell();
     let dti = dt();
-    let wp = worldCenter(gid);
 
     var force = vec3<f32>(0.0);
     // Buoyancy: hot gas accelerates upwards.
@@ -23,7 +22,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     // Vector potential N = (noise.r, noise.g, noise.b);
     // curl(N) estimated with central differences in texture space.
     let turbScale = u.buoyDrag.w;
-    let q = wp * (turbScale / domain())
+    let q = worldCenter(gid) * (turbScale / domain())
         + vec3<f32>(-simTime() * u.turbWind.x * 0.30, -simTime() * u.turbWind.x * 0.70, 0.0);
     // Finite-difference step = 1.5 cells in q-space, so the stencil tracks
     // the grid (not the texture) as turbulence scale changes.
@@ -71,6 +70,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     // Soft walls: damp velocity near the domain sides and floor so the
     // plume does not smear along boundaries (ceiling stays open-ish).
+    let wp = worldCenter(gid);
     let wall = min(min(wp.x, domain() - wp.x), min(wp.z, domain() - wp.z));
     let wallK = smoothstep(0.0, h * 2.5, wall);
     vel.x *= mix(0.15, 1.0, wallK);
@@ -79,11 +79,6 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     vel.y *= mix(0.05, 1.0, floorK);
     let ceilK = smoothstep(domain(), domain() - h * 4.0, wp.y);
     vel *= mix(0.35, 1.0, ceilK);
-
-    // Colliders (issue #10): last word in this pass; re-applied after
-    // advection (advect.wgsl) because projection/advection can leak
-    // velocity back into solids between here and the next substep.
-    vel = applyColliders(wp, vel);
 
     // Hard limiter: keeps any residual instability from propagating.
     vel = clamp(vel, vec3<f32>(-25.0), vec3<f32>(25.0));

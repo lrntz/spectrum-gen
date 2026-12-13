@@ -10,11 +10,7 @@ fn advectVel(@builtin(global_invocation_id) gid: vec3<u32>) {
     let velC = loadVel(gid).xyz;
     let back = wp - velC * dt();
     let v = sampleVel(back).xyz;
-    // Colliders (issue #10): the backtraced sample can pull velocity
-    // from inside a solid; re-apply enforcement on the output (this
-    // is the last velocity write before sources injects).
-    let v2 = applyColliders(wp, v);
-    textureStore(velOut, gid, vec4<f32>(v2, 0.0));
+    textureStore(velOut, gid, vec4<f32>(v, 0.0));
 }
 
 @compute @workgroup_size(16, 4, 4)
@@ -48,13 +44,5 @@ fn advectScalars(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     smoke = max(smoke, 0.0);
     temp = clamp(temp, 0.0, 2.0);
-    // Colliders (issue #10): solids hold no scalars — without this a
-    // toggled-on collider would render as a frozen ghost volume (only
-    // ~0.13/s dissipation) and emitter overlap would refill it.
-    if (insideCollider(wp)) {
-        smoke = 0.0;
-        fuel = 0.0;
-        temp = 0.0;
-    }
     textureStore(scalOut, gid, vec4<f32>(smoke, fuel, temp, 0.0));
 }
