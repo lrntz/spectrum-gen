@@ -80,6 +80,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let ceilK = smoothstep(domain(), domain() - h * 4.0, wp.y);
     vel *= mix(0.35, 1.0, ceilK);
 
+    // Colliders (issue #10): last word in this pass; re-applied after
+    // advection (advect.wgsl) because projection/advection can leak
+    // velocity back into solids between here and the next substep.
+    vel = applyColliders(wp, vel);
+
     // Hard limiter: keeps any residual instability from propagating.
     vel = clamp(vel, vec3<f32>(-25.0), vec3<f32>(25.0));
 

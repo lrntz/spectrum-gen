@@ -2065,6 +2065,18 @@ mod tests {
     }
 
     #[test]
+    fn set_override_applies_colliders() {
+        let mut p = Params::default();
+        apply_set_overrides(
+            &mut p,
+            &["colliders=[{\"type\":\"sphere\",\"enabled\":true,\"position\":[4,3.2,4],\"radius\":1.15,\"friction\":0.5}]".to_string()],
+        )
+        .expect("colliders override");
+        assert_eq!(p.colliders.len(), 1);
+        assert_eq!(p.colliders[0].kind, crate::params::ColliderKind::Sphere);
+    }
+
+    #[test]
     fn set_override_rejects_unknown_key() {
         let mut p = Params::default();
         assert!(apply_set_overrides(&mut p, &["bogus=1".to_string()]).is_err());

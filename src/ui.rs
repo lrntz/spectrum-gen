@@ -6,8 +6,8 @@
 //! export) are returned in `UiActions`.
 
 use crate::params::{
-    DOMAIN_SIZE, EmitterShape, ForceKind, MAX_EMITTERS, MAX_FORCES, Params, Preset,
-    user_exports_dir,
+    ColliderKind, DOMAIN_SIZE, EmitterShape, ForceKind, MAX_COLLIDERS, MAX_EMITTERS, MAX_FORCES,
+    Params, Preset, user_exports_dir,
 };
 use egui::{Align, Color32, CornerRadius, Layout, RichText, ScrollArea, Slider, Vec2};
 
@@ -1249,6 +1249,88 @@ pub fn draw(
                         && i < state.params.forces.len()
                     {
                         state.params.forces.remove(i);
+                    }
+
+                    // Colliders (issue #10; empty list = stock behaviour)
+                    let mut remove_collider_idx: Option<usize> = None;
+                    egui::CollapsingHeader::new(
+                        RichText::new(format!("Colliders ({})", state.params.colliders.len()))
+                            .strong()
+                            .color(TEXT_MAIN),
+                    )
+                    .default_open(true)
+                    .show(ui, |ui| {
+                        for (i, c) in state.params.colliders.iter_mut().enumerate() {
+                            ui.group(|ui| {
+                                ui.horizontal(|ui| {
+                                    ui.checkbox(
+                                        &mut c.enabled,
+                                        RichText::new(format!("Collider {}", i + 1))
+                                            .strong()
+                                            .color(TEXT_MAIN)
+                                            .size(12.5),
+                                    );
+                                    ui.with_layout(
+                                        Layout::right_to_left(Align::Center),
+                                        |ui| {
+                                            if ui.small_button("Remove").clicked() {
+                                                remove_collider_idx = Some(i);
+                                            }
+                                        },
+                                    );
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new("Type")
+                                            .color(TEXT_MAIN)
+                                            .size(12.5),
+                                    );
+                                    egui::ComboBox::from_id_salt(format!("collider_type_{i}"))
+                                        .selected_text(c.kind.label())
+                                        .show_ui(ui, |ui| {
+                                            for k in ColliderKind::ALL {
+                                                ui.selectable_value(&mut c.kind, k, k.label());
+                                            }
+                                        });
+                                });
+                                slider_f32(ui, "Position X", &mut c.position[0], (-2.0, 10.0), "");
+                                slider_f32(ui, "Position Y", &mut c.position[1], (-2.0, 10.0), "");
+                                slider_f32(ui, "Position Z", &mut c.position[2], (-2.0, 10.0), "");
+                                match c.kind {
+                                    ColliderKind::Sphere => {
+                                        slider_f32(ui, "Radius", &mut c.radius, (0.05, 4.0), "");
+                                    }
+                                    ColliderKind::Box => {
+                                        slider_f32(ui, "Size X", &mut c.size[0], (0.1, 8.0), "");
+                                        slider_f32(ui, "Size Y", &mut c.size[1], (0.1, 8.0), "");
+                                        slider_f32(ui, "Size Z", &mut c.size[2], (0.1, 8.0), "");
+                                    }
+                                    ColliderKind::Plane => {
+                                        slider_f32(ui, "Normal X", &mut c.normal[0], (-1.0, 1.0), "");
+                                        slider_f32(ui, "Normal Y", &mut c.normal[1], (-1.0, 1.0), "");
+                                        slider_f32(ui, "Normal Z", &mut c.normal[2], (-1.0, 1.0), "");
+                                        ui.label(
+                                            RichText::new(
+                                                "Solid is behind the normal (opposite side)",
+                                            )
+                                            .color(TEXT_MUTED)
+                                            .size(11.0),
+                                        );
+                                    }
+                                }
+                                slider_f32(ui, "Friction", &mut c.friction, (0.0, 1.0), "");
+                            });
+                        }
+                        if ui.button("Add collider").clicked()
+                            && state.params.colliders.len() < MAX_COLLIDERS
+                        {
+                            state.params.colliders.push(crate::params::Collider::default());
+                        }
+                    });
+                    if let Some(i) = remove_collider_idx
+                        && i < state.params.colliders.len()
+                    {
+                        state.params.colliders.remove(i);
                     }
                 });
         });

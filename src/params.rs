@@ -13,6 +13,96 @@ pub const DOMAIN_SIZE: f32 = 8.0;
 pub const MAX_EMITTERS: usize = 4;
 /// Maximum force objects the GPU shaders accept (issue #9).
 pub const MAX_FORCES: usize = 8;
+/// Maximum analytic colliders the GPU shaders accept (issue #10).
+pub const MAX_COLLIDERS: usize = 4;
+
+fn default_collider_radius() -> f32 {
+    1.0
+}
+
+fn default_collider_size() -> [f32; 3] {
+    [2.0, 2.0, 2.0]
+}
+
+fn default_friction() -> f32 {
+    0.5
+}
+
+/// Collider kind (issue #10), serialized lowercase like the other
+/// enums. `Sphere` is the default for hand-edited/legacy JSON.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ColliderKind {
+    #[default]
+    Sphere,
+    Box,
+    Plane,
+}
+
+impl ColliderKind {
+    pub const ALL: [ColliderKind; 3] =
+        [ColliderKind::Sphere, ColliderKind::Box, ColliderKind::Plane];
+
+    /// Numeric code packed into the sim uniform (sim_common.wgsl).
+    pub fn code(self) -> f32 {
+        match self {
+            ColliderKind::Sphere => 0.0,
+            ColliderKind::Box => 1.0,
+            ColliderKind::Plane => 2.0,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ColliderKind::Sphere => "Sphere",
+            ColliderKind::Box => "Box",
+            ColliderKind::Plane => "Plane",
+        }
+    }
+}
+
+/// An analytic solid the flow cannot penetrate (issue #10), enforced
+/// as an SDF in the forces and advect passes; scalars inside are
+/// killed each substep. `Plane` is an infinite half-space: the solid
+/// is the side opposite `normal` (a ceiling at y=6 needs normal
+/// [0,-1,0]). Shape-conditional fields are ignored by other kinds
+/// (like `Emitter.height`).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Collider {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(rename = "type", default)]
+    pub kind: ColliderKind,
+    /// World-space centre (plane: a point on the plane).
+    pub position: [f32; 3],
+    /// Sphere only: radius in world units.
+    #[serde(default = "default_collider_radius")]
+    pub radius: f32,
+    /// Box only: FULL extents in world units (packed halved).
+    #[serde(default = "default_collider_size")]
+    pub size: [f32; 3],
+    /// Plane only: outward normal (raw, normalized at pack time).
+    #[serde(default = "default_y_axis")]
+    pub normal: [f32; 3],
+    /// Tangential damping at the surface: 0 = slippery (only the
+    /// into-solid velocity component is removed), 1 = sticky.
+    #[serde(default = "default_friction")]
+    pub friction: f32,
+}
+
+impl Default for Collider {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            kind: ColliderKind::Sphere,
+            position: [DOMAIN_SIZE * 0.5, 4.0, DOMAIN_SIZE * 0.5],
+            radius: default_collider_radius(),
+            size: default_collider_size(),
+            normal: default_y_axis(),
+            friction: default_friction(),
+        }
+    }
+}
 
 fn default_true() -> bool {
     true
@@ -343,6 +433,9 @@ pub struct Params {
     // ---- force objects (issue #9; empty = stock behaviour) ----
     #[serde(default)]
     pub forces: Vec<ForceObject>,
+    // ---- colliders (issue #10; empty = stock behaviour) ----
+    #[serde(default)]
+    pub colliders: Vec<Collider>,
 }
 
 fn v3(x: f32, y: f32, z: f32) -> [f32; 3] {
@@ -427,6 +520,7 @@ impl Default for Params {
             auto_quality: true,
             emitters: vec![Emitter::default()],
             forces: Vec::new(),
+            colliders: Vec::new(),
         }
     }
 }
@@ -517,6 +611,21 @@ impl Params {
             let ax_len2: f32 = f.axis.iter().map(|c| c * c).sum();
             if !ax_len2.is_finite() || ax_len2 < 1e-12 {
                 f.axis = default_y_axis();
+            }
+        }
+        self.colliders.truncate(MAX_COLLIDERS);
+        for c in &mut self.colliders {
+            for p in &mut c.position {
+                *p = p.clamp(-2.0, DOMAIN_SIZE + 2.0);
+            }
+            c.radius = c.radius.clamp(0.05, 4.0);
+            for s in &mut c.size {
+                *s = s.clamp(0.1, 8.0);
+            }
+            c.friction = c.friction.clamp(0.0, 1.0);
+            let n_len2: f32 = c.normal.iter().map(|v| v * v).sum();
+            if !n_len2.is_finite() || n_len2 < 1e-12 {
+                c.normal = default_y_axis();
             }
         }
     }
@@ -1126,6 +1235,45 @@ mod tests {
         }
         p.clamp();
         assert_eq!(p.forces.len(), MAX_FORCES);
+    }
+
+    #[test]
+    fn old_preset_json_without_colliders_loads() {
+        let text = Params::default().to_json();
+        let mut value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        value.as_object_mut().unwrap().remove("colliders");
+        let back = Params::from_json(&value.to_string()).expect("legacy JSON");
+        assert!(back.colliders.is_empty());
+    }
+
+    #[test]
+    fn colliders_roundtrip_and_clamp() {
+        let mut p = Params::default();
+        let mut sphere = Collider::default();
+        sphere.kind = ColliderKind::Sphere;
+        sphere.radius = 1.15;
+        sphere.friction = 0.25;
+        let mut plane = Collider::default();
+        plane.kind = ColliderKind::Plane;
+        plane.position = [4.0, 6.0, 4.0];
+        plane.normal = [0.0, -1.0, 0.0];
+        p.colliders = vec![sphere, plane];
+        let back = Params::from_json(&p.to_json()).expect("roundtrip");
+        assert_eq!(back.colliders.len(), 2);
+        assert_eq!(back.colliders[0].kind, ColliderKind::Sphere);
+        assert!((back.colliders[0].radius - 1.15).abs() < 1e-6);
+        assert_eq!(back.colliders[1].kind, ColliderKind::Plane);
+        assert_eq!(back.colliders[1].normal, [0.0, -1.0, 0.0]);
+        // Degenerate normal resets; caps enforced.
+        p.colliders[1].normal = [0.0, 0.0, 0.0];
+        p.colliders[0].radius = 99.0;
+        for _ in 0..20 {
+            p.colliders.push(Collider::default());
+        }
+        p.clamp();
+        assert_eq!(p.colliders.len(), MAX_COLLIDERS);
+        assert_eq!(p.colliders[1].normal, [0.0, 1.0, 0.0]);
+        assert!(p.colliders[0].radius <= 4.0);
     }
 
     #[test]

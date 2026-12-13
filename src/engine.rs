@@ -8,7 +8,7 @@
 //!   pressure  x = pressure (Jacobi warm-start persists across steps)
 
 use crate::camera::CameraRig;
-use crate::params::{DOMAIN_SIZE, MAX_EMITTERS, MAX_FORCES, Params};
+use crate::params::{DOMAIN_SIZE, MAX_COLLIDERS, MAX_EMITTERS, MAX_FORCES, Params};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::mpsc;
@@ -31,6 +31,9 @@ struct SimUniform {
     /// Force objects (issue #9), 3 vec4 rows each — see sim_common.wgsl.
     /// Trailing append: existing offsets unchanged from v0.5.0.
     forces: [[f32; 4]; MAX_FORCES * 3],
+    /// Analytic colliders (issue #10), 3 vec4 rows each — trailing
+    /// append after `forces` (layout test pins offsets).
+    colliders: [[f32; 4]; MAX_COLLIDERS * 3],
 }
 
 #[repr(C)]
@@ -759,6 +762,26 @@ impl Engine {
             let ax = normalize3_f64(f.axis, [0.0, 1.0, 0.0]);
             forces[b + 2] = [ax[0], ax[1], ax[2], 0.0];
         }
+        let mut colliders = [[0.0; 4]; MAX_COLLIDERS * 3];
+        for (i, c) in params.colliders.iter().take(MAX_COLLIDERS).enumerate() {
+            let b = i * 3;
+            colliders[b] = [c.position[0], c.position[1], c.position[2], c.kind.code()];
+            // Row +1: [sphere radius | box size.x, box size.y, box size.z, enabled]
+            // (sphere/plane ignore the size slots; plane reads none of them).
+            let row1_x = if c.kind == crate::params::ColliderKind::Box {
+                c.size[0]
+            } else {
+                c.radius
+            };
+            colliders[b + 1] = [
+                row1_x,
+                c.size[1],
+                c.size[2],
+                if c.enabled { 1.0 } else { 0.0 },
+            ];
+            let n = normalize3_f64(c.normal, [0.0, 1.0, 0.0]);
+            colliders[b + 2] = [n[0], n[1], n[2], c.friction];
+        }
         SimUniform {
             grid_dt: [dt, self.sim_time, DOMAIN_SIZE / grid as f32, DOMAIN_SIZE],
             grid_dim: [grid, grid, grid, params.pressure_iters],
@@ -788,6 +811,7 @@ impl Engine {
             ],
             emitters,
             forces,
+            colliders,
         }
     }
 
@@ -1838,9 +1862,10 @@ mod tests {
     /// appended trailing (issue #9) so v0.5.0 offsets stay put.
     #[test]
     fn sim_uniform_layout_matches_wgsl() {
-        assert_eq!(std::mem::size_of::<super::SimUniform>(), 736);
+        assert_eq!(std::mem::size_of::<super::SimUniform>(), 928);
         assert_eq!(std::mem::offset_of!(super::SimUniform, emitters), 96);
         assert_eq!(std::mem::offset_of!(super::SimUniform, forces), 352);
+        assert_eq!(std::mem::offset_of!(super::SimUniform, colliders), 736);
     }
 
     /// The WGSL `RenderU` struct must mirror this layout field-for-field;
