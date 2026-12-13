@@ -5,6 +5,69 @@ Newest first. Each entry: what changed, why, and how it was verified.
 
 ---
 
+## 2026-12-13 — v0.7.0 (on main, release pending owner review): preset library, camera files, GUI flipbook + inspector
+
+Group from #26, #19 (Phase 2), #21 (all previously scoped; anchors
+re-verified at v0.6.0 by sub-agents). Two INTENTIONAL default-render
+changes this release, both quantified below; everything else is
+byte-identical to v0.6.0.
+
+- **#26 preset library Phase 1**: `Preset.tags`/`category`
+  (serde-defaulted, always-emitted per repo style); built-ins assigned
+  Fire/Gas/Smoke taxonomy + tags; pure `filter_preset_indices`
+  (multi-token AND over name/description/category/tags) +
+  `category_label`; UI search field + category chips + filtered rows
+  (original indices preserved) + active-preset meta line.
+  `--dump-preset all` materializes all 8 built-ins to `presets/*.json`
+  (drift-guard test: shipped files must equal builtins). Bug fixes:
+  `--preset <file.json>` now parses full Preset objects (shipped files
+  previously fell back to defaults silently), `load_user_presets`
+  full-Preset path now clamps + normalizes tags (was unclamped),
+  `--dump-preset` clones whole presets (no metadata drop) and `all`
+  no longer silently writes Campfire. **Intentional change**: shipped
+  `Campfire.json` was stale (background [0.05,0.07,0.11] vs builtin
+  [0.02,0.03,0.05] since v0.2.1); materialization refreshes it —
+  repo-root Campfire background darkens, sim field stats verified
+  identical. Thumbnails deferred to Phase 2 (recorded plan in issue).
+- **#19 Phase 2 camera files**: `CameraFile` JSON (versioned; Option
+  spherical fields so partial files override only what they specify;
+  `eye` alias wins over spherical with target as pivot; fov/ortho).
+  Canonical spherical export from the rig's CURRENT pose. `clamp_goal`
+  extracted from `update()`; eye-inverse + yaw-wrap helpers.
+  Headless `--camera` hard-fails on missing/corrupt files (silent
+  fallback would render the wrong shot); precedence explicit
+  --azimuth/--elevation/--distance > file > Camera::default, FOV
+  layers --fov > file > preset/`--set`. Cli camera fields refactored
+  to Option (deletes duplicated truncated-degree defaults). GUI
+  import/export in Render section (path field, direct IO in draw;
+  import wraps yaw to the short glide + clamps FOV). **Intentional
+  change**: headless default framing now uses exact
+  `Camera::default` radians (0.7/0.32) instead of truncated
+  40.107°/18.335° — measured max 1 LSB on 1.3% of pixels, sim stats
+  identical; a legacy-values camera file reproduces the old framing
+  bit-for-bit (hash gate). Backplate (Phase 3) deferred.
+- **#21 flipbook**: `FlipbookPacker` extracted from headless
+  (incremental, validated pushes, padded-size cap with checked math;
+  headless sheet+meta proven byte-identical vs v0.6.0 under controlled
+  comparison — Torch builtin + legacy camera framing from a neutral
+  CWD). GUI "Render flipbook" shares the sequence-export flow
+  (fps/preset frozen at click; packer lazily created on first
+  readback from authoritative offscreen dims; mid-export resize
+  aborts cleanly, never panics; sheet always PNG). Inspector-lite at
+  top of the inspector: downsampled (≤512px) tile-crop preview via
+  stored TextureHandle (re-upload only on frame change), play/pause
+  at frozen fps + scrub slider; sheet transfers in-memory at finish
+  (no file-load inspector by design).
+- **Verified**: `cargo test` 56/56, fmt/clippy clean, release build;
+  7/8 preset hashes identical to v0.6.0 under legacy framing
+  (Campfire differs only by the documented background refresh);
+  per-feature gates (filter/merge/clamp/drift tests, camera
+  precedence + error tests, packer unit tests + sheet-hash gate);
+  GUI screenshot smoke (search/chips, flipbook preview section,
+  Render flipbook button; GUI export click-flow follows the proven
+  sequence plumbing — packer itself is unit- and headless-gated).
+  Version bumped to 0.7.0; tag withheld pending owner review.
+
 ## 2026-12-13 — v0.6.0 (on main, release pending owner review): scene FPS + repeat loop, TGA export, force objects, colliders
 
 Selected group from open issues #11, #17, #9, #10 (all Phase-1 scoped;
