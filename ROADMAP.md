@@ -203,7 +203,7 @@ verified (command/output/perf). `[ ]` = planned, `[~]` = in progress.
 - [ ] Domain-box + solid-debug view toggles; jitter/early-exit anti-banding
 - Exit: fire looks like fire (not a gray box) with live param tweaks.
 
-### M3 - Presets, emitters, playback [partial: 8 presets, disc emitters, transport done; loop mode + more shapes pending]
+### M3 - Presets, emitters, playback [partial: 8 presets, emitter shapes (v0.5.0), transport done; loop mode pending]
 
 - [ ] ≥3 shipped presets (torch/campfire, smoke plume, explosion puff)
       as JSON; preset picker in UI; "save my preset" writes JSON

@@ -23,7 +23,8 @@ changes the result instantly, with no baking.
   Chimney Smoke, Volcano Vent, Gas Flare, Twin Jets. Save your own as
   JSON in `presets/` (loaded automatically at startup).
 - **Up to 4 emitters** with independent position, radius, fuel / smoke /
-  temperature rates and swirl.
+  temperature rates, swirl and shape (disc, sphere, box, cylinder or
+  capsule, with height for the last three).
 - **Export** — PNG snapshots and PNG image sequences from the UI, or
   fully scripted headless renders from the CLI (great for pipelines/CI).
 - **OpenVDB export** — `.vdb` with density (smoke + flame), smoke,
@@ -39,8 +40,13 @@ changes the result instantly, with no baking.
 - **Blender-style navigation** — middle-drag orbit, Shift+middle pan,
   Ctrl+middle dolly, wheel zoom, numpad views, orthographic toggle,
   and a draggable view gizmo with 90° angle snapping.
-- **Performance** — adaptive quality (raymarch steps trade against
-  frame-rate), resolution scaling, grid resolutions 48³–128³.
+- **Performance** — adaptive quality (raymarch steps and render scale
+  trade against frame-rate, floored at a 1280×720 effective render so
+  quality is consistent across monitors), resolution scaling, grid
+  resolutions 48³–128³.
+- **Authoring primitives in Params** — camera FOV, sun direction and
+  noise seed are first-class preset fields (GUI + `--fov` / `--seed` /
+  `--set` parity); defaults reproduce earlier releases bit-for-bit.
 - **Cross-platform** — one `wgpu` backend reaches Vulkan/Metal/DX12:
   Windows, macOS (incl. Apple Silicon) and Linux on NVIDIA, AMD and
   Intel GPUs.

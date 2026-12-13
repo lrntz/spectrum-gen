@@ -5,6 +5,80 @@ Newest first. Each entry: what changed, why, and how it was verified.
 
 ---
 
+## 2026-12-13 — v0.5.0 (on main, release pending owner review): emitter shapes, FOV/sun/seed Params, adaptive-scale fix
+
+Selected small group from open issues #7, #13, #15, #19, #28 (all
+Phase-1 scoped). Every change is gated on default renders staying
+byte-identical to v0.4.3 (snapshot SHA256 at warmup 300, 640×360,
+same machine/GPU).
+
+- **#28 volumetrics resolution vs screen**: root cause was v0.4.3
+  adaptive quality — frame cost scales with physical pixels, so
+  high-resolution displays decayed furthest (steps→48, then render
+  scale→0.30 floor, bilinearly upscaled) while 1080p displays never
+  triggered it; the UI estimate still reported slider numbers and
+  GUI exports inherited the decayed size. The sim grid and marcher
+  are world-space with no window/DPI term (verified in code; headless
+  output was always screen-independent). Fix: `adaptive_scale_floor`
+  bounds the scale lever at an absolute 1280×720 offscreen minimum
+  (unit-tested: Retina 3200×1800→0.40, 1080p→0.667, small→1.0);
+  `PerfInfo.effective_scale` now feeds the AUTO badge and the
+  Render-panel size estimate (with an "auto-quality reduced" note);
+  GUI snapshot/sequence captures restore the slider scale;
+  `ScaleFactorChanged` reconfigures surface+offscreen like `Resized`.
+- **#19 Phase 1 FOV**: `Params.camera_fov_deg` (full vertical angle,
+  default 50° = the former fixed 25° half-angle, bit-exact via
+  `50*0.5==25`), `--fov` flag (wins over preset/`--set`), Render
+  slider. The second hard-coded `tan(25°)` in wheel-zoom-to-cursor
+  was lifted too; ortho height keeps its existing tan coupling.
+  Gates: default and `--fov 50` hash-identical to v0.4.3; 20°/90°
+  visibly telephoto/wide; `--fov banana` exits 2.
+- **#15 Phase 1 sun**: `Params.sun_direction` (raw vector,
+  serde-defaulted to the old literal; `--set sun_direction=[...]`
+  parity; Sun dir X/Y/Z sliders). Appended as a trailing
+  `RenderUniform` vec4 (layout pinned by unit test). Normalized on
+  the host in f64 at pack time: runtime WGSL `normalize()` of the raw
+  vector differed from the old compile-time-folded literal by ~1 ulp
+  (measured: exactly 1 flipped pixel at 640×360), host f64 division
+  is bit-identical. Zero/degenerate vectors reset in both `clamp()`
+  and the pack site (GUI edits bypass `clamp()`). Point lights
+  deferred to Phase 2 (per-sample direction/attenuation breaks the
+  single-sun assumptions; the trailing vec4 is the runway).
+- **#13 Phase 1 seed**: `Params.seed` (u32, default 0 = legacy
+  texture). `generate_noise_texture(res, seed)` mixes the seed with
+  murmur3 fmix64 (identity at 0, small-seed-safe; zero-state guard).
+  Golden vector (first 32 bytes + checksum at res 16) captured from
+  the pre-change generator pins seed 0 byte-for-byte. `Engine` stores
+  the noise texture (it already had `COPY_DST`) and `set_noise_seed`
+  rewrites it in place — no bind-group rebuilds. `--seed`/`--set
+  seed=` parity (dedicated flag wins, like `--fov`); GUI uses a
+  commit-gated text field (Enter/focus-loss) + redraw dirty-check
+  that regenerates and resets once. Gates: seed 42 twice
+  byte-identical, ≠ 43 and ≠ 1, `--set seed=42` == `--seed 42`,
+  default == v0.4.3. Variations/batch export remain Phase 2.
+- **#7 emitter shapes**: `Emitter.shape` string enum
+  (`disc|sphere|box|cylinder|capsule`, serde default disc =
+  legacy behaviour so old preset JSON loads unchanged) + `Emitter.height`
+  for box/cylinder/capsule. Packed into the previously spare row-2
+  uniform slots — no layout change. `sources.wgsl` computes a
+  normalized distance per shape (~1 at the surface) feeding the same
+  falloff curve; the disc branch is character-identical, verified by
+  all 8 preset hashes matching v0.4.3. Per-emitter Shape combo
+  (index-salted) + conditional Height slider in the UI. Visual QA:
+  wide flat box = floor-hugging sheet, thin tall cylinder = straight
+  jet, both clearly distinct from disc at equal radius; capsule uses
+  correct segment distance (degenerates to sphere). `--set
+  emitters=[...]` parity works; unknown shape strings error cleanly.
+- **Housekeeping**: `params::is_in_app_bundle` cfg-gated
+  (macOS-prod/test only) so `cargo clippy -- -D warnings` is clean
+  on Windows/Linux too.
+- **Verified**: `cargo test` 24/24, `cargo fmt --check` + clippy
+  clean, release build; final all-8-preset snapshot hashes identical
+  to v0.4.3 baselines; GUI launch smoke with `SPECTRUM_DEBUG_PERF=1`
+  (1920×1009 window, 144 fps, steps 128 scale 1.00 — adaptor idle on
+  this GPU). Version bumped to 0.5.0 on main; **tag/GitHub Release
+  withheld pending owner review** of the `builds/` package.
+
 ## 2026-12-12 — v0.4.3: macOS/Metal performance pass
 
 - **Diagnosis (Apple M4):** the GUI at native Retina window size
