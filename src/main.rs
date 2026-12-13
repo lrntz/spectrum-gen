@@ -45,6 +45,7 @@ struct Cli {
     grid: Option<u32>,
     time_scale: Option<f32>,
     fov_deg: Option<f32>,
+    seed: Option<u32>,
     dump_preset: Option<String>,
     dump_out: Option<PathBuf>,
     flipbook: bool,
@@ -73,6 +74,7 @@ impl Default for Cli {
             grid: None,
             time_scale: None,
             fov_deg: None,
+            seed: None,
             dump_preset: None,
             dump_out: None,
             flipbook: false,
@@ -112,6 +114,8 @@ OPTIONS:
   --steps <N>                      Raymarch steps override
   --grid <N>                       Simulation grid resolution (48/64/96/128)
   --time-scale <F>                 Simulation time scale
+  --seed <N>                       Noise seed (default: preset value, else
+                                   0 = legacy default texture)
   --dump-preset <NAME>             Write a preset as JSON and exit
   --dump-out <FILE>                Output file for --dump-preset
   --flipbook                       Also pack the sequence into flipbook.png
@@ -213,6 +217,13 @@ fn parse_cli() -> Result<Cli, String> {
                     next_val(&args, &mut i, a)?
                         .parse()
                         .map_err(|_| "bad --fov".to_string())?,
+                )
+            }
+            "--seed" => {
+                cli.seed = Some(
+                    next_val(&args, &mut i, a)?
+                        .parse()
+                        .map_err(|_| "bad --seed".to_string())?,
                 )
             }
             "--dump-preset" => cli.dump_preset = Some(next_val(&args, &mut i, a)?),
@@ -656,9 +667,12 @@ fn run_headless(cli: Cli) -> Result<(), String> {
         par.time_scale = ts;
     }
     apply_set_overrides(&mut par, &cli.sets)?;
-    // Explicit --fov wins over preset and --set (documented precedence).
+    // Explicit --fov/--seed win over preset and --set (documented precedence).
     if let Some(f) = cli.fov_deg {
         par.camera_fov_deg = f;
+    }
+    if let Some(s) = cli.seed {
+        par.seed = s;
     }
     if cli.transparent {
         par.transparent_background = true;
@@ -673,6 +687,7 @@ fn run_headless(cli: Cli) -> Result<(), String> {
     if engine.grid_res != par.grid_res {
         engine.alloc_grid(par.grid_res);
     }
+    engine.set_noise_seed(par.seed);
     engine.set_render_format(wgpu::TextureFormat::Rgba8UnormSrgb);
 
     let width = cli.width.max(8);
@@ -992,6 +1007,7 @@ impl Runtime {
         if engine.grid_res != initial_params.grid_res {
             engine.alloc_grid(initial_params.grid_res);
         }
+        engine.set_noise_seed(initial_params.seed);
         let init_steps = initial_params.raymarch_steps;
         let init_scale = initial_params.resolution_scale.clamp(0.25, 2.5);
         let mut app = ui::AppState::new(initial_params, presets, initial_name);
@@ -1133,6 +1149,15 @@ impl Runtime {
             let g = self.app.params.grid_res;
             self.engine.alloc_grid(g);
             self.app.status = format!("Grid reallocated to {g}³ and reset");
+        }
+
+        // Noise reseed when the inspector committed a new seed: fields
+        // already advected were shaped by the old curl-noise, so reset.
+        if self.app.params.seed != self.engine.current_seed {
+            let s = self.app.params.seed;
+            self.engine.set_noise_seed(s);
+            self.engine.reset();
+            self.app.status = format!("Noise seed {s}; sim reset");
         }
 
         let sim_t0 = Instant::now();
@@ -1784,5 +1809,24 @@ fn main() {
     if let Err(e) = result {
         eprintln!("Spectrum error: {e}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::apply_set_overrides;
+    use crate::params::Params;
+
+    #[test]
+    fn set_override_applies_seed() {
+        let mut p = Params::default();
+        apply_set_overrides(&mut p, &["seed=42".to_string()]).expect("seed override");
+        assert_eq!(p.seed, 42);
+    }
+
+    #[test]
+    fn set_override_rejects_unknown_key() {
+        let mut p = Params::default();
+        assert!(apply_set_overrides(&mut p, &["bogus=1".to_string()]).is_err());
     }
 }

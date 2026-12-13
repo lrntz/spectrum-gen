@@ -90,6 +90,10 @@ pub struct Params {
     pub turbulence_scale: f32,
     /// Turbulence evolution speed.
     pub turbulence_speed: f32,
+    /// Noise seed (curl-noise turbulence + render detail erosion).
+    /// 0 = legacy default texture, bit-identical to pre-seed builds.
+    #[serde(default)]
+    pub seed: u32,
     /// Constant wind acceleration (world units/s²).
     pub wind: [f32; 3],
     /// Jacobi pressure-solver iterations per sub-step.
@@ -207,6 +211,7 @@ impl Default for Params {
             turbulence: 1.25,
             turbulence_scale: 3.0,
             turbulence_speed: 0.7,
+            seed: 0,
             wind: v3(0.0, 0.0, 0.0),
             // Warm-started Jacobi: the pressure field persists across
             // steps, so 6 iterations/step converge temporally — measured
@@ -720,6 +725,7 @@ mod tests {
         p.buoyancy = 7.25;
         p.camera_fov_deg = 35.0;
         p.sun_direction = [0.0, 1.0, 0.0];
+        p.seed = 42;
         p.emitters
             .push(Emitter::new([1.0, 0.2, 2.0], 0.5, 1.5, 3.0, 1.0, 1.1, 0.4));
         let text = p.to_json();
@@ -727,6 +733,7 @@ mod tests {
         assert!((back.buoyancy - 7.25).abs() < 1e-6);
         assert!((back.camera_fov_deg - 35.0).abs() < 1e-6);
         assert_eq!(back.sun_direction, [0.0, 1.0, 0.0]);
+        assert_eq!(back.seed, 42);
         assert_eq!(back.emitters.len(), p.emitters.len());
         assert!((back.emitters[1].position[2] - 2.0).abs() < 1e-6);
     }
@@ -788,6 +795,17 @@ mod tests {
         p.sun_direction = [2.0, 1.0, 0.0];
         p.clamp();
         assert_eq!(p.sun_direction, [2.0, 1.0, 0.0]);
+    }
+
+    #[test]
+    fn old_preset_json_without_seed_loads() {
+        // Preset files saved before `seed` existed must load with the
+        // legacy default texture (seed 0).
+        let text = Params::default().to_json();
+        let mut value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        value.as_object_mut().unwrap().remove("seed");
+        let back = Params::from_json(&value.to_string()).expect("legacy JSON");
+        assert_eq!(back.seed, 0);
     }
 
     #[test]

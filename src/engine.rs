@@ -156,11 +156,14 @@ pub struct Engine {
     /// 1×1×1 scratch bound into the div slot a pass does not use, so the
     /// real divergence texture is never sampled+stored simultaneously.
     dummy_field: wgpu::Texture,
+    noise_tex: wgpu::Texture,
     noise_view: wgpu::TextureView,
     clamp_samp: wgpu::Sampler,
     repeat_samp: wgpu::Sampler,
 
     pub grid_res: u32,
+    /// Seed the current noise texture was generated with.
+    pub current_seed: u32,
     cur_vel: usize,
     cur_scal: usize,
     cur_press: usize,
@@ -265,7 +268,6 @@ impl Engine {
         });
 
         // ---------- tileable noise texture (CPU generated) ----------
-        let noise_data = generate_noise_texture(NOISE_RES);
         let noise_tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("noise 3d"),
             size: wgpu::Extent3d {
@@ -280,25 +282,7 @@ impl Engine {
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
-        queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &noise_tex,
-                mip_level: 0,
-                origin: Default::default(),
-                aspect: Default::default(),
-            },
-            &noise_data,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(NOISE_RES * 4),
-                rows_per_image: Some(NOISE_RES),
-            },
-            wgpu::Extent3d {
-                width: NOISE_RES,
-                height: NOISE_RES,
-                depth_or_array_layers: NOISE_RES,
-            },
-        );
+        upload_noise(&queue, &noise_tex, 0);
         let noise_view = noise_tex.create_view(&wgpu::TextureViewDescriptor::default());
 
         // ---------- placeholder field textures (replaced by alloc_grid) ----------
@@ -365,10 +349,12 @@ impl Engine {
             press: [make_field("press0"), make_field("press1")],
             div: make_field("div"),
             dummy_field: make_field("dummy"),
+            noise_tex,
             noise_view,
             clamp_samp,
             repeat_samp,
             grid_res: 1,
+            current_seed: 0,
             cur_vel: 0,
             cur_scal: 0,
             cur_press: 0,
@@ -696,6 +682,16 @@ impl Engine {
         self.cur_scal = 0;
         self.cur_press = 0;
         self.sim_time = 0.0;
+    }
+
+    /// Regenerate the turbulence/detail noise for a new seed. Does not
+    /// reset the sim (callers decide); no-op when the seed is unchanged.
+    pub fn set_noise_seed(&mut self, seed: u32) {
+        if seed == self.current_seed {
+            return;
+        }
+        upload_noise(&self.queue, &self.noise_tex, seed);
+        self.current_seed = seed;
     }
 
     fn pack_sim_uniform(&self, params: &Params, dt: f32) -> SimUniform {
@@ -1602,13 +1598,57 @@ fn decode_f16(bits: u16) -> f32 {
     if sign == 1 { -mag } else { mag }
 }
 
+/// (Re)generate the noise texture contents for `seed` and upload them
+/// in place; the texture/view/bind groups are untouched, so reseeding
+/// never rebuilds pipelines or reallocates fields.
+fn upload_noise(queue: &wgpu::Queue, tex: &wgpu::Texture, seed: u32) {
+    let noise_data = generate_noise_texture(NOISE_RES, seed);
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: tex,
+            mip_level: 0,
+            origin: Default::default(),
+            aspect: Default::default(),
+        },
+        &noise_data,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(NOISE_RES * 4),
+            rows_per_image: Some(NOISE_RES),
+        },
+        wgpu::Extent3d {
+            width: NOISE_RES,
+            height: NOISE_RES,
+            depth_or_array_layers: NOISE_RES,
+        },
+    );
+}
+
+/// murmur3 fmix64 finalizer: bijective avalanche mix, identity at 0
+/// (so seed 0 reproduces the legacy noise texture exactly).
+fn fmix64(mut x: u64) -> u64 {
+    x ^= x >> 33;
+    x = x.wrapping_mul(0xBF58476D1CE4E5B9);
+    x ^= x >> 29;
+    x = x.wrapping_mul(0x94D049BB133111EB);
+    x ^= x >> 32;
+    x
+}
+
 /// Tileable 3D value-noise texture: RGBA channels are independent noise
 /// fields, each a sum of periodic octaves (periods 4/8/16/32 cells).
-fn generate_noise_texture(res: u32) -> Vec<u8> {
+/// `seed` 0 yields the legacy texture (see `fmix64`).
+fn generate_noise_texture(res: u32, seed: u32) -> Vec<u8> {
     let n = res as usize;
     let mut data = vec![0u8; n * n * n * 4];
-    // Deterministic RNG (xorshift) so renders are reproducible.
-    let mut state: u64 = 0x9E3779B97F4A7C15;
+    // Deterministic RNG (xorshift) so renders are reproducible. The
+    // fmix64 mix keeps small seeds (1, 42, ...) from producing a
+    // degenerate early lattice; the zero guard covers the one seed
+    // whose mix would land on state 0 (xorshift fixed point).
+    let mut state: u64 = 0x9E37_79B9_7F4A_7C15 ^ fmix64(seed as u64);
+    if state == 0 {
+        state = 0x9E37_79B9_7F4A_7C15;
+    }
     let mut next = move || {
         state ^= state << 13;
         state ^= state >> 7;
@@ -1682,6 +1722,45 @@ fn generate_noise_texture(res: u32) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::RenderUniform;
+
+    /// Seed 0 must reproduce the pre-seed (v0.4.3) texture exactly:
+    /// first 32 bytes + full checksum captured from the original
+    /// hard-coded-seed generator.
+    #[test]
+    fn noise_seed_zero_matches_legacy_golden() {
+        let data = super::generate_noise_texture(16, 0);
+        assert_eq!(
+            &data[..32],
+            &[
+                124u8, 50, 182, 37, 53, 45, 171, 165, 80, 132, 119, 83, 134, 118, 157, 104, 107,
+                89, 110, 143, 188, 153, 55, 173, 182, 114, 220, 163, 100, 116, 110, 96
+            ]
+        );
+        let checksum: u64 = data
+            .iter()
+            .fold(0u64, |acc, &b| acc.wrapping_mul(31).wrapping_add(b as u64));
+        assert_eq!(checksum, 1676097004496365585);
+    }
+
+    #[test]
+    fn noise_seeds_differ_and_are_nondegenerate() {
+        let legacy = super::generate_noise_texture(16, 0);
+        let one = super::generate_noise_texture(16, 1);
+        let a42 = super::generate_noise_texture(16, 42);
+        let b42 = super::generate_noise_texture(16, 42);
+        assert_ne!(one, legacy);
+        assert_ne!(a42, legacy);
+        assert_ne!(one, a42);
+        assert_eq!(a42, b42, "same seed must be deterministic");
+        // Small seeds must not collapse to a near-constant lattice
+        // (the raw-xorshift small-state trap fmix64 exists to avoid).
+        let mut seen = [false; 256];
+        for &v in &one {
+            seen[v as usize] = true;
+        }
+        let distinct = seen.iter().filter(|&&s| s).count();
+        assert!(distinct > 200, "seed 1 noise too degenerate: {distinct}");
+    }
 
     /// The WGSL `RenderU` struct must mirror this layout field-for-field;
     /// `sun_dir` was appended last (issue #15) so existing offsets stay.

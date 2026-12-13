@@ -59,6 +59,9 @@ pub struct AppState {
     pub sequence_frames: u32,
     pub export_dir_name: String,
     pub save_name: String,
+    /// Text being edited for `params.seed`; committed on Enter/focus
+    /// loss only, so regenerating the noise can't thrash mid-typing.
+    pub seed_input: String,
     // mouse orbit state (physical pixels)
     pub cursor_phys: (f32, f32),
     pub dragging: Option<DragKind>,
@@ -131,8 +134,10 @@ pub fn apply_style(ctx: &egui::Context) {
 
 impl AppState {
     pub fn new(params: Params, presets: Vec<Preset>, active_preset: String) -> Self {
+        let seed_input = params.seed.to_string();
         Self {
             params,
+            seed_input,
             presets,
             active_preset,
             playing: true,
@@ -165,6 +170,7 @@ impl AppState {
     pub fn apply_preset(&mut self, idx: usize) {
         if let Some(p) = self.presets.get(idx) {
             self.params = p.params.clone();
+            self.seed_input = self.params.seed.to_string();
             self.active_preset = p.name.clone();
             self.pending_reset = true;
             self.status = format!("Preset applied: {}", p.name);
@@ -690,6 +696,42 @@ pub fn draw(
                             );
                             ui.label(RichText::new(warn).color(ACCENT).size(11.0));
                         }
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("Noise seed")
+                                    .color(TEXT_MAIN)
+                                    .size(12.5),
+                            );
+                            let resp = ui.add(
+                                egui::TextEdit::singleline(&mut state.seed_input)
+                                    .desired_width(110.0)
+                                    .hint_text("0 = legacy default"),
+                            );
+                            let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+                            if resp.lost_focus() || (enter && resp.has_focus()) {
+                                match state.seed_input.trim().parse::<u32>() {
+                                    Ok(s) => {
+                                        state.params.seed = s;
+                                        state.seed_input = s.to_string();
+                                    }
+                                    Err(_) => {
+                                        state.status = "Seed must be a whole number \
+                                                      (0..=4294967295); reverted"
+                                            .into();
+                                        state.seed_input =
+                                            state.params.seed.to_string();
+                                    }
+                                }
+                            }
+                        });
+                        ui.label(
+                            RichText::new(
+                                "Enter applies: regenerates turbulence/detail \
+                                 noise and resets the sim.",
+                            )
+                            .color(TEXT_MUTED)
+                            .size(11.0),
+                        );
                         slider_u32(
                             ui,
                             "Substeps / frame",
