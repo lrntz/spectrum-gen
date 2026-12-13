@@ -215,7 +215,36 @@ impl AppState {
 
     pub fn apply_preset(&mut self, idx: usize) {
         if let Some(p) = self.presets.get(idx) {
+            // View/export preferences survive a preset switch (issue
+            // #29): a preset defines the scene; the user's workstation,
+            // viewport and export conditions stay put so looks can be
+            // compared apples-to-apples. No built-in authors any of
+            // these fields, so taking them from a preset only ever
+            // reset the user to defaults. Headless preset loading is
+            // deliberately NOT affected (deterministic scripted runs).
+            let prefs = (
+                self.params.transparent_background,
+                self.params.show_floor,
+                self.params.show_bounds,
+                self.params.auto_quality,
+                self.params.resolution_scale,
+                self.params.camera_fov_deg,
+                self.params.background,
+                self.params.exposure,
+                self.params.fps,
+                self.params.loop_frames,
+            );
             self.params = p.params.clone();
+            self.params.transparent_background = prefs.0;
+            self.params.show_floor = prefs.1;
+            self.params.show_bounds = prefs.2;
+            self.params.auto_quality = prefs.3;
+            self.params.resolution_scale = prefs.4;
+            self.params.camera_fov_deg = prefs.5;
+            self.params.background = prefs.6;
+            self.params.exposure = prefs.7;
+            self.params.fps = prefs.8;
+            self.params.loop_frames = prefs.9;
             self.seed_input = self.params.seed.to_string();
             self.active_preset = p.name.clone();
             self.pending_reset = true;
@@ -1752,3 +1781,85 @@ pub fn draw(
 }
 
 use egui::Align2;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::params::{Params, Preset};
+
+    fn preset(name: &str, params: Params) -> Preset {
+        Preset {
+            name: name.to_string(),
+            description: String::new(),
+            tags: Vec::new(),
+            category: String::new(),
+            params,
+        }
+    }
+
+    #[test]
+    #[allow(clippy::field_reassign_with_default)] // test pokes fields on a default
+    fn apply_preset_preserves_view_prefs() {
+        // User's current prefs: all distinctive non-defaults.
+        let mut cur = Params::default();
+        cur.transparent_background = true;
+        cur.show_floor = false;
+        cur.show_bounds = true;
+        cur.auto_quality = false;
+        cur.resolution_scale = 1.75;
+        cur.camera_fov_deg = 35.0;
+        cur.background = [0.3, 0.2, 0.1];
+        cur.exposure = 2.5;
+        cur.fps = 24.0;
+        cur.loop_frames = 90;
+        // Preset: opposite prefs + different scene content.
+        let mut pp = Params::default();
+        pp.buoyancy = 9.0;
+        pp.seed = 42;
+        pp.fire_palette = 2;
+        let mut state = AppState::new(
+            cur,
+            vec![preset("Other", pp), preset("Second", Params::default())],
+            "Other".to_string(),
+        );
+        state.apply_preset(0);
+        // Scene content taken from preset.
+        assert!((state.params.buoyancy - 9.0).abs() < 1e-6);
+        assert_eq!(state.params.seed, 42);
+        assert_eq!(state.params.fire_palette, 2);
+        assert_eq!(state.seed_input, "42");
+        assert!(state.pending_reset);
+        assert_eq!(state.active_preset, "Other");
+        // Prefs preserved.
+        assert!(state.params.transparent_background);
+        assert!(!state.params.show_floor);
+        assert!(state.params.show_bounds);
+        assert!(!state.params.auto_quality);
+        assert!((state.params.resolution_scale - 1.75).abs() < 1e-6);
+        assert!((state.params.camera_fov_deg - 35.0).abs() < 1e-6);
+        assert_eq!(state.params.background, [0.3, 0.2, 0.1]);
+        assert!((state.params.exposure - 2.5).abs() < 1e-6);
+        assert!((state.params.fps - 24.0).abs() < 1e-6);
+        assert_eq!(state.params.loop_frames, 90);
+
+        // Switch away and back: prefs still the user's originals.
+        state.apply_preset(1);
+        state.apply_preset(0);
+        assert!(state.params.transparent_background);
+        assert!((state.params.fps - 24.0).abs() < 1e-6);
+        assert_eq!(state.params.loop_frames, 90);
+    }
+
+    #[test]
+    fn apply_preset_out_of_range_is_noop() {
+        let mut state = AppState::new(
+            Params::default(),
+            vec![preset("Only", Params::default())],
+            "Only".to_string(),
+        );
+        let before = state.params.buoyancy;
+        state.apply_preset(99);
+        assert_eq!(state.params.buoyancy, before);
+        assert!(!state.pending_reset);
+    }
+}
