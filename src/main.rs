@@ -15,7 +15,7 @@ mod vdb;
 
 use camera::CameraRig;
 use engine::Engine;
-use params::{DOMAIN_SIZE, Params, Preset};
+use params::{Params, Preset};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -444,10 +444,14 @@ fn load_camera_file(cli: &Cli) -> Result<Option<crate::camera::CameraFile>, Stri
 }
 
 /// Pose precedence (highest first): explicit --azimuth/--elevation/
-/// --distance > --camera file > Camera::default(). Headless never
-/// runs the smoothing update(), so clamp explicitly here.
-fn camera_from_cli(cli: &Cli, file: Option<&crate::camera::CameraFile>) -> CameraRig {
-    let mut rig = CameraRig::new();
+/// --distance > --camera file > Camera::default_for(domain). Headless
+/// never runs the smoothing update(), so clamp explicitly here.
+fn camera_from_cli(
+    cli: &Cli,
+    file: Option<&crate::camera::CameraFile>,
+    domain_size: f32,
+) -> CameraRig {
+    let mut rig = CameraRig::with_domain(domain_size);
     if let Some(f) = file {
         f.apply_to_rig(&mut rig, false);
     }
@@ -460,7 +464,7 @@ fn camera_from_cli(cli: &Cli, file: Option<&crate::camera::CameraFile>) -> Camer
     if let Some(d) = cli.distance {
         rig.goal.dist = d;
     }
-    crate::camera::clamp_goal(&mut rig.goal);
+    crate::camera::clamp_goal(&mut rig.goal, domain_size);
     rig.snap();
     rig
 }
@@ -990,7 +994,12 @@ fn vdb_frame_path(out: &Path, frame: u32, frames: u32) -> PathBuf {
 /// Grids: `density` = smoke + flame density (so flames show by default
 /// in Blender/Houdini viewers), `smoke`, `fuel`, `flame` (for Volume
 /// Info emission wiring) and `temperature` (Kelvin/1000, fuel-gated).
-fn write_vdb_from_engine(engine: &Engine, path: &Path, flame_threshold: f32) -> Result<(), String> {
+fn write_vdb_from_engine(
+    engine: &Engine,
+    path: &Path,
+    flame_threshold: f32,
+    domain_size: f32,
+) -> Result<(), String> {
     let (smoke, fuel, temp) = engine
         .readback_scalars()
         .ok_or("scalar field readback failed")?;
@@ -1047,7 +1056,7 @@ fn write_vdb_from_engine(engine: &Engine, path: &Path, flame_threshold: f32) -> 
     {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    vdb::write_vdb(path, &grids, DOMAIN_SIZE / g as f32).map_err(|e| e.to_string())
+    vdb::write_vdb(path, &grids, domain_size / g as f32).map_err(|e| e.to_string())
 }
 
 fn run_headless(cli: Cli) -> Result<(), String> {
@@ -1130,7 +1139,7 @@ fn run_headless(cli: Cli) -> Result<(), String> {
         view_formats: &[],
     });
     let view = offscreen.create_view(&wgpu::TextureViewDescriptor::default());
-    let camera = camera_from_cli(&cli, cam_file.as_ref());
+    let camera = camera_from_cli(&cli, cam_file.as_ref(), par.domain());
     let dt = par.frame_dt().max(1e-4);
 
     eprintln!(
@@ -1150,7 +1159,7 @@ fn run_headless(cli: Cli) -> Result<(), String> {
         engine.sim_time
     );
     {
-        let (sm, fu, te, ve, nz, cy, ty, vy) = engine.field_stats();
+        let (sm, fu, te, ve, nz, cy, ty, vy) = engine.field_stats(par.domain());
         eprintln!(
             "fields after warmup: smoke max {sm:.3} fuel max {fu:.3} temp max {te:.3} |vel| max {ve:.2} vy max {vy:.2} nonzero {nz} smoke centroidY {cy:.2} topY {ty:.2}"
         );
@@ -1180,7 +1189,7 @@ fn run_headless(cli: Cli) -> Result<(), String> {
         eprintln!("snapshot saved: {}", snap_path.display());
         if let Some(vdb_out) = &cli.vdb_out {
             let path = vdb_frame_path(vdb_out, 0, 1);
-            write_vdb_from_engine(&engine, &path, par.flame_threshold)?;
+            write_vdb_from_engine(&engine, &path, par.flame_threshold, par.domain())?;
             eprintln!("vdb saved: {}", path.display());
         }
         return Ok(());
@@ -1205,7 +1214,7 @@ fn run_headless(cli: Cli) -> Result<(), String> {
         if let Some(vdb_out) = &cli.vdb_out {
             // VDB mode: export fields per frame (no raster render needed).
             let path = vdb_frame_path(vdb_out, f, cli.frames);
-            write_vdb_from_engine(&engine, &path, par.flame_threshold)?;
+            write_vdb_from_engine(&engine, &path, par.flame_threshold, par.domain())?;
             if f % 20 == 0 || f + 1 == cli.frames {
                 eprintln!(
                     "vdb frame {}/{} -> {} ({:.1}s elapsed)",
@@ -1428,6 +1437,7 @@ impl Runtime {
         }
         engine.set_noise_seed(initial_params.seed);
         let init_steps = initial_params.raymarch_steps;
+        let init_domain = initial_params.domain();
         let init_scale = initial_params.resolution_scale.clamp(0.25, 2.5);
         let mut app = ui::AppState::new(initial_params, presets, initial_name);
         app.status = format!("GPU: {gpu_name}");
@@ -1441,7 +1451,7 @@ impl Runtime {
             egui_state,
             egui_renderer,
             app,
-            camera: CameraRig::new(),
+            camera: CameraRig::with_domain(init_domain),
             offscreen: None,
             last_instant: Instant::now(),
             fps_ema: 60.0,
@@ -1583,6 +1593,19 @@ impl Runtime {
         self.fps_ema += ((1.0 / dt_raw.max(1e-4)) - self.fps_ema) * 0.08;
         self.frame_ms_ema += (dt_raw * 1000.0 - self.frame_ms_ema) * 0.08;
         self.app.push_frame_time(dt_raw);
+
+        // Domain resize (issue #32): the world->cell mapping changed,
+        // so the advected fields are meaningless — reset (textures
+        // are cell counts, unchanged; no realloc) and adopt the new
+        // size for camera framing/clamps. Fires on slider drag ticks
+        // and preset applies (domain is a scene field, not preserved).
+        let want_domain = self.app.params.domain();
+        if (want_domain - self.camera.domain).abs() > 1e-6 {
+            self.camera.set_domain(want_domain);
+            self.engine.reset();
+            self.app.status = format!("Domain resized to {want_domain:.1}; sim reset");
+        }
+
         self.camera.update(dt.max(1e-3));
         self.engine.collect_timestamps();
 
@@ -1826,7 +1849,12 @@ impl Runtime {
             let dir = params::user_exports_dir();
             let _ = std::fs::create_dir_all(&dir);
             let path = dir.join(format!("volumetric_{}.vdb", stamp()));
-            match write_vdb_from_engine(&self.engine, &path, self.app.params.flame_threshold) {
+            match write_vdb_from_engine(
+                &self.engine,
+                &path,
+                self.app.params.flame_threshold,
+                self.app.params.domain(),
+            ) {
                 Ok(()) => {
                     self.app.status = format!("OpenVDB exported: {}", path.display());
                 }
@@ -2144,8 +2172,9 @@ impl Runtime {
                 let mut p = [eye[0] + rd[0] * t, ty, eye[2] + rd[2] * t];
                 // Keep the pivot near the domain so zooming at the floor
                 // far away can't fling the target across the scene.
-                p[0] = p[0].clamp(-DOMAIN_SIZE, 2.0 * DOMAIN_SIZE);
-                p[2] = p[2].clamp(-DOMAIN_SIZE, 2.0 * DOMAIN_SIZE);
+                let d = self.app.params.domain();
+                p[0] = p[0].clamp(-d, 2.0 * d);
+                p[2] = p[2].clamp(-d, 2.0 * d);
                 self.camera.zoom_toward_point(p, factor);
                 return;
             }
@@ -2558,11 +2587,13 @@ mod tests {
         let mut p = Params::default();
         apply_set_overrides(
             &mut p,
-            &["colliders=[{\"type\":\"sphere\",\"enabled\":true,\"position\":[4,3.2,4],\"radius\":1.15,\"friction\":0.5}]".to_string()],
+            &["colliders=[{\"type\":\"sphere\",\"enabled\":true,\"position\":[4,3.2,4],\"radius\":1.15,\"friction\":0.5,\"subtract_smoke\":true,\"subtract_flame\":true}]".to_string()],
         )
         .expect("colliders override");
         assert_eq!(p.colliders.len(), 1);
         assert_eq!(p.colliders[0].kind, crate::params::ColliderKind::Sphere);
+        assert!(p.colliders[0].subtract_smoke);
+        assert!(p.colliders[0].subtract_flame);
     }
 
     #[test]
@@ -2599,12 +2630,21 @@ mod tests {
 
     #[test]
     fn camera_from_cli_default_is_camera_default() {
-        let rig = camera_from_cli(&Cli::default(), None);
+        let rig = camera_from_cli(&Cli::default(), None, crate::params::DOMAIN_SIZE);
         assert_eq!(rig.goal.yaw, Camera::default().yaw);
         assert_eq!(rig.goal.pitch, Camera::default().pitch);
         assert_eq!(rig.goal.dist, Camera::default().dist);
         assert_eq!(rig.current.yaw, rig.goal.yaw, "headless rig is snapped");
         assert!(!rig.ortho);
+    }
+
+    #[test]
+    fn camera_from_cli_default_frames_the_given_domain() {
+        // Issue #32: headless default framing follows the preset domain.
+        let rig = camera_from_cli(&Cli::default(), None, 16.0);
+        assert_eq!(rig.domain, 16.0);
+        assert_eq!(rig.goal.target, [8.0, 16.0 * 0.42, 8.0]);
+        assert!((rig.goal.dist - 16.0 * 1.38).abs() < 1e-5);
     }
 
     #[test]
@@ -2620,7 +2660,7 @@ mod tests {
             fov_deg: Some(35.0),
             ortho: true,
         };
-        let rig = camera_from_cli(&Cli::default(), Some(&file));
+        let rig = camera_from_cli(&Cli::default(), Some(&file), crate::params::DOMAIN_SIZE);
         assert!((rig.goal.yaw - 80f32.to_radians()).abs() < 1e-6);
         assert!((rig.goal.pitch - 30f32.to_radians()).abs() < 1e-6);
         assert_eq!(rig.goal.dist, 9.0);
@@ -2630,7 +2670,7 @@ mod tests {
         // Explicit CLI azimuth wins; other file fields survive.
         let mut cli = Cli::default();
         cli.azimuth_deg = Some(10.0);
-        let rig2 = camera_from_cli(&cli, Some(&file));
+        let rig2 = camera_from_cli(&cli, Some(&file), crate::params::DOMAIN_SIZE);
         assert!((rig2.goal.yaw - 10f32.to_radians()).abs() < 1e-6);
         assert!((rig2.goal.pitch - 30f32.to_radians()).abs() < 1e-6);
         assert_eq!(rig2.goal.dist, 9.0);

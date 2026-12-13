@@ -37,6 +37,9 @@ struct SimU {
     //   [plane normal.xyz (normalized), friction]
     // shape: 0 = sphere, 1 = box, 2 = plane (half-space, solid opposite normal).
     colliders: array<vec4<f32>, 12>,
+    // Per-collider subtractive flags (issue #33), trailing append:
+    // [subtract_smoke, subtract_flame, spare, spare] per collider.
+    collider_flags: array<vec4<f32>, 4>,
 }
 
 @group(0) @binding(0) var<uniform> u: SimU;

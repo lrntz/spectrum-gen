@@ -17,12 +17,20 @@ pub struct Camera {
 
 impl Default for Camera {
     fn default() -> Self {
-        let h = DOMAIN_SIZE * 0.5;
+        Self::default_for(DOMAIN_SIZE)
+    }
+}
+
+impl Camera {
+    /// Default framing for a domain of the given edge length
+    /// (issue #32): centred on the domain, same angles as legacy.
+    pub fn default_for(domain: f32) -> Self {
+        let h = domain * 0.5;
         Self {
             yaw: 0.7,
             pitch: 0.32,
-            dist: DOMAIN_SIZE * 1.38,
-            target: [h, DOMAIN_SIZE * 0.42, h],
+            dist: domain * 1.38,
+            target: [h, domain * 0.42, h],
         }
     }
 }
@@ -34,16 +42,36 @@ pub struct CameraRig {
     pub current: Camera,
     /// Orthographic projection (Blender numpad 5).  Instant toggle, no smoothing.
     pub ortho: bool,
+    /// Domain edge length the framing/clamps are relative to
+    /// (issue #32); set from `Params::domain()` at startup and on
+    /// every domain change. Default-domain rigs behave as before.
+    pub domain: f32,
 }
 
 impl CameraRig {
+    /// Default-domain rig (tests + legacy framing). Production call
+    /// sites use `with_domain` with the preset domain (issue #32).
+    #[allow(dead_code)]
     pub fn new() -> Self {
-        let c = Camera::default();
+        Self::with_domain(DOMAIN_SIZE)
+    }
+
+    pub fn with_domain(domain: f32) -> Self {
+        let c = Camera::default_for(domain);
         Self {
             goal: c,
             current: c,
             ortho: false,
+            domain,
         }
+    }
+
+    /// Adopt a new domain size (issue #32): remember it and re-clamp
+    /// the goal against the new bounds. Does not move the camera to
+    /// the new default framing (the goal may glide, but stays put).
+    pub fn set_domain(&mut self, domain: f32) {
+        self.domain = domain;
+        clamp_goal(&mut self.goal, domain);
     }
 
     pub fn snap(&mut self) {
@@ -59,7 +87,7 @@ impl CameraRig {
         for i in 0..3 {
             self.current.target[i] += (self.goal.target[i] - self.current.target[i]) * k;
         }
-        clamp_goal(&mut self.goal);
+        clamp_goal(&mut self.goal, self.domain);
     }
 
     pub fn orbit(&mut self, dx: f32, dy: f32) {
@@ -90,7 +118,7 @@ impl CameraRig {
     }
 
     pub fn frame_domain(&mut self) {
-        self.goal = Camera::default();
+        self.goal = Camera::default_for(self.domain);
     }
 
     /// Blender numpad views (Y-up domain analogue): front / right / top.
@@ -147,11 +175,14 @@ impl CameraRig {
 }
 
 /// Clamp a camera into the ranges `update()` enforces every frame
-/// (pitch avoids the looking-straight-down pole singularity).
-pub(crate) fn clamp_goal(c: &mut Camera) {
+/// (pitch avoids the looking-straight-down pole singularity). The
+/// distance ceiling scales with the domain (issue #32) so the
+/// default framing dist (1.38·domain) always fits; at the legacy
+/// domain 8 the ceiling is the former 40.0 exactly.
+pub(crate) fn clamp_goal(c: &mut Camera, domain: f32) {
     c.pitch = c.pitch.clamp(-1.35, 1.45);
-    c.dist = c.dist.clamp(1.2, 40.0);
-    let h = DOMAIN_SIZE;
+    c.dist = c.dist.clamp(1.2, (5.0 * domain).max(40.0));
+    let h = domain;
     c.target[0] = c.target[0].clamp(-h, 2.0 * h);
     c.target[1] = c.target[1].clamp(-1.0, h);
     c.target[2] = c.target[2].clamp(-h, 2.0 * h);
@@ -250,7 +281,7 @@ impl CameraFile {
         if wrap_yaw {
             cam.yaw = wrap_yaw_near(cam.yaw, rig.goal.yaw);
         }
-        clamp_goal(&mut cam);
+        clamp_goal(&mut cam, rig.domain);
         rig.goal = cam;
         rig.ortho = self.ortho;
     }
@@ -423,7 +454,7 @@ mod tests {
             dist: 0.1,
             target: [99.0, -99.0, 99.0],
         };
-        clamp_goal(&mut c);
+        clamp_goal(&mut c, DOMAIN_SIZE);
         assert_eq!(c.pitch, 1.45);
         assert_eq!(c.dist, 1.2);
         assert_eq!(c.target, [16.0, -1.0, 16.0]);
@@ -444,6 +475,51 @@ mod tests {
             "wrapped to nearest equivalent of goal yaw, got {}",
             rig.goal.yaw
         );
+    }
+
+    #[test]
+    fn domain_aware_defaults_and_clamps() {
+        // Default framing scales with the domain (issue #32).
+        let c16 = Camera::default_for(16.0);
+        assert_eq!(c16.target, [8.0, 16.0 * 0.42, 8.0]);
+        assert!((c16.dist - 16.0 * 1.38).abs() < 1e-5);
+        let legacy = Camera::default();
+        let dflt = Camera::default_for(DOMAIN_SIZE);
+        assert_eq!(
+            (legacy.yaw, legacy.pitch, legacy.dist, legacy.target),
+            (dflt.yaw, dflt.pitch, dflt.dist, dflt.target)
+        );
+
+        // Target bounds and the distance ceiling scale; at domain 8
+        // the ceiling is the legacy 40.0.
+        let mut c = Camera {
+            yaw: 0.0,
+            pitch: 0.0,
+            dist: 100.0,
+            target: [99.0, 99.0, -99.0],
+        };
+        clamp_goal(&mut c, 8.0);
+        assert_eq!(c.dist, 40.0);
+        let mut c = Camera {
+            yaw: 0.0,
+            pitch: 0.0,
+            dist: 24.0,
+            target: [99.0, 99.0, -99.0],
+        };
+        clamp_goal(&mut c, 16.0);
+        assert_eq!(c.dist, 24.0, "24 fits under the scaled ceiling (80)");
+        assert_eq!(c.target, [32.0, 16.0, -16.0]);
+
+        // Rig adopts a domain and frames against it.
+        let mut rig = CameraRig::with_domain(16.0);
+        rig.goal.yaw = 0.0;
+        rig.goal.pitch = 0.0;
+        rig.frame_domain();
+        assert_eq!(rig.goal.yaw, 0.7);
+        assert_eq!(rig.goal.target, [8.0, 16.0 * 0.42, 8.0]);
+        rig.set_domain(8.0);
+        assert_eq!(rig.domain, 8.0);
+        assert_eq!(rig.goal.target, [8.0, 16.0 * 0.42, 8.0], "still in bounds");
     }
 
     #[test]

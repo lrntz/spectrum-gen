@@ -8,9 +8,7 @@
 //!   pressure  x = pressure (Jacobi warm-start persists across steps)
 
 use crate::camera::CameraRig;
-use crate::params::{
-    DOMAIN_SIZE, MAX_COLLIDERS, MAX_EMITTERS, MAX_FORCES, MAX_POINT_LIGHTS, Params,
-};
+use crate::params::{MAX_COLLIDERS, MAX_EMITTERS, MAX_FORCES, MAX_POINT_LIGHTS, Params};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::mpsc;
@@ -36,6 +34,10 @@ struct SimUniform {
     /// Analytic colliders (issue #10), 3 vec4 rows each — trailing
     /// append after `forces` (layout test pins offsets).
     colliders: [[f32; 4]; MAX_COLLIDERS * 3],
+    /// Per-collider subtractive flags (issue #33): [subtract_smoke,
+    /// subtract_flame, spare, spare] — trailing append after
+    /// `colliders` so existing offsets stay put.
+    collider_flags: [[f32; 4]; MAX_COLLIDERS],
 }
 
 #[repr(C)]
@@ -135,6 +137,34 @@ fn pack_point_lights(params: &Params) -> ([[f32; 4]; MAX_POINT_LIGHTS * 2], u32)
     (rows, n)
 }
 
+/// Per-collider subtractive flags (issue #33), one row per collider in
+/// `Params` order: [subtract_smoke, subtract_flame, 0, 0]. The shader
+/// additionally gates on the collider's enabled slot, so disabled
+/// colliders need no special packing here.
+fn pack_collider_flags(params: &Params) -> [[f32; 4]; MAX_COLLIDERS] {
+    let mut rows = [[0.0f32; 4]; MAX_COLLIDERS];
+    for (i, c) in params.colliders.iter().take(MAX_COLLIDERS).enumerate() {
+        rows[i] = [
+            if c.subtract_smoke { 1.0 } else { 0.0 },
+            if c.subtract_flame { 1.0 } else { 0.0 },
+            0.0,
+            0.0,
+        ];
+    }
+    rows
+}
+
+/// True when any enabled collider within the cap subtracts smoke or
+/// flame (issue #33) — gates the collider_subtract dispatch so the
+/// default command stream is unchanged.
+fn any_subtractive_collider(params: &Params) -> bool {
+    params
+        .colliders
+        .iter()
+        .take(MAX_COLLIDERS)
+        .any(|c| c.enabled && (c.subtract_smoke || c.subtract_flame))
+}
+
 fn make_buffer(device: &wgpu::Device, label: &str, size: u64) -> wgpu::Buffer {
     device.create_buffer(&wgpu::BufferDescriptor {
         label: Some(label),
@@ -199,6 +229,7 @@ fn sim_shader(pass: &str) -> String {
             "object_forces" => include_str!("shaders/object_forces.wgsl"),
             "collider_vel" => include_str!("shaders/collider_vel.wgsl"),
             "collider_scal" => include_str!("shaders/collider_scal.wgsl"),
+            "collider_subtract" => include_str!("shaders/collider_subtract.wgsl"),
             "advect" => include_str!("shaders/advect.wgsl"),
             "sources" => include_str!("shaders/sources.wgsl"),
             "clear" => include_str!("shaders/clear.wgsl"),
@@ -221,6 +252,7 @@ pub struct Engine {
     pipe_object_forces: wgpu::ComputePipeline,
     pipe_collider_vel: wgpu::ComputePipeline,
     pipe_collider_scal: wgpu::ComputePipeline,
+    pipe_collider_subtract: wgpu::ComputePipeline,
     pipe_advect_vel: wgpu::ComputePipeline,
     pipe_advect_scal: wgpu::ComputePipeline,
     pipe_sources: wgpu::ComputePipeline,
@@ -325,6 +357,7 @@ impl Engine {
         let pipe_object_forces = make_compute("object forces", "object_forces", "main");
         let pipe_collider_vel = make_compute("collider vel", "collider_vel", "main");
         let pipe_collider_scal = make_compute("collider scal", "collider_scal", "main");
+        let pipe_collider_subtract = make_compute("collider subtract", "collider_subtract", "main");
         let pipe_advect_vel = make_compute("advect vel", "advect", "advectVel");
         let pipe_advect_scal = make_compute("advect scalars", "advect", "advectScalars");
         let pipe_sources = make_compute("sources", "sources", "main");
@@ -427,6 +460,7 @@ impl Engine {
             pipe_object_forces,
             pipe_collider_vel,
             pipe_collider_scal,
+            pipe_collider_subtract,
             pipe_advect_vel,
             pipe_advect_scal,
             pipe_sources,
@@ -832,7 +866,15 @@ impl Engine {
             colliders[b + 2] = [n[0], n[1], n[2], c.friction];
         }
         SimUniform {
-            grid_dt: [dt, self.sim_time, DOMAIN_SIZE / grid as f32, DOMAIN_SIZE],
+            // Per-preset domain edge (issue #32); params.domain() is
+            // sanitized for GUI edits that bypass clamp(). Default
+            // 8.0 reproduces the former constant exactly.
+            grid_dt: [
+                dt,
+                self.sim_time,
+                params.domain() / grid as f32,
+                params.domain(),
+            ],
             grid_dim: [grid, grid, grid, params.pressure_iters],
             buoy_drag: [
                 params.buoyancy,
@@ -861,6 +903,7 @@ impl Engine {
             emitters,
             forces,
             colliders,
+            collider_flags: pack_collider_flags(params),
         }
     }
 
@@ -1084,6 +1127,26 @@ impl Engine {
             self.cur_vel = 1 - self.cur_vel;
             self.cur_scal = 1 - self.cur_scal;
 
+            // 7b) subtractive colliders (issue #33): after sources so
+            // fresh injection reaching a flagged collider's contact
+            // band is scrubbed the same substep. Own pass (stock
+            // shaders stay bit-identical); not dispatched at all when
+            // no enabled collider subtracts.
+            if any_subtractive_collider(params) {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("collider subtract"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(&self.pipe_collider_subtract);
+                pass.set_bind_group(
+                    0,
+                    self.bg(self.cur_vel, self.cur_scal, self.cur_press, false),
+                    &[],
+                );
+                pass.dispatch_workgroups(gx, gy, gz);
+                self.cur_scal = 1 - self.cur_scal;
+            }
+
             self.queue.submit([encoder.finish()]);
             self.sim_time += dt;
         }
@@ -1139,7 +1202,7 @@ impl Engine {
         let uniform = RenderUniform {
             cam_pos: [eye[0], eye[1], eye[2], tan_half],
             cam_fwd: [fwd[0], fwd[1], fwd[2], 1.0 / aspect],
-            cam_right: [right[0], right[1], right[2], DOMAIN_SIZE],
+            cam_right: [right[0], right[1], right[2], params.domain()],
             cam_up: [up[0], up[1], up[2], self.sim_time],
             viewport: [
                 w as f32,
@@ -1416,12 +1479,12 @@ impl Engine {
     /// Read back the current scalar/velocity fields and report maxima
     /// (smoke, fuel, temperature, |velocity|) plus the non-zero texel
     /// count of scalars.  Diagnostic used by the headless renderer logs.
-    pub fn field_stats(&self) -> (f32, f32, f32, f32, usize, f32, f32, f32) {
+    pub fn field_stats(&self, domain_size: f32) -> (f32, f32, f32, f32, usize, f32, f32, f32) {
         let s = self
-            .readback_field(&self.scal[self.cur_scal], true)
+            .readback_field(&self.scal[self.cur_scal], true, domain_size)
             .unwrap_or((0.0, 0.0, 0.0, 0.0, 0, 0.0, 0.0));
         let v = self
-            .readback_field(&self.vel[self.cur_vel], false)
+            .readback_field(&self.vel[self.cur_vel], false, domain_size)
             .unwrap_or((0.0, 0.0, 0.0, 0.0, 0, 0.0, 0.0));
         // vel branch: mz slot carries max upward velocity, mv carries |vel| max
         (s.0, s.1, s.2, v.3, s.4, s.5, s.6, v.2)
@@ -1431,6 +1494,7 @@ impl Engine {
         &self,
         texture: &wgpu::Texture,
         is_scalars: bool,
+        domain_size: f32,
     ) -> Option<(f32, f32, f32, f32, usize, f32, f32)> {
         let g = self.grid_res as usize;
         let raw_row = (g * 8) as u32;
@@ -1504,7 +1568,7 @@ impl Engine {
                             nonzero += 1;
                         }
                         if smoke > 0.001 {
-                            let wy = (y as f32 + 0.5) * (DOMAIN_SIZE / g as f32);
+                            let wy = (y as f32 + 0.5) * (domain_size / g as f32);
                             sum_y += wy * smoke;
                             sum_s += smoke;
                             if smoke > 0.08 && wy > top_y {
@@ -1980,13 +2044,51 @@ mod tests {
     }
 
     /// The WGSL `SimU` struct must mirror this layout; `forces` was
-    /// appended trailing (issue #9) so v0.5.0 offsets stay put.
+    /// appended trailing (issue #9) so v0.5.0 offsets stay put,
+    /// `collider_flags` likewise trailing (issue #33).
     #[test]
     fn sim_uniform_layout_matches_wgsl() {
-        assert_eq!(std::mem::size_of::<super::SimUniform>(), 928);
+        assert_eq!(std::mem::size_of::<super::SimUniform>(), 992);
         assert_eq!(std::mem::offset_of!(super::SimUniform, emitters), 96);
         assert_eq!(std::mem::offset_of!(super::SimUniform, forces), 352);
         assert_eq!(std::mem::offset_of!(super::SimUniform, colliders), 736);
+        assert_eq!(std::mem::offset_of!(super::SimUniform, collider_flags), 928);
+    }
+
+    #[test]
+    fn pack_collider_flags_and_gate() {
+        use crate::params::Collider;
+        let mut p = crate::params::Params::default();
+        assert!(
+            super::pack_collider_flags(&p)
+                .iter()
+                .all(|r| r == &[0.0; 4])
+        );
+        assert!(!super::any_subtractive_collider(&p));
+
+        let a = Collider {
+            subtract_smoke: true,
+            ..Default::default()
+        };
+        let b = Collider {
+            subtract_flame: true,
+            enabled: false,
+            ..Default::default()
+        }; // packed as-is; the gate ignores disabled
+        p.colliders = vec![a, b];
+        let rows = super::pack_collider_flags(&p);
+        assert_eq!(rows[0], [1.0, 0.0, 0.0, 0.0]);
+        assert_eq!(rows[1], [0.0, 1.0, 0.0, 0.0]);
+        assert!(
+            super::any_subtractive_collider(&p),
+            "enabled smoke flag gates on"
+        );
+
+        p.colliders[0].enabled = false;
+        assert!(
+            !super::any_subtractive_collider(&p),
+            "disabled-only flags never dispatch"
+        );
     }
 
     /// The WGSL `RenderU` struct must mirror this layout field-for-field;

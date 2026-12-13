@@ -11,6 +11,7 @@
   "category": "Gas",
   "params": {
     "grid_res": 64,
+    "domain_size": 8.0,
     "substeps": 2,
     "time_scale": 1.0,
     "fps": 60.0,
@@ -94,6 +95,7 @@
     "transparent_background": false,
     "show_floor": true,
     "show_bounds": false,
+    "show_object_outlines": true,
     "auto_quality": true,
     "emitters": [
       {
@@ -114,6 +116,7 @@
       }
     ],
     "forces": [],
-    "colliders": []
+    "colliders": [],
+    "point_lights": []
   }
 }

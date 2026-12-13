@@ -6,8 +6,9 @@
 //! export) are returned in `UiActions`.
 
 use crate::params::{
-    ColliderKind, DOMAIN_SIZE, EmitterShape, ForceKind, MAX_COLLIDERS, MAX_EMITTERS, MAX_FORCES,
-    MAX_POINT_LIGHTS, Params, Preset, category_label, filter_preset_indices, user_exports_dir,
+    ColliderKind, DOMAIN_MAX, DOMAIN_MIN, EmitterShape, ForceKind, MAX_COLLIDERS, MAX_EMITTERS,
+    MAX_FORCES, MAX_POINT_LIGHTS, Params, Preset, category_label, filter_preset_indices,
+    user_exports_dir,
 };
 use egui::{Align, Color32, CornerRadius, Layout, RichText, ScrollArea, Slider, Vec2};
 
@@ -289,6 +290,9 @@ impl AppState {
             // these fields, so taking them from a preset only ever
             // reset the user to defaults. Headless preset loading is
             // deliberately NOT affected (deterministic scripted runs).
+            // `domain_size` is deliberately NOT preserved: it is a
+            // scene field (issue #32) — a preset authored for a
+            // specific domain must resize the box (and resets).
             let prefs = (
                 self.params.transparent_background,
                 self.params.show_floor,
@@ -300,6 +304,7 @@ impl AppState {
                 self.params.exposure,
                 self.params.fps,
                 self.params.loop_frames,
+                self.params.show_object_outlines,
             );
             self.params = p.params.clone();
             self.params.transparent_background = prefs.0;
@@ -312,6 +317,7 @@ impl AppState {
             self.params.exposure = prefs.7;
             self.params.fps = prefs.8;
             self.params.loop_frames = prefs.9;
+            self.params.show_object_outlines = prefs.10;
             self.seed_input = self.params.seed.to_string();
             self.active_preset = p.name.clone();
             self.pending_reset = true;
@@ -518,6 +524,674 @@ fn view_gizmo(
             egui::FontId::proportional(10.0),
             ACCENT,
         );
+    }
+}
+
+// ---------- object outlines (issue #31) ----------
+//
+// Editor-only viewport overlays for the domain box and every physical
+// object (emitters, forces, colliders, point lights). egui paints
+// AFTER the volume blit, so outlines are inherently viewable through
+// the volumetrics; they are never baked into snapshots/sequences
+// (those go through encode_volume only). Geometry is built as pure
+// world-space segments (`build_object_outlines`, unit-tested) and
+// projected by inverting the ray construction in render.wgsl.
+
+type V3 = [f32; 3];
+
+#[derive(Clone, Copy, Debug)]
+struct OutlineSeg {
+    a: V3,
+    b: V3,
+    color: Color32,
+    width: f32,
+}
+
+#[derive(Clone, Debug)]
+struct OutlineLabel {
+    pos: V3,
+    text: String,
+    color: Color32,
+}
+
+fn out_domain() -> Color32 {
+    Color32::from_rgba_unmultiplied(115, 155, 195, 200)
+}
+fn out_emitter() -> Color32 {
+    Color32::from_rgba_unmultiplied(255, 150, 60, 230)
+}
+fn out_force() -> Color32 {
+    Color32::from_rgba_unmultiplied(110, 205, 255, 230)
+}
+fn out_collider() -> Color32 {
+    Color32::from_rgba_unmultiplied(240, 120, 215, 230)
+}
+
+fn vadd(a: V3, b: V3) -> V3 {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+fn vsub(a: V3, b: V3) -> V3 {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+fn vscale(a: V3, s: f32) -> V3 {
+    [a[0] * s, a[1] * s, a[2] * s]
+}
+fn vdot(a: V3, b: V3) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+fn vfinite(a: V3) -> bool {
+    a.iter().all(|v| v.is_finite())
+}
+
+/// Orthonormal (u, v) spanning the plane perpendicular to `axis`:
+/// v = axis × u, so (u, v, axis) is right-handed.
+fn tangent_basis(axis: V3) -> (V3, V3) {
+    let a = crate::camera::norm(axis);
+    let reference = if a[1].abs() < 0.9 {
+        [0.0, 1.0, 0.0]
+    } else {
+        [1.0, 0.0, 0.0]
+    };
+    let u = crate::camera::norm(crate::camera::cross(a, reference));
+    let v = crate::camera::cross(a, u);
+    (u, v)
+}
+
+fn push_seg(segs: &mut Vec<OutlineSeg>, a: V3, b: V3, color: Color32, width: f32) {
+    if vfinite(a) && vfinite(b) {
+        segs.push(OutlineSeg { a, b, color, width });
+    }
+}
+
+/// Arc of the ellipse centre + u·cosθ·ru + v·sinθ·rv, θ from a0 to a1.
+#[allow(clippy::too_many_arguments)]
+fn push_arc(
+    segs: &mut Vec<OutlineSeg>,
+    center: V3,
+    u: V3,
+    v: V3,
+    ru: f32,
+    rv: f32,
+    a0: f32,
+    a1: f32,
+    color: Color32,
+    width: f32,
+) {
+    let sweep = (a1 - a0).abs();
+    let n = ((sweep / (std::f32::consts::TAU / 28.0)).ceil() as i32).clamp(2, 28);
+    let mut prev: Option<V3> = None;
+    for i in 0..=n {
+        let t = a0 + (a1 - a0) * (i as f32 / n as f32);
+        let p = vadd(
+            center,
+            vadd(vscale(u, t.cos() * ru), vscale(v, t.sin() * rv)),
+        );
+        if let Some(q) = prev {
+            push_seg(segs, q, p, color, width);
+        }
+        prev = Some(p);
+    }
+}
+
+fn push_ellipsoid_wire(segs: &mut Vec<OutlineSeg>, center: V3, radii: V3, color: Color32) {
+    let (x, y, z) = ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]);
+    let tau = std::f32::consts::TAU;
+    push_arc(segs, center, x, y, radii[0], radii[1], 0.0, tau, color, 1.5);
+    push_arc(segs, center, x, z, radii[0], radii[2], 0.0, tau, color, 1.5);
+    push_arc(segs, center, y, z, radii[1], radii[2], 0.0, tau, color, 1.5);
+}
+
+fn push_box_wire(segs: &mut Vec<OutlineSeg>, center: V3, half: V3, color: Color32, width: f32) {
+    let c = |sx: f32, sy: f32, sz: f32| vadd(center, [sx * half[0], sy * half[1], sz * half[2]]);
+    let corners = [
+        c(-1.0, -1.0, -1.0),
+        c(1.0, -1.0, -1.0),
+        c(1.0, -1.0, 1.0),
+        c(-1.0, -1.0, 1.0),
+        c(-1.0, 1.0, -1.0),
+        c(1.0, 1.0, -1.0),
+        c(1.0, 1.0, 1.0),
+        c(-1.0, 1.0, 1.0),
+    ];
+    for i in 0..4 {
+        push_seg(segs, corners[i], corners[(i + 1) % 4], color, width);
+        push_seg(segs, corners[i + 4], corners[4 + (i + 1) % 4], color, width);
+        push_seg(segs, corners[i], corners[i + 4], color, width);
+    }
+}
+
+/// Straight arrow: shaft from `from` along unit `dir` for `len`, with a
+/// two-wing head at the tip.
+fn push_arrow(segs: &mut Vec<OutlineSeg>, from: V3, dir: V3, len: f32, color: Color32) {
+    if !(len.is_finite() && len > 0.0) || !vdot(dir, dir).is_finite() {
+        return;
+    }
+    let d = crate::camera::norm(dir);
+    let tip = vadd(from, vscale(d, len));
+    push_seg(segs, from, tip, color, 2.0);
+    let head = (len * 0.28).min(0.35);
+    let (u, _) = tangent_basis(d);
+    let base = vsub(tip, vscale(d, head));
+    let wing = head * 0.5;
+    push_seg(segs, tip, vadd(base, vscale(u, wing)), color, 2.0);
+    push_seg(segs, tip, vsub(base, vscale(u, wing)), color, 2.0);
+}
+
+/// Segment of the line centre ± t·dir clipped to the domain box
+/// [0, domain]³ (slab test); None when it misses the box entirely.
+fn clip_line_to_domain(center: V3, dir: V3, domain: f32) -> Option<(V3, V3)> {
+    let d = crate::camera::norm(dir);
+    let mut t0 = f32::NEG_INFINITY;
+    let mut t1 = f32::INFINITY;
+    for i in 0..3 {
+        if d[i].abs() < 1e-9 {
+            if center[i] < 0.0 || center[i] > domain {
+                return None;
+            }
+        } else {
+            let mut ta = (0.0 - center[i]) / d[i];
+            let mut tb = (domain - center[i]) / d[i];
+            if ta > tb {
+                std::mem::swap(&mut ta, &mut tb);
+            }
+            t0 = t0.max(ta);
+            t1 = t1.min(tb);
+        }
+    }
+    if t1 < t0 {
+        return None;
+    }
+    Some((vadd(center, vscale(d, t0)), vadd(center, vscale(d, t1))))
+}
+
+fn sane_radius(r: f32) -> bool {
+    r.is_finite() && r > 0.0
+}
+
+/// World-space outline segments + labels for the domain box and every
+/// enabled object. Radii replicate the sim shapes (sources.wgsl,
+/// object_forces.wgsl, collider SDFs) so the glyph matches the field
+/// actually applied. Disabled objects are skipped (the point-light
+/// compaction precedent); a disabled object cannot be edited by
+/// dragging its outline anyway.
+fn build_object_outlines(params: &Params) -> (Vec<OutlineSeg>, Vec<OutlineLabel>) {
+    let mut segs = Vec::new();
+    let mut labels = Vec::new();
+    let domain = params.domain();
+    let h = domain / params.grid_res.max(1) as f32;
+    let tau = std::f32::consts::TAU;
+
+    // Domain box: 12 edges of [0, domain]³.
+    push_box_wire(
+        &mut segs,
+        [domain * 0.5, domain * 0.5, domain * 0.5],
+        [domain * 0.5, domain * 0.5, domain * 0.5],
+        out_domain(),
+        1.0,
+    );
+
+    // ---- emitters ----
+    for (i, e) in params.emitters.iter().enumerate() {
+        if !e.enabled || !vfinite(e.position) || !sane_radius(e.radius) {
+            continue;
+        }
+        let c = e.position;
+        let r = e.radius;
+        let hh = (e.height * 0.5).max(h * 1.5);
+        match e.shape {
+            EmitterShape::Disc => {
+                push_ellipsoid_wire(&mut segs, c, [r, (r * 0.45).max(h * 1.5), r], out_emitter())
+            }
+            EmitterShape::Sphere => push_ellipsoid_wire(&mut segs, c, [r, r, r], out_emitter()),
+            EmitterShape::Box => push_box_wire(&mut segs, c, [r, hh, r], out_emitter(), 1.5),
+            EmitterShape::Cylinder => {
+                for sy in [-1.0, 1.0] {
+                    push_arc(
+                        &mut segs,
+                        vadd(c, [0.0, sy * hh, 0.0]),
+                        [1.0, 0.0, 0.0],
+                        [0.0, 0.0, 1.0],
+                        r,
+                        r,
+                        0.0,
+                        tau,
+                        out_emitter(),
+                        1.5,
+                    );
+                }
+                for sx in [-1.0, 0.0, 1.0] {
+                    for sz in [-1.0, 0.0, 1.0] {
+                        if (sx == 0.0) == (sz == 0.0) {
+                            continue;
+                        }
+                        push_seg(
+                            &mut segs,
+                            vadd(c, [sx * r, -hh, sz * r]),
+                            vadd(c, [sx * r, hh, sz * r]),
+                            out_emitter(),
+                            1.5,
+                        );
+                    }
+                }
+            }
+            EmitterShape::Capsule => {
+                let seg_half = (e.height * 0.5 - r).max(0.0);
+                for sy in [-1.0, 1.0] {
+                    push_arc(
+                        &mut segs,
+                        vadd(c, [0.0, sy * seg_half, 0.0]),
+                        [1.0, 0.0, 0.0],
+                        [0.0, 0.0, 1.0],
+                        r,
+                        r,
+                        0.0,
+                        tau,
+                        out_emitter(),
+                        1.5,
+                    );
+                }
+                // Meridians: straight sides + semicircular caps.
+                for u in [[1.0, 0.0, 0.0], [0.0, 0.0, 1.0]] {
+                    for s in [-1.0, 1.0] {
+                        let a = vadd(c, vadd(vscale(u, s * r), [0.0, -seg_half, 0.0]));
+                        let b = vadd(c, vadd(vscale(u, s * r), [0.0, seg_half, 0.0]));
+                        push_seg(&mut segs, a, b, out_emitter(), 1.5);
+                        push_arc(
+                            &mut segs,
+                            vadd(c, [0.0, seg_half, 0.0]),
+                            u,
+                            [0.0, 1.0, 0.0],
+                            r,
+                            r,
+                            if s > 0.0 { 0.0 } else { std::f32::consts::PI },
+                            if s > 0.0 { std::f32::consts::PI } else { tau },
+                            out_emitter(),
+                            1.5,
+                        );
+                        push_arc(
+                            &mut segs,
+                            vadd(c, [0.0, -seg_half, 0.0]),
+                            u,
+                            [0.0, 1.0, 0.0],
+                            r,
+                            r,
+                            if s > 0.0 { std::f32::consts::PI } else { 0.0 },
+                            if s > 0.0 { tau } else { std::f32::consts::PI },
+                            out_emitter(),
+                            1.5,
+                        );
+                    }
+                }
+            }
+        }
+        // Up-draught arrow (sources.wgsl: vel.y += 2.4·rate·dt·fall).
+        let up_len = (0.6 + 0.3 * e.rate).min(domain * 0.6);
+        push_arrow(&mut segs, c, [0.0, 1.0, 0.0], up_len, out_emitter());
+        // Swirl arc (tangent = rel × +Y; increasing angle in XZ).
+        if e.swirl.is_finite() && e.swirl > 0.05 {
+            let arc_r = r.max(0.2);
+            let sweep = tau * 0.66;
+            push_arc(
+                &mut segs,
+                c,
+                [1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0],
+                arc_r,
+                arc_r,
+                0.0,
+                sweep,
+                out_emitter(),
+                2.0,
+            );
+            let tangent = [-sweep.sin(), 0.0, sweep.cos()];
+            let end = vadd(c, [sweep.cos() * arc_r, 0.0, sweep.sin() * arc_r]);
+            push_arrow(&mut segs, end, tangent, 0.3, out_emitter());
+        }
+        labels.push(OutlineLabel {
+            pos: c,
+            text: format!("E{}", i + 1),
+            color: out_emitter(),
+        });
+    }
+
+    // ---- force objects ----
+    for (i, f) in params.forces.iter().enumerate() {
+        if !f.enabled || !vfinite(f.position) || !sane_radius(f.radius) {
+            continue;
+        }
+        let c = f.position;
+        let r = f.radius;
+        let axis = crate::camera::norm(f.axis);
+        match f.kind {
+            ForceKind::Point => {
+                push_ellipsoid_wire(&mut segs, c, [r, r, r], out_force());
+                // Six pole arrows: outward = repel (+), inward = attract (−).
+                let sign = if f.strength >= 0.0 { 1.0 } else { -1.0 };
+                let len = (0.4 + 0.012 * f.strength.abs()).min(1.6);
+                for d in [
+                    [1.0, 0.0, 0.0],
+                    [-1.0, 0.0, 0.0],
+                    [0.0, 1.0, 0.0],
+                    [0.0, -1.0, 0.0],
+                    [0.0, 0.0, 1.0],
+                    [0.0, 0.0, -1.0],
+                ] {
+                    if sign > 0.0 {
+                        push_arrow(&mut segs, vadd(c, vscale(d, r * 0.25)), d, len, out_force());
+                    } else {
+                        push_arrow(
+                            &mut segs,
+                            vadd(c, vscale(d, r * 0.25 + len)),
+                            vscale(d, -1.0),
+                            len,
+                            out_force(),
+                        );
+                    }
+                }
+            }
+            ForceKind::Vortex => {
+                let (u, v) = tangent_basis(axis);
+                let finite = f.axial_half_len.is_finite() && f.axial_half_len > 0.01;
+                let sign = if f.strength >= 0.0 { 1.0 } else { -1.0 };
+                // Force tangent is sign·cross(perp, axis) = −sign·d(perp)/dθ
+                // in the (u, v, axis) frame: positive spins at decreasing θ.
+                let sweep = -sign * tau * 0.75;
+                push_arc(&mut segs, c, u, v, r, r, 0.0, sweep, out_force(), 2.0);
+                let perp_end = vadd(vscale(u, sweep.cos()), vscale(v, sweep.sin()));
+                let tangent = vscale(crate::camera::cross(perp_end, axis), sign);
+                push_arrow(
+                    &mut segs,
+                    vadd(c, vscale(perp_end, r)),
+                    tangent,
+                    0.3,
+                    out_force(),
+                );
+                if finite {
+                    for s in [-1.0, 1.0] {
+                        push_arc(
+                            &mut segs,
+                            vadd(c, vscale(axis, s * f.axial_half_len)),
+                            u,
+                            v,
+                            r,
+                            r,
+                            0.0,
+                            tau,
+                            out_force(),
+                            1.5,
+                        );
+                    }
+                    push_seg(
+                        &mut segs,
+                        vadd(c, vscale(axis, -f.axial_half_len)),
+                        vadd(c, vscale(axis, f.axial_half_len)),
+                        out_force(),
+                        1.0,
+                    );
+                } else if let Some((a, b)) = clip_line_to_domain(c, axis, domain) {
+                    push_seg(&mut segs, a, b, out_force(), 1.0);
+                }
+            }
+            ForceKind::Line => {
+                let hl = if f.axial_half_len.is_finite() && f.axial_half_len > 0.05 {
+                    f.axial_half_len
+                } else {
+                    r.max(0.3)
+                };
+                let (a, b) = (vadd(c, vscale(axis, -hl)), vadd(c, vscale(axis, hl)));
+                let (u, v) = tangent_basis(axis);
+                for end in [a, b] {
+                    push_arc(&mut segs, end, u, v, r, r, 0.0, tau, out_force(), 1.5);
+                }
+                // Duct arrow along the segment: head downstream.
+                if f.strength >= 0.0 {
+                    push_arrow(&mut segs, a, axis, 2.0 * hl, out_force());
+                } else {
+                    push_arrow(&mut segs, b, vscale(axis, -1.0), 2.0 * hl, out_force());
+                }
+            }
+        }
+        labels.push(OutlineLabel {
+            pos: c,
+            text: format!("F{}", i + 1),
+            color: out_force(),
+        });
+    }
+
+    // ---- colliders ----
+    for (i, col) in params.colliders.iter().enumerate() {
+        if !col.enabled || !vfinite(col.position) {
+            continue;
+        }
+        let c = col.position;
+        match col.kind {
+            ColliderKind::Sphere => {
+                if sane_radius(col.radius) {
+                    push_ellipsoid_wire(&mut segs, c, [col.radius; 3], out_collider());
+                }
+            }
+            ColliderKind::Box => {
+                if col.size.iter().all(|s| s.is_finite() && *s > 0.0) {
+                    push_box_wire(
+                        &mut segs,
+                        c,
+                        [col.size[0] * 0.5, col.size[1] * 0.5, col.size[2] * 0.5],
+                        out_collider(),
+                        1.5,
+                    );
+                }
+            }
+            ColliderKind::Plane => {
+                // Solid is opposite the normal: 4×4-unit patch at the
+                // surface + arrow into the free side (+normal).
+                let n = crate::camera::norm(col.normal);
+                let (u, v) = tangent_basis(n);
+                let half_patch = 2.0f32;
+                let corners = [
+                    vadd(c, vadd(vscale(u, -half_patch), vscale(v, -half_patch))),
+                    vadd(c, vadd(vscale(u, half_patch), vscale(v, -half_patch))),
+                    vadd(c, vadd(vscale(u, half_patch), vscale(v, half_patch))),
+                    vadd(c, vadd(vscale(u, -half_patch), vscale(v, half_patch))),
+                ];
+                for k in 0..4 {
+                    push_seg(
+                        &mut segs,
+                        corners[k],
+                        corners[(k + 1) % 4],
+                        out_collider(),
+                        1.5,
+                    );
+                }
+                push_arrow(&mut segs, c, n, 1.5, out_collider());
+            }
+        }
+        labels.push(OutlineLabel {
+            pos: c,
+            text: format!("C{}", i + 1),
+            color: out_collider(),
+        });
+    }
+
+    // ---- point lights ----
+    for (i, l) in params.point_lights.iter().enumerate() {
+        if !l.enabled || !vfinite(l.position) || !sane_radius(l.range) {
+            continue;
+        }
+        let c = l.position;
+        let to_byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0) as u8;
+        let color = Color32::from_rgba_unmultiplied(
+            to_byte(l.color[0]),
+            to_byte(l.color[1]),
+            to_byte(l.color[2]),
+            220,
+        );
+        push_ellipsoid_wire(&mut segs, c, [l.range; 3], color);
+        // Centre marker: three short axis ticks.
+        let m = 0.18f32;
+        for d in [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]] {
+            push_seg(
+                &mut segs,
+                vsub(c, vscale(d, m)),
+                vadd(c, vscale(d, m)),
+                color,
+                2.0,
+            );
+        }
+        labels.push(OutlineLabel {
+            pos: c,
+            text: format!("L{}", i + 1),
+            color,
+        });
+    }
+
+    (segs, labels)
+}
+
+/// View-space projection matching render.wgsl's ray construction
+/// (perspective: rd ∝ fwd + right·ndc.x·tanHalf·aspect + up·ndc.y·tanHalf;
+/// ortho: halfH = dist·tanHalf, halfW = halfH·aspect).
+struct ViewProj {
+    eye: V3,
+    fwd: V3,
+    right: V3,
+    up: V3,
+    tan_half: f32,
+    aspect: f32,
+    ortho: bool,
+    dist: f32,
+}
+
+impl ViewProj {
+    fn to_view(&self, p: V3) -> (f32, f32, f32) {
+        let rel = vsub(p, self.eye);
+        (
+            vdot(rel, self.right),
+            vdot(rel, self.up),
+            vdot(rel, self.fwd),
+        )
+    }
+
+    fn ndc(&self, x: f32, y: f32, depth: f32) -> Option<(f32, f32)> {
+        if self.ortho {
+            let half_h = self.dist * self.tan_half;
+            if !(half_h > 0.0 && half_h.is_finite()) {
+                return None;
+            }
+            Some((x / (half_h * self.aspect), y / half_h))
+        } else {
+            if !(depth > 1e-3 && self.tan_half > 0.0) {
+                return None;
+            }
+            Some((
+                x / (depth * self.tan_half * self.aspect),
+                y / (depth * self.tan_half),
+            ))
+        }
+    }
+
+    fn project(&self, p: V3, rect: egui::Rect) -> Option<egui::Pos2> {
+        let (x, y, depth) = self.to_view(p);
+        let (nx, ny) = self.ndc(x, y, depth)?;
+        Some(egui::pos2(
+            rect.min.x + (nx + 1.0) * 0.5 * rect.width(),
+            rect.min.y + (1.0 - ny) * 0.5 * rect.height(),
+        ))
+    }
+
+    /// Project a world segment, clipping to the near plane in
+    /// perspective (ortho keeps both ends, like the parallel rays).
+    fn project_segment(&self, a: V3, b: V3, rect: egui::Rect) -> Option<(egui::Pos2, egui::Pos2)> {
+        let (ax, ay, az) = self.to_view(a);
+        let (bx, by, bz) = self.to_view(b);
+        if self.ortho {
+            let pa = self.ndc(ax, ay, az).map(|(nx, ny)| {
+                egui::pos2(
+                    rect.min.x + (nx + 1.0) * 0.5 * rect.width(),
+                    rect.min.y + (1.0 - ny) * 0.5 * rect.height(),
+                )
+            })?;
+            let pb = self.ndc(bx, by, bz).map(|(nx, ny)| {
+                egui::pos2(
+                    rect.min.x + (nx + 1.0) * 0.5 * rect.width(),
+                    rect.min.y + (1.0 - ny) * 0.5 * rect.height(),
+                )
+            })?;
+            Some((pa, pb))
+        } else {
+            let near = 0.1f32;
+            let (a2, b2) = match (az >= near, bz >= near) {
+                (true, true) => ((ax, ay, az), (bx, by, bz)),
+                (false, false) => return None,
+                (true, false) => {
+                    let t = (near - az) / (bz - az);
+                    ((ax, ay, az), (ax + (bx - ax) * t, ay + (by - ay) * t, near))
+                }
+                (false, true) => {
+                    let t = (near - bz) / (az - bz);
+                    ((ax + (bx - ax) * t, ay + (by - ay) * t, near), (bx, by, bz))
+                }
+            };
+            let pa = self.project_view(a2, rect)?;
+            let pb = self.project_view(b2, rect)?;
+            Some((pa, pb))
+        }
+    }
+
+    fn project_view(&self, v: (f32, f32, f32), rect: egui::Rect) -> Option<egui::Pos2> {
+        let (nx, ny) = self.ndc(v.0, v.1, v.2)?;
+        Some(egui::pos2(
+            rect.min.x + (nx + 1.0) * 0.5 * rect.width(),
+            rect.min.y + (1.0 - ny) * 0.5 * rect.height(),
+        ))
+    }
+}
+
+fn object_outlines_overlay(
+    ui: &egui::Ui,
+    viewport: egui::Rect,
+    state: &AppState,
+    camera: &crate::camera::CameraRig,
+) {
+    if viewport.width() <= 1.0 || viewport.height() <= 1.0 {
+        return;
+    }
+    let (fwd, right, up) = camera.basis();
+    let view = ViewProj {
+        eye: camera.eye(),
+        fwd,
+        right,
+        up,
+        tan_half: (state.params.camera_fov_deg * 0.5).to_radians().tan(),
+        aspect: viewport.width() / viewport.height(),
+        ortho: camera.ortho,
+        dist: camera.current.dist,
+    };
+    let (segs, labels) = build_object_outlines(&state.params);
+    let painter = ui.painter_at(viewport);
+    for s in &segs {
+        if let Some((pa, pb)) = view.project_segment(s.a, s.b, viewport) {
+            painter.line_segment([pa, pb], egui::Stroke::new(s.width, s.color));
+        }
+    }
+    for label in &labels {
+        if let Some(p) = view.project(label.pos, viewport) {
+            let at = p + egui::vec2(7.0, -7.0);
+            // Dark halo so the label reads over bright smoke/flame.
+            painter.text(
+                at + egui::vec2(1.0, 1.0),
+                Align2::LEFT_CENTER,
+                &label.text,
+                egui::FontId::proportional(11.0),
+                Color32::from_rgba_unmultiplied(0, 0, 0, 170),
+            );
+            painter.text(
+                at,
+                Align2::LEFT_CENTER,
+                &label.text,
+                egui::FontId::proportional(11.0),
+                label.color,
+            );
+        }
     }
 }
 
@@ -1050,6 +1724,22 @@ pub fn draw(
                                 .color(TEXT_MUTED)
                                 .size(11.0),
                         );
+                        slider_f32(
+                            ui,
+                            "Domain size",
+                            &mut state.params.domain_size,
+                            (DOMAIN_MIN, DOMAIN_MAX),
+                            "",
+                        );
+                        ui.label(
+                            RichText::new(
+                                "Cubic domain edge (floor at y=0). Resizing resets \
+                                 the sim; object positions are absolute world units \
+                                 and are not rescaled.",
+                            )
+                            .color(TEXT_MUTED)
+                            .size(11.0),
+                        );
                         if state.params.grid_res >= 128 {
                             // 7 field textures (vel×2, scalars×2, pressure×2, div)
                             // of res^3 × 8 bytes (rgba16float).
@@ -1422,12 +2112,23 @@ pub fn draw(
                                 RichText::new("Domain bounds").color(TEXT_MAIN).size(12.5),
                             );
                             ui.checkbox(
+                                &mut state.params.show_object_outlines,
+                                RichText::new("Object outlines (viewport only)")
+                                    .color(TEXT_MAIN)
+                                    .size(12.5),
+                            );
+                            ui.checkbox(
                                 &mut state.params.auto_quality,
                                 RichText::new("Auto quality (adaptive steps & scale)")
                                     .color(TEXT_MAIN)
                                     .size(12.5),
                             );
                         });
+
+                    // Domain-relative slider ranges (issue #32) for the
+                    // object sections below; captured after the
+                    // Simulation section processed this frame's slider.
+                    let domain = state.params.domain();
 
                     // Emitters (need &mut access to the vec; borrow carefully)
                     let mut remove_idx: Option<usize> = None;
@@ -1487,14 +2188,14 @@ pub fn draw(
                                     ui,
                                     "Position X",
                                     &mut e.position[0],
-                                    (0.0, DOMAIN_SIZE),
+                                    (0.0, domain),
                                     "",
                                 );
                                 slider_f32(
                                     ui,
                                     "Position Z",
                                     &mut e.position[2],
-                                    (0.0, DOMAIN_SIZE),
+                                    (0.0, domain),
                                     "",
                                 );
                                 slider_f32(ui, "Base height Y", &mut e.position[1], (0.0, 2.0), "");
@@ -1512,7 +2213,7 @@ pub fn draw(
                             if ui.button("Add emitter").clicked()
                                 && state.params.emitters.len() < MAX_EMITTERS
                             {
-                                let c = DOMAIN_SIZE * 0.5;
+                                let c = domain * 0.5;
                                 state.params.emitters.push(crate::params::Emitter::new(
                                     [c + 1.0, 0.15, c - 0.7],
                                     0.6,
@@ -1525,7 +2226,7 @@ pub fn draw(
                             }
                             if ui.button("Centre all").clicked() {
                                 for e in &mut state.params.emitters {
-                                    e.position = [DOMAIN_SIZE * 0.5, 0.15, DOMAIN_SIZE * 0.5];
+                                    e.position = [domain * 0.5, 0.15, domain * 0.5];
                                 }
                             }
                         });
@@ -1588,9 +2289,9 @@ pub fn draw(
                                 {
                                     f.axial_half_len = 2.0;
                                 }
-                                slider_f32(ui, "Position X", &mut f.position[0], (0.0, DOMAIN_SIZE), "");
-                                slider_f32(ui, "Position Y", &mut f.position[1], (0.0, DOMAIN_SIZE), "");
-                                slider_f32(ui, "Position Z", &mut f.position[2], (0.0, DOMAIN_SIZE), "");
+                                slider_f32(ui, "Position X", &mut f.position[0], (0.0, domain), "");
+                                slider_f32(ui, "Position Y", &mut f.position[1], (0.0, domain), "");
+                                slider_f32(ui, "Position Z", &mut f.position[2], (0.0, domain), "");
                                 slider_f32(ui, "Radius", &mut f.radius, (0.05, 4.0), "");
                                 slider_f32(ui, "Strength", &mut f.strength, (-80.0, 80.0), "");
                                 ui.label(
@@ -1629,7 +2330,7 @@ pub fn draw(
                         {
                             state.params.forces.push(crate::params::ForceObject::new(
                                 ForceKind::Point,
-                                [DOMAIN_SIZE * 0.5, 4.5, DOMAIN_SIZE * 0.5],
+                                [domain * 0.5, domain * 0.5625, domain * 0.5],
                                 1.5,
                                 -20.0,
                             ));
@@ -1683,9 +2384,9 @@ pub fn draw(
                                             }
                                         });
                                 });
-                                slider_f32(ui, "Position X", &mut c.position[0], (-2.0, 10.0), "");
-                                slider_f32(ui, "Position Y", &mut c.position[1], (-2.0, 10.0), "");
-                                slider_f32(ui, "Position Z", &mut c.position[2], (-2.0, 10.0), "");
+                                slider_f32(ui, "Position X", &mut c.position[0], (-2.0, domain + 2.0), "");
+                                slider_f32(ui, "Position Y", &mut c.position[1], (-2.0, domain + 2.0), "");
+                                slider_f32(ui, "Position Z", &mut c.position[2], (-2.0, domain + 2.0), "");
                                 match c.kind {
                                     ColliderKind::Sphere => {
                                         slider_f32(ui, "Radius", &mut c.radius, (0.05, 4.0), "");
@@ -1709,6 +2410,30 @@ pub fn draw(
                                     }
                                 }
                                 slider_f32(ui, "Friction", &mut c.friction, (0.0, 1.0), "");
+                                ui.horizontal(|ui| {
+                                    ui.checkbox(
+                                        &mut c.subtract_smoke,
+                                        RichText::new("Subtract smoke")
+                                            .color(TEXT_MAIN)
+                                            .size(12.5),
+                                    );
+                                    ui.checkbox(
+                                        &mut c.subtract_flame,
+                                        RichText::new("Subtract flame")
+                                            .color(TEXT_MAIN)
+                                            .size(12.5),
+                                    );
+                                });
+                                if c.subtract_smoke || c.subtract_flame {
+                                    ui.label(
+                                        RichText::new(
+                                            "Flagged channels are removed on contact \
+                                             (2-cell band); don't overlap emitters",
+                                        )
+                                        .color(TEXT_MUTED)
+                                        .size(11.0),
+                                    );
+                                }
                             });
                         }
                         if ui.button("Add collider").clicked()
@@ -1755,9 +2480,9 @@ pub fn draw(
                                     );
                                 });
                                 color_row(ui, "Colour", &mut l.color);
-                                slider_f32(ui, "Position X", &mut l.position[0], (-4.0, 12.0), "");
-                                slider_f32(ui, "Position Y", &mut l.position[1], (-4.0, 12.0), "");
-                                slider_f32(ui, "Position Z", &mut l.position[2], (-4.0, 12.0), "");
+                                slider_f32(ui, "Position X", &mut l.position[0], (-4.0, domain + 4.0), "");
+                                slider_f32(ui, "Position Y", &mut l.position[1], (-4.0, domain + 4.0), "");
+                                slider_f32(ui, "Position Z", &mut l.position[2], (-4.0, domain + 4.0), "");
                                 slider_f32(ui, "Intensity", &mut l.intensity, (0.0, 8.0), "");
                                 slider_f32(ui, "Range", &mut l.range, (0.25, 16.0), "");
                             });
@@ -1772,7 +2497,7 @@ pub fn draw(
                         {
                             state.params.point_lights.push(
                                 crate::params::PointLight::new(
-                                    [6.0, 3.0, 2.0],
+                                    [domain * 0.75, domain * 0.375, 2.0],
                                     [1.0, 0.75, 0.45],
                                     2.0,
                                     8.0,
@@ -1919,6 +2644,11 @@ pub fn draw(
                 actions.frame_camera = true;
             }
             view_gizmo(ui, rect, state, camera);
+            // Object/domain outlines (issue #31): egui paints over
+            // the volume, so they stay visible through the smoke.
+            if state.params.show_object_outlines {
+                object_outlines_overlay(ui, rect, state, camera);
+            }
         });
 
     if state.pending_reset {
@@ -1972,8 +2702,11 @@ mod tests {
         cur.exposure = 2.5;
         cur.fps = 24.0;
         cur.loop_frames = 90;
+        cur.show_object_outlines = false;
+        cur.domain_size = 12.0;
         // Preset: opposite prefs + different scene content.
         let mut pp = Params::default();
+        pp.domain_size = 6.0;
         pp.buoyancy = 9.0;
         pp.seed = 42;
         pp.fire_palette = 2;
@@ -2001,6 +2734,12 @@ mod tests {
         assert!((state.params.exposure - 2.5).abs() < 1e-6);
         assert!((state.params.fps - 24.0).abs() < 1e-6);
         assert_eq!(state.params.loop_frames, 90);
+        assert!(
+            !state.params.show_object_outlines,
+            "outlines pref preserved"
+        );
+        // Domain is a scene field (issue #32): the preset's wins.
+        assert!((state.params.domain_size - 6.0).abs() < 1e-6);
 
         // Switch away and back: prefs still the user's originals.
         state.apply_preset(1);
@@ -2032,6 +2771,128 @@ mod tests {
                 .iter()
                 .all(|f| !f.extension().starts_with('.'))
         );
+    }
+
+    fn snapped_default_rig() -> crate::camera::CameraRig {
+        let mut rig = crate::camera::CameraRig::new();
+        rig.snap();
+        rig
+    }
+
+    fn default_view(rig: &crate::camera::CameraRig, rect: egui::Rect) -> super::ViewProj {
+        let (fwd, right, up) = rig.basis();
+        super::ViewProj {
+            eye: rig.eye(),
+            fwd,
+            right,
+            up,
+            tan_half: (50.0f32 * 0.5).to_radians().tan(),
+            aspect: rect.width() / rect.height(),
+            ortho: rig.ortho,
+            dist: rig.current.dist,
+        }
+    }
+
+    #[test]
+    fn outline_projection_centres_the_camera_target() {
+        let rig = snapped_default_rig();
+        let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
+        let view = default_view(&rig, rect);
+        // The camera target lies on the view axis: must land dead centre.
+        let p = view.project(rig.current.target, rect).expect("in front");
+        assert!((p.x - 400.0).abs() < 0.5, "x={}", p.x);
+        assert!((p.y - 300.0).abs() < 0.5, "y={}", p.y);
+        // Behind the eye: no projection (perspective).
+        let behind = vsub(rig.eye(), vscale(rig.basis().0, 2.0));
+        assert!(view.project(behind, rect).is_none());
+        // A point above the target (+up in view space) lands higher.
+        let above = vadd(rig.current.target, vscale(rig.basis().2, 1.0));
+        let pa = view.project(above, rect).expect("in front");
+        assert!(
+            pa.y < 300.0,
+            "above-target point must be up-screen: {}",
+            pa.y
+        );
+    }
+
+    #[test]
+    fn outline_projection_ortho_matches_frustum_at_target() {
+        let mut rig = snapped_default_rig();
+        rig.ortho = true;
+        let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
+        let view = default_view(&rig, rect);
+        let p = view
+            .project(rig.current.target, rect)
+            .expect("ortho centre");
+        assert!((p.x - 400.0).abs() < 0.5 && (p.y - 300.0).abs() < 0.5);
+        // One half-height above the target along view-up = top edge.
+        let half_h = rig.current.dist * (25.0f32).to_radians().tan();
+        let top_point = vadd(rig.current.target, vscale(rig.basis().2, half_h));
+        let pt = view.project(top_point, rect).expect("ortho top");
+        assert!(pt.y.abs() < 0.5, "y={}", pt.y);
+    }
+
+    #[test]
+    fn outline_builders_cover_each_object_kind() {
+        use crate::params::{Collider, ColliderKind, ForceKind, ForceObject, PointLight};
+        let mut p = Params::default();
+        p.emitters.clear();
+        p.domain_size = 12.0;
+        // Empty scene: just the 12 domain-box edges, no labels.
+        let (segs, labels) = super::build_object_outlines(&p);
+        assert_eq!(segs.len(), 12);
+        assert!(labels.is_empty());
+
+        // One of each enabled object kind.
+        p.emitters.push(crate::params::Emitter::new(
+            [6.0, 0.2, 6.0],
+            1.0,
+            2.0,
+            1.0,
+            1.0,
+            0.5,
+            0.5,
+        ));
+        let mut vortex = ForceObject::new(ForceKind::Vortex, [6.0, 5.0, 6.0], 1.2, 2.0);
+        vortex.axis = [0.0, 1.0, 0.0];
+        vortex.axial_half_len = 2.0;
+        let mut duct = ForceObject::new(ForceKind::Line, [6.0, 3.0, 6.0], 0.8, -4.0);
+        duct.axis = [1.0, 0.0, 0.0];
+        duct.axial_half_len = 1.5;
+        p.forces = vec![vortex, duct];
+        let plane = Collider {
+            kind: ColliderKind::Plane,
+            position: [6.0, 9.0, 6.0],
+            normal: [0.0, -1.0, 0.0], // ceiling: solid above
+            ..Default::default()
+        };
+        p.colliders = vec![plane];
+        p.point_lights = vec![PointLight::new([9.0, 6.0, 3.0], [1.0, 0.8, 0.5], 2.0, 5.0)];
+        let (segs, labels) = super::build_object_outlines(&p);
+        let texts: Vec<&str> = labels.iter().map(|l| l.text.as_str()).collect();
+        assert_eq!(texts, vec!["E1", "F1", "F2", "C1", "L1"]);
+        assert!(segs.len() > 40, "geometry for every kind: {}", segs.len());
+        assert!(
+            segs.iter().all(|s| vfinite(s.a) && vfinite(s.b)),
+            "no non-finite segments"
+        );
+
+        // Disabled objects produce nothing (domain only again).
+        for e in &mut p.emitters {
+            e.enabled = false;
+        }
+        for f in &mut p.forces {
+            f.enabled = false;
+        }
+        for c in &mut p.colliders {
+            c.enabled = false;
+        }
+        for l in &mut p.point_lights {
+            l.enabled = false;
+        }
+        let (segs, labels) = super::build_object_outlines(&p);
+        assert_eq!(segs.len(), 12);
+        assert!(labels.is_empty());
     }
 
     #[test]

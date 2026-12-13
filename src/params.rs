@@ -6,9 +6,15 @@
 
 use serde::{Deserialize, Serialize};
 
-/// Edge length of the cubic simulation domain in world units.  The floor is
-/// the `y = 0` face; flames rise towards `y = DOMAIN_SIZE`.
+/// Default edge length of the cubic simulation domain in world units.
+/// The floor is the `y = 0` face; flames rise towards `y = domain_size`.
+/// Per-preset resizable since issue #32 (`Params::domain_size`); this
+/// const remains the default that legacy preset JSONs load as.
 pub const DOMAIN_SIZE: f32 = 8.0;
+/// Resizable-domain limits (issue #32), enforced in `Params::clamp()`
+/// and by the GUI slider range.
+pub const DOMAIN_MIN: f32 = 2.0;
+pub const DOMAIN_MAX: f32 = 32.0;
 /// Maximum emitters the GPU shaders accept.
 pub const MAX_EMITTERS: usize = 4;
 /// Maximum force objects the GPU shaders accept (issue #9).
@@ -77,7 +83,9 @@ impl ColliderKind {
 
 /// An analytic solid the flow cannot penetrate (issue #10), enforced
 /// as an SDF in the forces and advect passes; scalars inside are
-/// killed each substep. `Plane` is an infinite half-space: the solid
+/// killed each substep. With `subtract_smoke`/`subtract_flame`
+/// (issue #33) flagged channels are also removed in a 2-cell contact
+/// band around the surface. `Plane` is an infinite half-space: the solid
 /// is the side opposite `normal` (a ceiling at y=6 needs normal
 /// [0,-1,0]). Shape-conditional fields are ignored by other kinds
 /// (like `Emitter.height`).
@@ -102,6 +110,16 @@ pub struct Collider {
     /// into-solid velocity component is removed), 1 = sticky.
     #[serde(default = "default_friction")]
     pub friction: f32,
+    /// Subtractive collider (issue #33): smoke density reaching the
+    /// contact band (surface ± 2 cells) is removed entirely. Flame
+    /// (fuel + temperature) is unaffected and keeps burning.
+    #[serde(default)]
+    pub subtract_smoke: bool,
+    /// Subtractive collider (issue #33): flame reaching the contact
+    /// band is removed entirely — fuel and temperature are both
+    /// zeroed, so nothing reignites downstream; smoke passes on cold.
+    #[serde(default)]
+    pub subtract_flame: bool,
 }
 
 impl Default for Collider {
@@ -114,6 +132,8 @@ impl Default for Collider {
             size: default_collider_size(),
             normal: default_y_axis(),
             friction: default_friction(),
+            subtract_smoke: false,
+            subtract_flame: false,
         }
     }
 }
@@ -385,6 +405,12 @@ pub struct Params {
     // ---- simulation (GPU stable-fluids grid) ----
     /// Grid resolution per axis: 48 / 64 / 96 / 128.
     pub grid_res: u32,
+    /// Cubic domain edge length in world units (issue #32; floor at
+    /// y=0). Object positions are absolute world coordinates — they
+    /// are NOT rescaled when the domain changes. Default 8.0 keeps
+    /// legacy presets bit-identical.
+    #[serde(default = "default_domain_size")]
+    pub domain_size: f32,
     /// Sim sub-steps per displayed frame.
     pub substeps: u32,
     /// 0..=4 multiplier on the frame timestep.
@@ -490,6 +516,11 @@ pub struct Params {
     pub transparent_background: bool,
     pub show_floor: bool,
     pub show_bounds: bool,
+    /// Viewport editor overlays for emitters/forces/colliders/point
+    /// lights and the domain box (issue #31). Editor-only: never
+    /// baked into snapshots/sequences/FLIPBOOK exports.
+    #[serde(default = "default_true")]
+    pub show_object_outlines: bool,
     /// Automatically trade raymarch steps for frame-rate.
     pub auto_quality: bool,
     // ---- emitters ----
@@ -521,6 +552,10 @@ fn default_fps() -> f32 {
     60.0
 }
 
+fn default_domain_size() -> f32 {
+    DOMAIN_SIZE
+}
+
 fn default_sun_direction() -> [f32; 3] {
     [-0.45, 0.75, -0.40]
 }
@@ -539,6 +574,7 @@ impl Default for Params {
     fn default() -> Self {
         Self {
             grid_res: 64,
+            domain_size: DOMAIN_SIZE,
             substeps: 2,
             time_scale: 1.0,
             fps: default_fps(),
@@ -584,6 +620,7 @@ impl Default for Params {
             transparent_background: false,
             show_floor: true,
             show_bounds: false,
+            show_object_outlines: true,
             auto_quality: true,
             emitters: vec![Emitter::default()],
             forces: Vec::new(),
@@ -596,6 +633,12 @@ impl Default for Params {
 impl Params {
     /// Clamp every field into a sane range (used after JSON load / UI edits).
     pub fn clamp(&mut self) {
+        // Domain first (issue #32): object position clamps below are
+        // relative to it. Degenerate values reset like fps.
+        if !self.domain_size.is_finite() || self.domain_size <= 0.0 {
+            self.domain_size = DOMAIN_SIZE;
+        }
+        self.domain_size = self.domain_size.clamp(DOMAIN_MIN, DOMAIN_MAX);
         self.grid_res = self.grid_res.clamp(32, 256);
         self.substeps = self.substeps.clamp(1, 8);
         self.time_scale = self.time_scale.clamp(0.0, 4.0);
@@ -655,9 +698,9 @@ impl Params {
         self.emitters.truncate(MAX_EMITTERS);
         for e in &mut self.emitters {
             for p in &mut e.position {
-                *p = p.clamp(-1.0, DOMAIN_SIZE + 1.0);
+                *p = p.clamp(-1.0, self.domain_size + 1.0);
             }
-            e.position[1] = e.position[1].clamp(0.0, DOMAIN_SIZE);
+            e.position[1] = e.position[1].clamp(0.0, self.domain_size);
             e.radius = e.radius.clamp(0.05, 3.5);
             e.height = e.height.clamp(0.1, 4.0);
             e.rate = e.rate.clamp(0.0, 5.0);
@@ -669,7 +712,7 @@ impl Params {
         self.forces.truncate(MAX_FORCES);
         for f in &mut self.forces {
             for p in &mut f.position {
-                *p = p.clamp(-1.0, DOMAIN_SIZE + 1.0);
+                *p = p.clamp(-1.0, self.domain_size + 1.0);
             }
             f.radius = f.radius.clamp(0.05, 4.0);
             f.strength = f.strength.clamp(-150.0, 150.0);
@@ -684,7 +727,7 @@ impl Params {
         self.colliders.truncate(MAX_COLLIDERS);
         for c in &mut self.colliders {
             for p in &mut c.position {
-                *p = p.clamp(-2.0, DOMAIN_SIZE + 2.0);
+                *p = p.clamp(-2.0, self.domain_size + 2.0);
             }
             c.radius = c.radius.clamp(0.05, 4.0);
             for s in &mut c.size {
@@ -701,13 +744,24 @@ impl Params {
             // Lights may sit outside the domain (collider range, not
             // the emitter range) — studio lights are not inside the box.
             for p in &mut l.position {
-                *p = p.clamp(-2.0, DOMAIN_SIZE + 2.0);
+                *p = p.clamp(-2.0, self.domain_size + 2.0);
             }
             for c in &mut l.color {
                 *c = c.clamp(0.0, 1.5);
             }
             l.intensity = l.intensity.clamp(0.0, 8.0);
             l.range = l.range.clamp(0.25, 16.0);
+        }
+    }
+
+    /// Domain edge length with the `clamp()` sanitization applied
+    /// (GUI edits bypass `clamp()`; this is the pack-site defence for
+    /// the sim/render uniforms, VDB cell and camera framing).
+    pub fn domain(&self) -> f32 {
+        if self.domain_size.is_finite() && self.domain_size > 0.0 {
+            self.domain_size.clamp(DOMAIN_MIN, DOMAIN_MAX)
+        } else {
+            DOMAIN_SIZE
         }
     }
 
@@ -1456,6 +1510,8 @@ mod tests {
         sphere.kind = ColliderKind::Sphere;
         sphere.radius = 1.15;
         sphere.friction = 0.25;
+        sphere.subtract_smoke = true;
+        sphere.subtract_flame = true;
         let mut plane = Collider::default();
         plane.kind = ColliderKind::Plane;
         plane.position = [4.0, 6.0, 4.0];
@@ -1467,6 +1523,12 @@ mod tests {
         assert!((back.colliders[0].radius - 1.15).abs() < 1e-6);
         assert_eq!(back.colliders[1].kind, ColliderKind::Plane);
         assert_eq!(back.colliders[1].normal, [0.0, -1.0, 0.0]);
+        // Subtractive flags round-trip (issue #33); untouched collider
+        // defaults to both off.
+        assert!(back.colliders[0].subtract_smoke);
+        assert!(back.colliders[0].subtract_flame);
+        assert!(!back.colliders[1].subtract_smoke);
+        assert!(!back.colliders[1].subtract_flame);
         // Degenerate normal resets; caps enforced.
         p.colliders[1].normal = [0.0, 0.0, 0.0];
         p.colliders[0].radius = 99.0;
@@ -1477,6 +1539,61 @@ mod tests {
         assert_eq!(p.colliders.len(), MAX_COLLIDERS);
         assert_eq!(p.colliders[1].normal, [0.0, 1.0, 0.0]);
         assert!(p.colliders[0].radius <= 4.0);
+    }
+
+    #[test]
+    fn collider_json_without_subtract_flags_loads_false() {
+        // Legacy collider objects (pre-#33) have no subtract fields.
+        let mut p = Params::default();
+        let mut c = Collider::default();
+        c.subtract_smoke = true;
+        c.subtract_flame = true;
+        p.colliders = vec![c];
+        let mut value: serde_json::Value = serde_json::from_str(&p.to_json()).unwrap();
+        let obj = value["colliders"][0].as_object_mut().unwrap();
+        obj.remove("subtract_smoke");
+        obj.remove("subtract_flame");
+        let back = Params::from_json(&value.to_string()).expect("legacy collider JSON");
+        assert_eq!(back.colliders.len(), 1);
+        assert!(!back.colliders[0].subtract_smoke);
+        assert!(!back.colliders[0].subtract_flame);
+    }
+
+    #[test]
+    fn legacy_json_without_domain_or_outlines_loads_defaults() {
+        // Pre-#31/#32 preset JSONs lack both fields entirely.
+        let mut value: serde_json::Value =
+            serde_json::from_str(&Params::default().to_json()).unwrap();
+        let obj = value.as_object_mut().unwrap();
+        obj.remove("domain_size");
+        obj.remove("show_object_outlines");
+        let back = Params::from_json(&value.to_string()).expect("legacy JSON");
+        assert_eq!(back.domain_size, DOMAIN_SIZE);
+        assert!(
+            back.show_object_outlines,
+            "outlines default ON (editor aid)"
+        );
+    }
+
+    #[test]
+    fn domain_clamp_and_sanitized_accessor() {
+        let mut p = Params::default();
+        p.domain_size = f32::NAN;
+        assert_eq!(p.domain(), DOMAIN_SIZE, "degenerate -> default");
+        p.clamp();
+        assert_eq!(p.domain_size, DOMAIN_SIZE);
+        p.domain_size = 100.0;
+        assert_eq!(p.domain(), DOMAIN_MAX);
+        p.clamp();
+        assert_eq!(p.domain_size, DOMAIN_MAX);
+        p.domain_size = 0.5;
+        p.clamp();
+        assert_eq!(p.domain_size, DOMAIN_MIN);
+        // Object ranges follow the clamped domain.
+        p.domain_size = 4.0;
+        p.emitters[0].position = [99.0, 99.0, 99.0];
+        p.clamp();
+        assert_eq!(p.emitters[0].position, [5.0, 4.0, 5.0]);
     }
 
     #[test]
