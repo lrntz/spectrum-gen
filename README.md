@@ -25,7 +25,10 @@ changes the result instantly, with no baking.
 - **Up to 4 emitters** with independent position, radius, fuel / smoke /
   temperature rates, swirl and shape (disc, sphere, box, cylinder or
   capsule, with height for the last three).
-- **Export** — PNG snapshots and PNG image sequences from the UI, or
+- **Force objects & colliders** — up to 8 point/vortex forces (attract,
+  repel, curl a plume) and 4 analytic colliders (sphere/box/plane)
+  that deflect the flow around solids.
+- **Export** — PNG/TGA snapshots and image sequences from the UI, or
   fully scripted headless renders from the CLI (great for pipelines/CI).
 - **OpenVDB export** — `.vdb` with density (smoke + flame), smoke,
   fuel, flame and temperature (Kelvin/1000, fuel-gated) grids.
@@ -44,8 +47,9 @@ changes the result instantly, with no baking.
   trade against frame-rate, floored at a 1280×720 effective render so
   quality is consistent across monitors), resolution scaling, grid
   resolutions 48³–128³.
-- **Authoring primitives in Params** — camera FOV, sun direction and
-  noise seed are first-class preset fields (GUI + `--fov` / `--seed` /
+- **Authoring primitives in Params** — camera FOV, sun direction,
+  noise seed, scene FPS and repeat-loop length are first-class preset
+  fields (GUI + `--fov` / `--seed` / `--fps` / `--loop-frames` /
   `--set` parity); defaults reproduce earlier releases bit-for-bit.
 - **Cross-platform** — one `wgpu` backend reaches Vulkan/Metal/DX12:
   Windows, macOS (incl. Apple Silicon) and Linux on NVIDIA, AMD and

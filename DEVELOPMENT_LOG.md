@@ -5,6 +5,78 @@ Newest first. Each entry: what changed, why, and how it was verified.
 
 ---
 
+## 2026-12-13 — v0.6.0 (on main, release pending owner review): scene FPS + repeat loop, TGA export, force objects, colliders
+
+Selected group from open issues #11, #17, #9, #10 (all Phase-1 scoped;
+GUI flipbook/inspector #21, EXR half of #17, seamless loop blend,
+per-face boundary modes and torus-ring forces explicitly deferred).
+Every change gated on byte-identical defaults vs v0.5.0.
+
+- **#11 scene FPS**: `Params.fps` (serde-default 60 = former cadence,
+  clamp 12–240) + `frame_dt()` single source for headless dt, GUI
+  sequence export and Step-once (GUI export clamp widened 0.066→0.25
+  so fps<15 frames are not truncated); `--fps` flag now Option-style
+  (explicit wins over preset/`--set`), flipbook metadata records the
+  effective fps. `effective_substeps()` raises the substep count
+  instead of clamping dt to 0.05 s (fps=12/substeps=1 previously ran
+  at 0.6× speed); default path provably unchanged. Live GUI play
+  stays wall-clock by design. Gates: `--fps 24`×48 steps ≡ 60×120 in
+  sim time (2.00 s), stats within tolerance, `--set fps` parity.
+- **#11 Repeat loop**: `Params.loop_frames` (0=off) + `Engine.sim_frame`
+  step counter (CPU-only). GUI Transport toggle/slider + frame
+  readout; `step_and_maybe_loop()` hard-resets at the bound for
+  interactive/Step stepping, never during sequence export. Headless
+  `--loop-frames` resets after the step following each Nth captured
+  frame (raster + VDB branches); snapshot mode unaffected. Seam gate:
+  frame_30≡frame_60, frame_31≡frame_61, frame_0≠frame_30 (warmup
+  asymmetry is inherent to hard reset — documented, not hidden).
+- **#17 TGA**: hand-written uncompressed 32-bit TGA (`encode_tga`,
+  BGRA swap — the classic trap — unit-tested byte-exactly incl.
+  header). `--format png|tga` headless (snapshot extension switches,
+  flipbook sheet stays PNG) + GUI export checkbox frozen at export
+  start. EXR deferred: needs an Rgba16Float pre-tonemap path and
+  external-tool validation (no EXR reader in-repo); LDR-in-EXR would
+  defeat its purpose. Gates: exact file sizes, header bytes,
+  bad `--format` exits 2, default PNG hashes unchanged.
+- **#9 force objects**: `ForceObject` list (max 8, serde-defaulted
+  empty): point (finite-at-centre `1/(1+(d/r)²)`, signed =
+  repel/attract) and vortex (axis column, `u·e^(1−u)` profile,
+  optional axial half-length; torus ring reserved as future kind).
+  Applied in a dedicated post-projection pass — measured that
+  pre-projection application is mostly cancelled by the Jacobi solve
+  for point fields. Strength clamp ±150/slider ±80: point forces
+  fight incompressible projection every substep (bending a plume
+  sideways takes ≈−120 in QA); vortex typical 1–4. QA: side-attract
+  bends plume both directions, vortex curls both senses, cap.
+- **#10 colliders**: `Collider` list (max 4): sphere/box/plane SDFs
+  enforced in dedicated velocity passes (after forces and after
+  advectVel — projection/advection leak otherwise) + scalar-kill
+  pass (no ghost volumes). Inside = zero velocity; 2-cell surface
+  band removes into-solid component + friction-damps tangential.
+  Plane is a half-space (solid opposite the normal). Per-face
+  boundary modes and debug rendering deferred. QA: sphere blocks
+  and (offset) bends the flame, box slab deflects sideways, plane
+  ceiling flattens plume top at y=6, friction 0≠1.
+- **Bit-identity incident (read before touching pass shaders)**:
+  the all-preset hash gate caught grid-96-only divergence
+  (Bonfire/Volcano) after #9/#10 while grid-64 stayed exact.
+  Bisected per commit (fps/loop clean); root causes were compiler
+  reassociation from (a) embedding the force loop in gradient.wgsl,
+  (b) a semantically-neutral `wp` hoist in forces.wgsl, and (c)
+  collider call sites/helpers in forces+advect+sim_common —
+  amplified chaotically over 600 substeps. Uniform growth alone
+  (352→928 B) was proven innocent. Fix (`75ac5b7`): stock passes
+  restored to v0.5.0 text; all new enforcement isolated in
+  identity-when-empty dedicated passes. All 8 defaults byte-identical
+  to v0.5.0 again. **Rule: new sim enforcement goes in its own pass,
+  never embedded in stock passes, or the hash gate will (rightly)
+  fail.**
+- **Verified**: `cargo test` 39/39, fmt/clippy clean, release build;
+  all-8-preset hashes identical to v0.5.0; per-feature QA matrices
+  (above); GUI screenshot smoke (Scene FPS/loop controls, frame
+  counter incrementing, TGA toggle). Version bumped to 0.6.0; tag
+  withheld pending owner review of the `builds/` package.
+
 ## 2026-12-13 — v0.5.0 (on main, release pending owner review): emitter shapes, FOV/sun/seed Params, adaptive-scale fix
 
 Selected small group from open issues #7, #13, #15, #19, #28 (all
