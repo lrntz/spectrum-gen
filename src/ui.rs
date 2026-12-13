@@ -857,6 +857,9 @@ pub fn draw(
                                 (0.0, 3.0),
                                 "",
                             );
+                            slider_f32(ui, "Sun dir X", &mut state.params.sun_direction[0], (-1.0, 1.0), "");
+                            slider_f32(ui, "Sun dir Y", &mut state.params.sun_direction[1], (-1.0, 1.0), "");
+                            slider_f32(ui, "Sun dir Z", &mut state.params.sun_direction[2], (-1.0, 1.0), "");
                             slider_f32(
                                 ui,
                                 "Self-shadow",

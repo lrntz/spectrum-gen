@@ -130,6 +130,11 @@ pub struct Params {
     pub ambient_light: f32,
     /// Directional (sun) light on smoke.
     pub sun_light: f32,
+    /// Direction TO the sun (raw vector, normalized at pack time in
+    /// engine.rs; magnitude ignored). Default matches the former
+    /// hard-coded shader literal exactly.
+    #[serde(default = "default_sun_direction")]
+    pub sun_direction: [f32; 3],
     /// Self-shadowing of smoke towards the sun light (0..1 light-march blend).
     #[serde(default = "default_smoke_shadow")]
     pub smoke_shadow: f32,
@@ -176,6 +181,10 @@ fn default_camera_fov_deg() -> f32 {
     50.0
 }
 
+fn default_sun_direction() -> [f32; 3] {
+    [-0.45, 0.75, -0.40]
+}
+
 fn default_custom_fire_colors() -> [[f32; 3]; 5] {
     [
         [0.10, 0.01, 0.0],
@@ -220,6 +229,7 @@ impl Default for Params {
             smoke_flame_light: 0.7,
             ambient_light: 0.35,
             sun_light: 1.1,
+            sun_direction: default_sun_direction(),
             smoke_shadow: 0.7,
             detail: 0.55,
             detail_scale: 3.0,
@@ -275,6 +285,12 @@ impl Params {
         self.smoke_flame_light = self.smoke_flame_light.clamp(0.0, 4.0);
         self.ambient_light = self.ambient_light.clamp(0.0, 2.0);
         self.sun_light = self.sun_light.clamp(0.0, 3.0);
+        // Direction is scale-invariant: no component clamp (that would
+        // distort it); only a degenerate/zero vector resets to default.
+        let sun_len2: f32 = self.sun_direction.iter().map(|c| c * c).sum();
+        if !sun_len2.is_finite() || sun_len2 < 1e-12 {
+            self.sun_direction = default_sun_direction();
+        }
         self.smoke_shadow = self.smoke_shadow.clamp(0.0, 1.0);
         self.detail = self.detail.clamp(0.0, 1.0);
         self.detail_scale = self.detail_scale.clamp(0.5, 6.0);
@@ -703,12 +719,14 @@ mod tests {
         let mut p = Params::default();
         p.buoyancy = 7.25;
         p.camera_fov_deg = 35.0;
+        p.sun_direction = [0.0, 1.0, 0.0];
         p.emitters
             .push(Emitter::new([1.0, 0.2, 2.0], 0.5, 1.5, 3.0, 1.0, 1.1, 0.4));
         let text = p.to_json();
         let back = Params::from_json(&text).expect("roundtrip");
         assert!((back.buoyancy - 7.25).abs() < 1e-6);
         assert!((back.camera_fov_deg - 35.0).abs() < 1e-6);
+        assert_eq!(back.sun_direction, [0.0, 1.0, 0.0]);
         assert_eq!(back.emitters.len(), p.emitters.len());
         assert!((back.emitters[1].position[2] - 2.0).abs() < 1e-6);
     }
@@ -746,6 +764,30 @@ mod tests {
         value.as_object_mut().unwrap().remove("camera_fov_deg");
         let back = Params::from_json(&value.to_string()).expect("legacy JSON");
         assert!((back.camera_fov_deg - 50.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn old_preset_json_without_sun_direction_loads() {
+        // Preset files saved before `sun_direction` existed must still
+        // load with the former hard-coded direction.
+        let text = Params::default().to_json();
+        let mut value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        value.as_object_mut().unwrap().remove("sun_direction");
+        let back = Params::from_json(&value.to_string()).expect("legacy JSON");
+        assert_eq!(back.sun_direction, [-0.45, 0.75, -0.40]);
+    }
+
+    #[test]
+    fn sun_direction_clamp_resets_only_degenerate_vectors() {
+        let mut p = Params::default();
+        p.sun_direction = [0.0, 0.0, 0.0];
+        p.clamp();
+        assert_eq!(p.sun_direction, [-0.45, 0.75, -0.40]);
+        // Non-unit magnitudes are preserved (shader normalizes; a
+        // component clamp would distort the direction).
+        p.sun_direction = [2.0, 1.0, 0.0];
+        p.clamp();
+        assert_eq!(p.sun_direction, [2.0, 1.0, 0.0]);
     }
 
     #[test]

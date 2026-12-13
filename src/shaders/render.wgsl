@@ -1,6 +1,6 @@
 // Raymarched volumetrics: front-to-back transmission through the smoke/
 // fuel/temperature fields, blackbody-style fire ramp, noise-eroded smoke lit
-// by flame glow + a fixed directional light, studio floor, bounds helper.
+// by flame glow + a Params-driven directional light, studio floor, bounds helper.
 //
 // Bindings: 0 uniform | 1 fields | 2 noise | 3 clamp sampler | 4 repeat sampler
 
@@ -21,6 +21,7 @@ struct RenderU {
     custom2: vec4<f32>,
     custom3: vec4<f32>,
     custom4: vec4<f32>,    // custom flame ramp stop 4 (hottest), rgb
+    sunDir: vec4<f32>,     // xyz direction TO the sun (host-normalized), w unused
 }
 
 @group(0) @binding(0) var<uniform> u: RenderU;
@@ -218,7 +219,7 @@ fn fs_main(@builtin(position) fragPos: vec4<f32>) -> @location(0) vec4<f32> {
         // Jittered march start kills banding.
         let jit = hash2(fragPos.xy, u.viewport.z + u.viewport.w * 7.0);
         var t = tNear + segLen * jit;
-        let sunDir = normalize(vec3<f32>(-0.45, 0.75, -0.40));
+        let sunDir = u.sunDir.xyz; // host-normalized in engine.rs (see pack site)
         let sunPhase = hgPhase(dot(rd, sunDir), 0.35);
         let smokeCol = u.smokeCol.rgb;
         let detail = u.smokeCol.w;

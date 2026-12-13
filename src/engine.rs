@@ -51,6 +51,8 @@ struct RenderUniform {
     custom2: [f32; 4],
     custom3: [f32; 4],
     custom4: [f32; 4],
+    /// xyz: direction TO the sun (host-normalized at pack time), w unused.
+    sun_dir: [f32; 4],
 }
 
 fn write_uniform<T>(queue: &wgpu::Queue, buffer: &wgpu::Buffer, value: &T) {
@@ -912,6 +914,30 @@ impl Engine {
         let (w, h) = size;
         let aspect = (w.max(1) as f32) / (h.max(1) as f32);
         let tan_half = (params.camera_fov_deg * 0.5).to_radians().tan();
+        // GUI edits never pass through Params::clamp(), so re-check the
+        // sun vector here: only a degenerate/zero vector falls back to
+        // the default. Normalize on the host in f64 and let the shader
+        // use the vector directly — runtime WGSL `normalize()` of the
+        // raw vector differed from the old compile-time-folded literal
+        // by ~1 ulp (one flipped pixel at 640x360); host f64 division
+        // reproduces the folded result bit-for-bit.
+        let sd = params.sun_direction;
+        let sd_len2 = sd[0] * sd[0] + sd[1] * sd[1] + sd[2] * sd[2];
+        let sun_raw = if sd_len2.is_finite() && sd_len2 > 1e-12 {
+            sd
+        } else {
+            [-0.45, 0.75, -0.40]
+        };
+        let inv_len = 1.0
+            / (sun_raw[0] as f64 * sun_raw[0] as f64
+                + sun_raw[1] as f64 * sun_raw[1] as f64
+                + sun_raw[2] as f64 * sun_raw[2] as f64)
+                .sqrt();
+        let sun_unit = [
+            (sun_raw[0] as f64 * inv_len) as f32,
+            (sun_raw[1] as f64 * inv_len) as f32,
+            (sun_raw[2] as f64 * inv_len) as f32,
+        ];
         let steps = steps_override.unwrap_or(params.raymarch_steps);
         let uniform = RenderUniform {
             cam_pos: [eye[0], eye[1], eye[2], tan_half],
@@ -994,6 +1020,7 @@ impl Engine {
                 params.custom_fire_colors[4][2],
                 0.0,
             ],
+            sun_dir: [sun_unit[0], sun_unit[1], sun_unit[2], 0.0],
         };
         write_uniform(&self.queue, &self.render_uniform, &uniform);
         self.frame_index = self.frame_index.wrapping_add(1);
@@ -1650,4 +1677,18 @@ fn generate_noise_texture(res: u32) -> Vec<u8> {
         }
     }
     data
+}
+
+#[cfg(test)]
+mod tests {
+    use super::RenderUniform;
+
+    /// The WGSL `RenderU` struct must mirror this layout field-for-field;
+    /// `sun_dir` was appended last (issue #15) so existing offsets stay.
+    #[test]
+    fn render_uniform_layout_matches_wgsl() {
+        assert_eq!(std::mem::size_of::<RenderUniform>(), 272);
+        assert_eq!(std::mem::offset_of!(RenderUniform, sun_dir), 256);
+        assert_eq!(std::mem::offset_of!(RenderUniform, misc), 160);
+    }
 }
