@@ -701,7 +701,12 @@ impl Engine {
             let b = i * 4;
             emitters[b] = [e.position[0], e.position[1], e.position[2], e.radius];
             emitters[b + 1] = [e.fuel, e.smoke, e.temp, e.rate];
-            emitters[b + 2] = [e.swirl, if e.enabled { 1.0 } else { 0.0 }, 0.0, 0.0];
+            emitters[b + 2] = [
+                e.swirl,
+                if e.enabled { 1.0 } else { 0.0 },
+                e.shape.code(),
+                e.height,
+            ];
         }
         SimUniform {
             grid_dt: [dt, self.sim_time, DOMAIN_SIZE / grid as f32, DOMAIN_SIZE],

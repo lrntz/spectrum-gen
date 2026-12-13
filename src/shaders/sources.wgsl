@@ -20,14 +20,41 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let rate = u.emitters[base + 1].w;
         let swirl = u.emitters[base + 2].x;
         let enabled = u.emitters[base + 2].y;
+        let shape = u.emitters[base + 2].z;
+        let eHeight = max(u.emitters[base + 2].w, 0.001);
         if (enabled < 0.5 || rate <= 0.0) { continue; }
 
         let rel = wp - ePos;
-        // Squashed ellipsoid falloff sitting on the emitter base.
-        let radii = vec3<f32>(radius, max(radius * 0.45, h * 1.5), radius);
-        let dEll = length(rel / radii);
-        if (dEll > 1.2) { continue; }
-        let fall = smoothstep(1.0, 0.25, dEll);
+        // Normalized distance: ~1.0 at the shape surface for every
+        // shape, so the shared smoothstep(1.0, 0.25, d) falloff below
+        // behaves identically. Disc (0) is the legacy squashed
+        // ellipsoid, computed exactly as before so default presets
+        // render bit-identically. All shapes are centred on ePos.
+        var d: f32;
+        if (shape < 0.5) {
+            let radii = vec3<f32>(radius, max(radius * 0.45, h * 1.5), radius);
+            d = length(rel / radii);
+        } else if (shape < 1.5) {
+            d = length(rel) / radius;
+        } else if (shape < 2.5) {
+            let q = abs(rel) / vec3<f32>(radius, max(eHeight * 0.5, h * 1.5), radius);
+            d = max(q.x, max(q.y, q.z));
+        } else if (shape < 3.5) {
+            let q = vec2<f32>(
+                length(rel.xz) / radius,
+                abs(rel.y) / max(eHeight * 0.5, h * 1.5),
+            );
+            d = max(q.x, q.y);
+        } else {
+            // Capsule: distance to the vertical segment scaled by r
+            // (degenerates to the sphere when height <= 2*radius).
+            let seg = max(eHeight * 0.5 - radius, 0.0);
+            let cy = clamp(rel.y, -seg, seg);
+            let pa = vec3<f32>(rel.x, rel.y - cy, rel.z);
+            d = length(pa) / radius;
+        }
+        if (d > 1.2) { continue; }
+        let fall = smoothstep(1.0, 0.25, d);
         let inject = fall * rate * dti;
 
         s.x += smokeIn * inject * 2.2;

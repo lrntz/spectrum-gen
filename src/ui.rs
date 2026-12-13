@@ -5,7 +5,7 @@
 //! actions the window loop must perform (reset, screenshot, sequence
 //! export) are returned in `UiActions`.
 
-use crate::params::{DOMAIN_SIZE, MAX_EMITTERS, Params, Preset, user_exports_dir};
+use crate::params::{DOMAIN_SIZE, EmitterShape, MAX_EMITTERS, Params, Preset, user_exports_dir};
 use egui::{Align, Color32, CornerRadius, Layout, RichText, ScrollArea, Slider, Vec2};
 
 pub const ACCENT: Color32 = Color32::from_rgb(0xFF, 0x7A, 0x29);
@@ -1025,6 +1025,34 @@ pub fn draw(
                                         }
                                     });
                                 });
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new("Shape")
+                                            .color(TEXT_MAIN)
+                                            .size(12.5),
+                                    );
+                                    egui::ComboBox::from_id_salt(format!(
+                                        "emitter_shape_{i}"
+                                    ))
+                                    .selected_text(e.shape.label())
+                                    .show_ui(ui, |ui| {
+                                        for s in EmitterShape::ALL {
+                                            ui.selectable_value(
+                                                &mut e.shape,
+                                                s,
+                                                s.label(),
+                                            );
+                                        }
+                                    });
+                                });
+                                if matches!(
+                                    e.shape,
+                                    EmitterShape::Box
+                                        | EmitterShape::Cylinder
+                                        | EmitterShape::Capsule
+                                ) {
+                                    slider_f32(ui, "Height", &mut e.height, (0.1, 4.0), "");
+                                }
                                 slider_f32(
                                     ui,
                                     "Position X",

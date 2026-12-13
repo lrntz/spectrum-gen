@@ -12,13 +12,66 @@ pub const DOMAIN_SIZE: f32 = 8.0;
 /// Maximum emitters the GPU shaders accept.
 pub const MAX_EMITTERS: usize = 4;
 
+/// Emitter volume shape (issue #7). Serialized as a lowercase string
+/// so preset JSON stays hand-readable; `Disc` is the legacy squashed
+/// ellipsoid and the serde default for old preset files.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EmitterShape {
+    #[default]
+    Disc,
+    Sphere,
+    Box,
+    Cylinder,
+    Capsule,
+}
+
+impl EmitterShape {
+    /// All shapes, in UI order.
+    pub const ALL: [EmitterShape; 5] = [
+        EmitterShape::Disc,
+        EmitterShape::Sphere,
+        EmitterShape::Box,
+        EmitterShape::Cylinder,
+        EmitterShape::Capsule,
+    ];
+
+    /// Numeric code packed into the sim uniform (sources.wgsl).
+    pub fn code(self) -> f32 {
+        match self {
+            EmitterShape::Disc => 0.0,
+            EmitterShape::Sphere => 1.0,
+            EmitterShape::Box => 2.0,
+            EmitterShape::Cylinder => 3.0,
+            EmitterShape::Capsule => 4.0,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            EmitterShape::Disc => "Disc",
+            EmitterShape::Sphere => "Sphere",
+            EmitterShape::Box => "Box",
+            EmitterShape::Cylinder => "Cylinder",
+            EmitterShape::Capsule => "Capsule",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Emitter {
     pub enabled: bool,
     /// World-space centre (x/z across the domain, y = base height).
     pub position: [f32; 3],
-    /// Disc radius in world units.
+    /// Disc radius in world units (horizontal radius for all shapes).
     pub radius: f32,
+    /// Emitter volume shape; legacy presets without it load as Disc.
+    #[serde(default)]
+    pub shape: EmitterShape,
+    /// Total vertical size in world units (box/cylinder/capsule;
+    /// disc and sphere ignore it).
+    #[serde(default = "default_emitter_height")]
+    pub height: f32,
     /// Overall injection rate multiplier.
     pub rate: f32,
     /// Fuel injected per second (burns into flame).
@@ -31,12 +84,18 @@ pub struct Emitter {
     pub swirl: f32,
 }
 
+fn default_emitter_height() -> f32 {
+    0.9
+}
+
 impl Default for Emitter {
     fn default() -> Self {
         Self {
             enabled: true,
             position: [DOMAIN_SIZE * 0.5, 0.15, DOMAIN_SIZE * 0.5],
             radius: 0.85,
+            shape: EmitterShape::Disc,
+            height: default_emitter_height(),
             rate: 1.0,
             fuel: 2.4,
             smoke: 1.1,
@@ -60,6 +119,8 @@ impl Emitter {
             enabled: true,
             position,
             radius,
+            shape: EmitterShape::Disc,
+            height: default_emitter_height(),
             rate,
             fuel,
             smoke,
@@ -313,6 +374,7 @@ impl Params {
             }
             e.position[1] = e.position[1].clamp(0.0, DOMAIN_SIZE);
             e.radius = e.radius.clamp(0.05, 3.5);
+            e.height = e.height.clamp(0.1, 4.0);
             e.rate = e.rate.clamp(0.0, 5.0);
             e.fuel = e.fuel.clamp(0.0, 12.0);
             e.smoke = e.smoke.clamp(0.0, 12.0);
@@ -726,6 +788,8 @@ mod tests {
         p.camera_fov_deg = 35.0;
         p.sun_direction = [0.0, 1.0, 0.0];
         p.seed = 42;
+        p.emitters[0].shape = EmitterShape::Box;
+        p.emitters[0].height = 2.5;
         p.emitters
             .push(Emitter::new([1.0, 0.2, 2.0], 0.5, 1.5, 3.0, 1.0, 1.1, 0.4));
         let text = p.to_json();
@@ -734,6 +798,8 @@ mod tests {
         assert!((back.camera_fov_deg - 35.0).abs() < 1e-6);
         assert_eq!(back.sun_direction, [0.0, 1.0, 0.0]);
         assert_eq!(back.seed, 42);
+        assert_eq!(back.emitters[0].shape, EmitterShape::Box);
+        assert!((back.emitters[0].height - 2.5).abs() < 1e-6);
         assert_eq!(back.emitters.len(), p.emitters.len());
         assert!((back.emitters[1].position[2] - 2.0).abs() < 1e-6);
     }
@@ -754,11 +820,13 @@ mod tests {
         p.fire_palette = 99;
         p.camera_fov_deg = 999.0;
         p.emitters[0].radius = -5.0;
+        p.emitters[0].height = 99.0;
         p.clamp();
         assert!(p.buoyancy <= 16.0);
         assert!(p.grid_res <= 256);
         assert!(p.fire_palette <= 4);
         assert!(p.camera_fov_deg <= 120.0);
+        assert!(p.emitters[0].height <= 4.0);
         assert!(p.emitters[0].radius >= 0.05);
     }
 
@@ -795,6 +863,28 @@ mod tests {
         p.sun_direction = [2.0, 1.0, 0.0];
         p.clamp();
         assert_eq!(p.sun_direction, [2.0, 1.0, 0.0]);
+    }
+
+    #[test]
+    fn old_preset_json_without_emitter_shape_loads() {
+        // Emitter objects saved before shapes existed must load as the
+        // legacy disc with the default height.
+        let text = Params::default().to_json();
+        let mut value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let emitters = value
+            .as_object_mut()
+            .unwrap()
+            .get_mut("emitters")
+            .unwrap()
+            .as_array_mut()
+            .unwrap();
+        for e in emitters.iter_mut() {
+            e.as_object_mut().unwrap().remove("shape");
+            e.as_object_mut().unwrap().remove("height");
+        }
+        let back = Params::from_json(&value.to_string()).expect("legacy JSON");
+        assert_eq!(back.emitters[0].shape, EmitterShape::Disc);
+        assert!((back.emitters[0].height - 0.9).abs() < 1e-6);
     }
 
     #[test]
