@@ -68,6 +68,65 @@ byte-identical to v0.6.0.
   sequence plumbing — packer itself is unit- and headless-gated).
   Version bumped to 0.7.0; tag withheld pending owner review.
 
+## 2026-12-13 — v0.8.0 (on main, release pending owner review): preset-switch prefs, image formats, line forces, point lights
+
+Batch from #29, #30, #9 (completion), #15 (Phase 2). All defaults
+byte-identical to v0.7.0 (verified all-8 hash gate).
+
+- **#29 preset switching clobbered view/export prefs** (user report):
+  `apply_preset` now preserves transparent_background, show_floor,
+  show_bounds, auto_quality, resolution_scale, camera_fov_deg,
+  background, exposure, fps and loop_frames across GUI preset
+  switches. No built-in authors any of them (verified in shipped
+  JSON), so taking them from presets only ever reset users to
+  defaults. GUI-only by design — headless preset loading stays
+  wholesale/deterministic. New ui.rs unit tests (preservation,
+  take-semantics, A→B→A, out-of-range no-op).
+- **#30 image formats**: `ExportFormat` dropdown (PNG/JPEG/WebP/GIF/
+  TGA) replaces the TGA checkbox; CLI `--format` extended
+  (jpg|jpeg accepted). Encoders dispatch explicitly (never
+  extension-inferred): JPEG q90 alpha-stripped, WebP lossless, GIF
+  256-colour stills at speed 10, TGA hand-rolled as before; flipbook
+  sheet stays PNG. Snapshot extension now switches for every format.
+  **D-004 note**: enabling `jpeg`/`webp`/`gif` features of the
+  existing `image` dep (+3 pure-Rust transitive crates: image-webp,
+  gif, color_quant; zune-jpeg/weezl already in lock) — no new
+  top-level deps, no native libs, no CI platform risk. JXL has no
+  viable pure-Rust encoder in image 0.25 (issue marks it
+  not-necessary) and is intentionally not offered. Gates: magic-byte
+  + decode-back unit tests (PNG/WebP exact, JPEG/GIF tolerance),
+  rejection tests (encoders panic on length mismatch — validated
+  upfront), headless sequences in all formats, default PNG unchanged.
+- **#9 line forces**: `ForceKind::Line` (code 2.0) — directional duct
+  along the finite segment `position ± axis·axial_half_len`,
+  distance-to-segment falloff reusing the point profile, signed
+  strength along/against axis. No packing/layout change (reuses
+  axial_half_len slot; zero means degenerate point-jet vs vortex's
+  infinite column — documented + labelled). QA: ±20 shreds a plume
+  base (hurricane), ±6 blows it sideways flat, +3 upper duct gives
+  the graceful bent-over plume; vertical duct stretches plume to
+  ceiling; sign flip mirrors. Perf (headless warmup 3000 steps,
+  RTX 4080 SUPER): grid64 0.433 vs 0.433 ms/step, grid128
+  0.900 vs 0.900–0.933 (0 vs 8 enabled lines; ≤3.7% worst run,
+  within timer noise). This closes #9's Phase-1 types; torus-ring
+  geometry and splines remain future kinds.
+- **#15 point lights (Phase 2)**: `Vec<PointLight>` (max 4,
+  serde-defaulted empty) packed host-compacted into a trailing
+  `RenderUniform` append (272→416 B, layout test; pack helper
+  skips disabled/non-finite/bad-range since GUI bypasses clamp).
+  Smoke-only windowed attenuation `(1−d/range)²` × HG phase ×1.6
+  (sun scale), gated to occupied steps, no shadow march in v1
+  (documented light leak; `point_meta.y` reserved). Single-variant
+  pipeline held pixel identity at zero lights (all-8 hash gate incl.
+  grid-96; disabled light == default) on Vulkan — dual-variant
+  fallback documented in issue thread if a backend ever disagrees.
+  Warm light visibly relights Chimney Smoke; 0-vs-4-lights headless
+  sequence elapsed unchanged at timer resolution. Spot/skybox remain
+  Phase 3.
+- **Verified**: `cargo test` 65/65, fmt/clippy clean, release build;
+  all-8 defaults byte-identical to v0.7.0; per-feature gates above.
+  Version bumped to 0.8.0; tag withheld pending owner review.
+
 ## 2026-12-13 — v0.6.0 (on main, release pending owner review): scene FPS + repeat loop, TGA export, force objects, colliders
 
 Selected group from open issues #11, #17, #9, #10 (all Phase-1 scoped;

@@ -17,21 +17,25 @@ changes the result instantly, with no baking.
   projection, all as compute shaders over ping-ponged 3D textures.
 - **Raymarched volume rendering** — front-to-back compositing, blackbody
   style fire ramps (inferno / ember / blue gas / toxic), smoke lit by an
-  ambient + directional light and by nearby flame glow, noise erosion,
+  ambient + directional sun with self-shadowing, up to 4 point lights
+  and nearby flame glow, noise erosion,
   ACES tonemapping.
 - **8 built-in presets** — Campfire, Bunsen Burner, Torch, Bonfire,
   Chimney Smoke, Volcano Vent, Gas Flare, Twin Jets, all shipped as
-  JSON in `presets/` with tags/categories and searchable in the UI.
-  Save your own as JSON in `presets/` (loaded automatically at startup).
+  JSON in `presets/` with tags/categories and searchable in the UI;
+  your view/export preferences (floor, transparency, quality, FOV…)
+  survive switching between them. Save your own as JSON in `presets/`
+  (loaded automatically at startup).
 - **Up to 4 emitters** with independent position, radius, fuel / smoke /
   temperature rates, swirl and shape (disc, sphere, box, cylinder or
   capsule, with height for the last three).
-- **Force objects & colliders** — up to 8 point/vortex forces (attract,
-  repel, curl a plume) and 4 analytic colliders (sphere/box/plane)
-  that deflect the flow around solids.
-- **Export** — PNG/TGA snapshots, image sequences and flipbooks (with
-  an in-app flipbook preview) from the UI, or fully scripted headless
-  renders from the CLI (great for pipelines/CI). Camera poses save to
+- **Force objects & colliders** — up to 8 point/vortex/line forces
+  (attract, repel, curl a plume, or duct-blow along a segment) and 4
+  analytic colliders (sphere/box/plane) that deflect the flow around
+  solids.
+- **Export** — PNG/JPEG/WebP/GIF/TGA snapshots, image sequences and
+  flipbooks (with an in-app flipbook preview) from the UI, or fully
+  scripted headless renders from the CLI (great for pipelines/CI). Camera poses save to
   JSON files (GUI buttons or headless `--camera`) for reproducible framing.
 - **OpenVDB export** — `.vdb` with density (smoke + flame), smoke,
   fuel, flame and temperature (Kelvin/1000, fuel-gated) grids.
