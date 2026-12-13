@@ -22,6 +22,9 @@ struct RenderU {
     custom3: vec4<f32>,
     custom4: vec4<f32>,    // custom flame ramp stop 4 (hottest), rgb
     sunDir: vec4<f32>,     // xyz direction TO the sun (host-normalized), w unused
+    pointMeta: vec4<f32>,  // x: active point-light count, yzw spare
+    // 4 point lights x 2 rows: [pos.xyz, intensity] [color.rgb, range]
+    pointLights: array<vec4<f32>, 8>,
 }
 
 @group(0) @binding(0) var<uniform> u: RenderU;
@@ -276,7 +279,27 @@ fn fs_main(@builtin(position) fragPos: vec4<f32>) -> @location(0) vec4<f32> {
                         }
                         sunTerm *= mix(1.0, exp(-sh * 3.0), shadowAmt);
                     }
-                    let lit = smokeCol * (u.fireB.z + sunTerm)
+                    // Point lights (issue #15 phase 2): smoke-only, no
+                    // shadow march in v1 (documented light leak);
+                    // windowed (1-d/range)^2 attenuation, sun-scale
+                    // phase term. Count 0 => loop breaks immediately.
+                    var pointTerm = vec3<f32>(0.0);
+                    if (u.pointMeta.x > 0.5 && dSmoke > 0.02) {
+                        let pCount = u32(u.pointMeta.x + 0.5);
+                        for (var li = 0u; li < 4u; li++) {
+                            if (li >= pCount) { break; }
+                            let la = u.pointLights[li * 2u];
+                            let lb = u.pointLights[li * 2u + 1u];
+                            let toL = la.xyz - p;
+                            let d = length(toL);
+                            if (d >= lb.w || d < 1e-4) { continue; }
+                            let wx = 1.0 - d / lb.w;
+                            let att = wx * wx;
+                            let ph = hgPhase(dot(rd, toL / d), 0.35);
+                            pointTerm += lb.rgb * (la.w * att * ph * 1.6);
+                        }
+                    }
+                    let lit = smokeCol * (u.fireB.z + sunTerm) + smokeCol * pointTerm
                         + fc * (u.fireB.y * clamp(tempF, 0.0, 1.0) * 0.85);
                     emission += lit * dSmoke * 1.05;
                     col += trans * emission * segLen * exp(-sigma * segLen * 0.5);

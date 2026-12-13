@@ -8,7 +8,9 @@
 //!   pressure  x = pressure (Jacobi warm-start persists across steps)
 
 use crate::camera::CameraRig;
-use crate::params::{DOMAIN_SIZE, MAX_COLLIDERS, MAX_EMITTERS, MAX_FORCES, Params};
+use crate::params::{
+    DOMAIN_SIZE, MAX_COLLIDERS, MAX_EMITTERS, MAX_FORCES, MAX_POINT_LIGHTS, Params,
+};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::mpsc;
@@ -59,6 +61,11 @@ struct RenderUniform {
     custom4: [f32; 4],
     /// xyz: direction TO the sun (host-normalized at pack time), w unused.
     sun_dir: [f32; 4],
+    /// x: active (host-compacted) point-light count, yzw spare
+    /// (y reserved for a future point-shadow strength).
+    point_meta: [f32; 4],
+    /// 2 vec4 rows per point light: [pos.xyz, intensity] [color.rgb, range].
+    point_lights: [[f32; 4]; MAX_POINT_LIGHTS * 2],
 }
 
 fn write_uniform<T>(queue: &wgpu::Queue, buffer: &wgpu::Buffer, value: &T) {
@@ -96,6 +103,36 @@ fn normalize3_f64(v: [f32; 3], fallback: [f32; 3]) -> [f32; 3] {
         (v[1] as f64 * inv) as f32,
         (v[2] as f64 * inv) as f32,
     ]
+}
+
+/// Compact enabled, sane point lights into uniform rows (issue #15).
+/// GUI live edits bypass `Params::clamp()`, so non-finite values and
+/// non-positive ranges are skipped here (pack-site defence, same
+/// posture as the sun guard). Returns (rows, active_count).
+fn pack_point_lights(params: &Params) -> ([[f32; 4]; MAX_POINT_LIGHTS * 2], u32) {
+    let mut rows = [[0.0f32; 4]; MAX_POINT_LIGHTS * 2];
+    let mut n: u32 = 0;
+    for l in params.point_lights.iter().take(MAX_POINT_LIGHTS) {
+        if !l.enabled {
+            continue;
+        }
+        let sane = l
+            .position
+            .iter()
+            .chain(l.color.iter())
+            .all(|v| v.is_finite())
+            && l.intensity.is_finite()
+            && l.range.is_finite()
+            && l.range > 0.0;
+        if !sane {
+            continue;
+        }
+        let b = n as usize * 2;
+        rows[b] = [l.position[0], l.position[1], l.position[2], l.intensity];
+        rows[b + 1] = [l.color[0], l.color[1], l.color[2], l.range];
+        n += 1;
+    }
+    (rows, n)
 }
 
 fn make_buffer(device: &wgpu::Device, label: &str, size: u64) -> wgpu::Buffer {
@@ -1097,6 +1134,7 @@ impl Engine {
             (sun_raw[1] as f64 * inv_len) as f32,
             (sun_raw[2] as f64 * inv_len) as f32,
         ];
+        let (point_rows, point_count) = pack_point_lights(params);
         let steps = steps_override.unwrap_or(params.raymarch_steps);
         let uniform = RenderUniform {
             cam_pos: [eye[0], eye[1], eye[2], tan_half],
@@ -1180,6 +1218,8 @@ impl Engine {
                 0.0,
             ],
             sun_dir: [sun_unit[0], sun_unit[1], sun_unit[2], 0.0],
+            point_meta: [point_count as f32, 0.0, 0.0, 0.0],
+            point_lights: point_rows,
         };
         write_uniform(&self.queue, &self.render_uniform, &uniform);
         self.frame_index = self.frame_index.wrapping_add(1);
@@ -1950,11 +1990,45 @@ mod tests {
     }
 
     /// The WGSL `RenderU` struct must mirror this layout field-for-field;
-    /// `sun_dir` was appended last (issue #15) so existing offsets stay.
+    /// `sun_dir` then point lights were appended trailing (issue #15)
+    /// so existing offsets stay.
     #[test]
     fn render_uniform_layout_matches_wgsl() {
-        assert_eq!(std::mem::size_of::<RenderUniform>(), 272);
+        assert_eq!(std::mem::size_of::<RenderUniform>(), 416);
         assert_eq!(std::mem::offset_of!(RenderUniform, sun_dir), 256);
         assert_eq!(std::mem::offset_of!(RenderUniform, misc), 160);
+        assert_eq!(std::mem::offset_of!(RenderUniform, point_meta), 272);
+        assert_eq!(std::mem::offset_of!(RenderUniform, point_lights), 288);
+    }
+
+    #[test]
+    #[allow(clippy::field_reassign_with_default)] // test pokes fields on defaults
+    fn pack_point_lights_compacts_and_sanitizes() {
+        use crate::params::PointLight;
+        let mut p = crate::params::Params::default();
+        let (rows, n) = super::pack_point_lights(&p);
+        assert_eq!(n, 0);
+        assert!(rows.iter().all(|r| r.iter().all(|v| *v == 0.0)));
+
+        let good = PointLight::new([1.0, 2.0, 3.0], [1.0, 0.5, 0.25], 3.0, 9.0);
+        let mut off = PointLight::default();
+        off.enabled = false;
+        let mut bad_range = PointLight::default();
+        bad_range.range = 0.0;
+        let mut nan_light = PointLight::default();
+        nan_light.intensity = f32::NAN;
+        p.point_lights = vec![off, good.clone(), bad_range, nan_light];
+        let (rows, n) = super::pack_point_lights(&p);
+        assert_eq!(
+            n, 1,
+            "disabled/non-finite/bad-range skipped, order compacted"
+        );
+        assert_eq!(rows[0], [1.0, 2.0, 3.0, 3.0]);
+        assert_eq!(rows[1], [1.0, 0.5, 0.25, 9.0]);
+
+        // Truncation at MAX_POINT_LIGHTS.
+        p.point_lights = (0..10).map(|_| good.clone()).collect();
+        let (_, n) = super::pack_point_lights(&p);
+        assert_eq!(n, 4);
     }
 }

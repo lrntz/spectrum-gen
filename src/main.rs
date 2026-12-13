@@ -2761,6 +2761,18 @@ mod tests {
     }
 
     #[test]
+    fn set_override_applies_point_lights() {
+        let mut p = Params::default();
+        apply_set_overrides(
+            &mut p,
+            &["point_lights=[{\"enabled\":true,\"position\":[2,5,2],\"color\":[1,0.4,0.1],\"intensity\":6,\"range\":10}]".to_string()],
+        )
+        .expect("point lights override");
+        assert_eq!(p.point_lights.len(), 1);
+        assert_eq!(p.point_lights[0].position, [2.0, 5.0, 2.0]);
+    }
+
+    #[test]
     fn set_override_rejects_unknown_key() {
         let mut p = Params::default();
         assert!(apply_set_overrides(&mut p, &["bogus=1".to_string()]).is_err());

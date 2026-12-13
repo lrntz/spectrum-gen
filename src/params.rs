@@ -15,6 +15,20 @@ pub const MAX_EMITTERS: usize = 4;
 pub const MAX_FORCES: usize = 8;
 /// Maximum analytic colliders the GPU shaders accept (issue #10).
 pub const MAX_COLLIDERS: usize = 4;
+/// Maximum point lights the render shaders accept (issue #15 phase 2).
+pub const MAX_POINT_LIGHTS: usize = 4;
+
+fn default_point_color() -> [f32; 3] {
+    [1.0, 0.75, 0.45]
+}
+
+fn default_point_intensity() -> f32 {
+    2.0
+}
+
+fn default_point_range() -> f32 {
+    8.0
+}
 
 fn default_collider_radius() -> f32 {
     1.0
@@ -100,6 +114,51 @@ impl Default for Collider {
             size: default_collider_size(),
             normal: default_y_axis(),
             friction: default_friction(),
+        }
+    }
+}
+
+/// A point light shading smoke by distance-attenuated phase
+/// scattering (issue #15 phase 2). No shadow march in v1 (light
+/// leaks through dense smoke — documented; the sun still marches).
+/// Fields carry serde defaults so partial `--set` objects load.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PointLight {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// World position; may sit outside the domain.
+    pub position: [f32; 3],
+    /// Linear RGB tint.
+    #[serde(default = "default_point_color")]
+    pub color: [f32; 3],
+    /// Brightness on the same scale as `sun_light` (~1.1 default sun).
+    #[serde(default = "default_point_intensity")]
+    pub intensity: f32,
+    /// Attenuation cutoff radius in world units ((1 - d/range)^2).
+    #[serde(default = "default_point_range")]
+    pub range: f32,
+}
+
+impl Default for PointLight {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            position: [6.0, 3.0, 2.0],
+            color: default_point_color(),
+            intensity: default_point_intensity(),
+            range: default_point_range(),
+        }
+    }
+}
+
+impl PointLight {
+    pub fn new(position: [f32; 3], color: [f32; 3], intensity: f32, range: f32) -> Self {
+        Self {
+            enabled: true,
+            position,
+            color,
+            intensity,
+            range,
         }
     }
 }
@@ -441,6 +500,9 @@ pub struct Params {
     // ---- colliders (issue #10; empty = stock behaviour) ----
     #[serde(default)]
     pub colliders: Vec<Collider>,
+    // ---- point lights (issue #15 phase 2; empty = sun-only, as before) ----
+    #[serde(default)]
+    pub point_lights: Vec<PointLight>,
 }
 
 fn v3(x: f32, y: f32, z: f32) -> [f32; 3] {
@@ -526,6 +588,7 @@ impl Default for Params {
             emitters: vec![Emitter::default()],
             forces: Vec::new(),
             colliders: Vec::new(),
+            point_lights: Vec::new(),
         }
     }
 }
@@ -632,6 +695,19 @@ impl Params {
             if !n_len2.is_finite() || n_len2 < 1e-12 {
                 c.normal = default_y_axis();
             }
+        }
+        self.point_lights.truncate(MAX_POINT_LIGHTS);
+        for l in &mut self.point_lights {
+            // Lights may sit outside the domain (collider range, not
+            // the emitter range) — studio lights are not inside the box.
+            for p in &mut l.position {
+                *p = p.clamp(-2.0, DOMAIN_SIZE + 2.0);
+            }
+            for c in &mut l.color {
+                *c = c.clamp(0.0, 1.5);
+            }
+            l.intensity = l.intensity.clamp(0.0, 8.0);
+            l.range = l.range.clamp(0.25, 16.0);
         }
     }
 
@@ -1401,6 +1477,37 @@ mod tests {
         assert_eq!(p.colliders.len(), MAX_COLLIDERS);
         assert_eq!(p.colliders[1].normal, [0.0, 1.0, 0.0]);
         assert!(p.colliders[0].radius <= 4.0);
+    }
+
+    #[test]
+    fn old_preset_json_without_point_lights_loads() {
+        let text = Params::default().to_json();
+        let mut value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        value.as_object_mut().unwrap().remove("point_lights");
+        let back = Params::from_json(&value.to_string()).expect("legacy JSON");
+        assert!(back.point_lights.is_empty());
+    }
+
+    #[test]
+    fn point_lights_roundtrip_and_clamp() {
+        let mut p = Params::default();
+        p.point_lights
+            .push(PointLight::new([2.0, 5.0, 2.0], [1.0, 0.4, 0.1], 6.0, 10.0));
+        p.point_lights[0].range = 999.0;
+        p.point_lights[0].intensity = 99.0;
+        p.point_lights[0].color = [2.0, -1.0, 0.5];
+        p.clamp();
+        assert!(p.point_lights[0].range <= 16.0);
+        assert!(p.point_lights[0].intensity <= 8.0);
+        assert_eq!(p.point_lights[0].color, [1.5, 0.0, 0.5]);
+        let back = Params::from_json(&p.to_json()).expect("roundtrip");
+        assert_eq!(back.point_lights.len(), 1);
+        assert_eq!(back.point_lights[0].position, [2.0, 5.0, 2.0]);
+        for _ in 0..20 {
+            p.point_lights.push(PointLight::default());
+        }
+        p.clamp();
+        assert_eq!(p.point_lights.len(), MAX_POINT_LIGHTS);
     }
 
     #[test]

@@ -7,7 +7,7 @@
 
 use crate::params::{
     ColliderKind, DOMAIN_SIZE, EmitterShape, ForceKind, MAX_COLLIDERS, MAX_EMITTERS, MAX_FORCES,
-    Params, Preset, category_label, filter_preset_indices, user_exports_dir,
+    MAX_POINT_LIGHTS, Params, Preset, category_label, filter_preset_indices, user_exports_dir,
 };
 use egui::{Align, Color32, CornerRadius, Layout, RichText, ScrollArea, Slider, Vec2};
 
@@ -1726,6 +1726,69 @@ pub fn draw(
                         && i < state.params.colliders.len()
                     {
                         state.params.colliders.remove(i);
+                    }
+
+                    // Point lights (issue #15 phase 2; empty = sun-only)
+                    let mut remove_light_idx: Option<usize> = None;
+                    egui::CollapsingHeader::new(
+                        RichText::new(format!(
+                            "Point lights ({})",
+                            state.params.point_lights.len()
+                        ))
+                        .strong()
+                        .color(TEXT_MAIN),
+                    )
+                    .default_open(true)
+                    .show(ui, |ui| {
+                        for (i, l) in state.params.point_lights.iter_mut().enumerate() {
+                            ui.group(|ui| {
+                                ui.horizontal(|ui| {
+                                    ui.checkbox(
+                                        &mut l.enabled,
+                                        RichText::new(format!("Light {}", i + 1))
+                                            .strong()
+                                            .color(TEXT_MAIN)
+                                            .size(12.5),
+                                    );
+                                    ui.with_layout(
+                                        Layout::right_to_left(Align::Center),
+                                        |ui| {
+                                            if ui.small_button("Remove").clicked() {
+                                                remove_light_idx = Some(i);
+                                            }
+                                        },
+                                    );
+                                });
+                                color_row(ui, "Colour", &mut l.color);
+                                slider_f32(ui, "Position X", &mut l.position[0], (-4.0, 12.0), "");
+                                slider_f32(ui, "Position Y", &mut l.position[1], (-4.0, 12.0), "");
+                                slider_f32(ui, "Position Z", &mut l.position[2], (-4.0, 12.0), "");
+                                slider_f32(ui, "Intensity", &mut l.intensity, (0.0, 8.0), "");
+                                slider_f32(ui, "Range", &mut l.range, (0.25, 16.0), "");
+                            });
+                        }
+                        ui.label(
+                            RichText::new("No shadow march for point lights (v1) — light leaks through dense smoke.")
+                                .color(TEXT_MUTED)
+                                .size(11.0),
+                        );
+                        if ui.button("Add light").clicked()
+                            && state.params.point_lights.len() < MAX_POINT_LIGHTS
+                        {
+                            state.params.point_lights.push(
+                                crate::params::PointLight::new(
+                                    [6.0, 3.0, 2.0],
+                                    [1.0, 0.75, 0.45],
+                                    2.0,
+                                    8.0,
+                                ),
+                            );
+                        }
+                    });
+                    if let Some(i) = remove_light_idx
+                        && i < state.params.point_lights.len()
+                    {
+                        state.params.point_lights.remove(i);
                     }
                 });
         });
