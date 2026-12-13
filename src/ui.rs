@@ -1570,6 +1570,7 @@ pub fn draw(
                                         },
                                     );
                                 });
+                                let prev_kind = f.kind;
                                 ui.horizontal(|ui| {
                                     ui.label(
                                         RichText::new("Type")
@@ -1584,6 +1585,14 @@ pub fn draw(
                                             }
                                         });
                                 });
+                                // A fresh Line with ~zero half-length is a
+                                // point jet — give it a usable segment.
+                                if prev_kind != ForceKind::Line
+                                    && f.kind == ForceKind::Line
+                                    && f.axial_half_len < 0.5
+                                {
+                                    f.axial_half_len = 2.0;
+                                }
                                 slider_f32(ui, "Position X", &mut f.position[0], (0.0, DOMAIN_SIZE), "");
                                 slider_f32(ui, "Position Y", &mut f.position[1], (0.0, DOMAIN_SIZE), "");
                                 slider_f32(ui, "Position Z", &mut f.position[2], (0.0, DOMAIN_SIZE), "");
@@ -1591,18 +1600,28 @@ pub fn draw(
                                 slider_f32(ui, "Strength", &mut f.strength, (-80.0, 80.0), "");
                                 ui.label(
                                     RichText::new(
-                                        "Point: + repel / − attract (fights the pressure projection — bending a plume takes |60+|) · Vortex: + CCW about axis / − CW (typical 1–4)",
+                                        "Point: + repel / − attract (fights the pressure projection — bending a plume takes |60+|) · Vortex: + CCW about axis / − CW (typical 1–4) · Line: + along direction / − against (typical 2–10)",
                                     )
                                     .color(TEXT_MUTED)
                                     .size(11.0),
                                 );
-                                if f.kind == ForceKind::Vortex {
-                                    slider_f32(ui, "Axis X", &mut f.axis[0], (-1.0, 1.0), "");
-                                    slider_f32(ui, "Axis Y", &mut f.axis[1], (-1.0, 1.0), "");
-                                    slider_f32(ui, "Axis Z", &mut f.axis[2], (-1.0, 1.0), "");
+                                if f.kind == ForceKind::Vortex || f.kind == ForceKind::Line {
+                                    let (ax, ay, az, len_label) = if f.kind == ForceKind::Line {
+                                        (
+                                            "Direction X",
+                                            "Direction Y",
+                                            "Direction Z",
+                                            "Half-length (segment = 2x)",
+                                        )
+                                    } else {
+                                        ("Axis X", "Axis Y", "Axis Z", "Axial half-length (0 = infinite)")
+                                    };
+                                    slider_f32(ui, ax, &mut f.axis[0], (-1.0, 1.0), "");
+                                    slider_f32(ui, ay, &mut f.axis[1], (-1.0, 1.0), "");
+                                    slider_f32(ui, az, &mut f.axis[2], (-1.0, 1.0), "");
                                     slider_f32(
                                         ui,
-                                        "Axial half-length",
+                                        len_label,
                                         &mut f.axial_half_len,
                                         (0.0, 8.0),
                                         "",

@@ -120,16 +120,18 @@ pub enum ForceKind {
     #[default]
     Point,
     Vortex,
+    Line,
 }
 
 impl ForceKind {
-    pub const ALL: [ForceKind; 2] = [ForceKind::Point, ForceKind::Vortex];
+    pub const ALL: [ForceKind; 3] = [ForceKind::Point, ForceKind::Vortex, ForceKind::Line];
 
-    /// Numeric code packed into the sim uniform (forces.wgsl).
+    /// Numeric code packed into the sim uniform (object_forces.wgsl).
     pub fn code(self) -> f32 {
         match self {
             ForceKind::Point => 0.0,
             ForceKind::Vortex => 1.0,
+            ForceKind::Line => 2.0,
         }
     }
 
@@ -137,18 +139,21 @@ impl ForceKind {
         match self {
             ForceKind::Point => "Point",
             ForceKind::Vortex => "Vortex",
+            ForceKind::Line => "Line",
         }
     }
 }
 
 /// A localized force volume (issue #9), applied post-projection in
-/// `gradient.wgsl` (a pre-projection point field is mostly cancelled
-/// by the pressure solve — measured during development).
+/// `object_forces.wgsl` (a pre-projection point field is mostly
+/// cancelled by the pressure solve — measured during development).
 /// Sign conventions: Point — strength > 0 repels from the centre,
 /// < 0 attracts; point forces fight the projection every substep, so
 /// bending a plume typically takes |strength| ≈ 60–120 (clamp ±150).
 /// Vortex — positive strength rotates in the `cross(perp, axis)`
 /// sense about `axis` (the emitter-swirl sense); ~1–4 is typical.
+/// Line — positive strength pushes ALONG `axis` through a finite
+/// segment (duct/wind-tunnel volume); negative pushes against it.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ForceObject {
     #[serde(default = "default_true")]
@@ -157,17 +162,17 @@ pub struct ForceObject {
     pub kind: ForceKind,
     /// World-space centre the field is measured from.
     pub position: [f32; 3],
-    /// Influence radius in world units (point falloff scale; vortex
-    /// radius where tangential acceleration peaks).
+    /// Influence radius in world units (point/line falloff scale;
+    /// vortex radius where tangential acceleration peaks).
     pub radius: f32,
     /// Signed acceleration in world units/s².
     pub strength: f32,
-    /// Vortex axis (raw vector, normalized at pack time; ignored by
-    /// point forces). Degenerate vectors fall back to +Y.
+    /// Vortex/Line axis (raw vector, normalized at pack time; ignored
+    /// by point forces). Degenerate vectors fall back to +Y.
     #[serde(default = "default_y_axis")]
     pub axis: [f32; 3],
-    /// Vortex only: half-length of the column along `axis`
-    /// (0 = infinite column through the whole domain).
+    /// Vortex: half-length of the column along `axis` (0 = infinite
+    /// column). Line: segment half-length (0 = degenerate point jet).
     #[serde(default)]
     pub axial_half_len: f32,
 }
@@ -1344,6 +1349,14 @@ mod tests {
         assert_eq!(back.forces[0].kind, ForceKind::Vortex);
         assert!((back.forces[0].strength + 10.0).abs() < 1e-6);
         assert!((back.forces[0].axial_half_len - 2.0).abs() < 1e-6);
+        // Line kind: serializes as "line", round-trips all fields.
+        let line_json = r#"{"enabled":true,"type":"line","position":[4,2,4],"radius":1.5,"strength":20,"axis":[1,0,0],"axial_half_len":3}"#;
+        let line: ForceObject = serde_json::from_str(line_json).unwrap();
+        assert_eq!(line.kind, ForceKind::Line);
+        assert_eq!(line.kind.code(), 2.0);
+        let lt = serde_json::to_string(&line).unwrap();
+        assert!(lt.contains("\"line\""), "serialized as \"line\": {lt}");
+        assert!((line.axial_half_len - 3.0).abs() < 1e-6);
         for _ in 0..20 {
             p.forces.push(ForceObject::default());
         }

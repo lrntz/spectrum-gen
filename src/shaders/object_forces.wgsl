@@ -31,7 +31,21 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             let dir = rel / max(d, 1e-4);
             let u2 = d / radius;
             f = dir * strength * (1.0 / (1.0 + u2 * u2));
-        } else {
+        } else if (kind > 1.5 && kind < 2.5) {
+            // Line (issue #9): directional duct along the finite segment
+            // position ± axis*halfLen. Distance is to the SEGMENT
+            // (clamped projection), falloff reuses the point profile —
+            // capsule-like rounded influence beyond the ends, no
+            // singular direction on the segment itself.
+            let axis = u.forces[b + 2u].xyz;
+            let halfLen = max(u.forces[b + 1u].w, 0.0);
+            let axial = dot(rel, axis);
+            let clampedAxial = clamp(axial, -halfLen, halfLen);
+            let closestRel = rel - axis * clampedAxial;
+            let dSeg = length(closestRel);
+            let u2 = dSeg / radius;
+            f = axis * strength * (1.0 / (1.0 + u2 * u2));
+        } else if (kind < 1.5) {
             // Vortex: tangential swirl about the axis line through fpos.
             // Profile u*exp(1-u): 0 on the axis (no singular direction),
             // peaks at rho=radius, exponential tail outside.
