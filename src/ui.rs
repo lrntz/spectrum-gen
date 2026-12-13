@@ -75,6 +75,8 @@ pub struct AppState {
     /// Preset library search text + category filter (issue #26).
     pub preset_query: String,
     pub preset_category: Option<String>,
+    /// Camera JSON path for import/export (issue #19 phase 2).
+    pub camera_path: String,
     // mouse orbit state (physical pixels)
     pub cursor_phys: (f32, f32),
     pub dragging: Option<DragKind>,
@@ -153,6 +155,7 @@ impl AppState {
             seed_input,
             preset_query: String::new(),
             preset_category: None,
+            camera_path: user_exports_dir().join("camera.json").display().to_string(),
             presets,
             active_preset,
             playing: true,
@@ -1052,6 +1055,57 @@ pub fn draw(
                                 (10.0, 120.0),
                                 "°",
                             );
+                            // Camera file import/export (issue #19 phase 2):
+                            // direct IO in draw — camera + params in scope.
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut state.camera_path)
+                                        .desired_width(150.0)
+                                        .hint_text("camera.json"),
+                                );
+                            });
+                            ui.horizontal(|ui| {
+                                let path = std::path::PathBuf::from(&state.camera_path);
+                                if ui.button("Import camera").clicked() {
+                                    match crate::camera::CameraFile::load(&path) {
+                                        Ok(f) => {
+                                            f.apply_to_rig(camera, true);
+                                            if let Some(fov) = f.fov_deg {
+                                                state.params.camera_fov_deg =
+                                                    fov.clamp(10.0, 120.0);
+                                            }
+                                            state.status = format!(
+                                                "Camera imported: {}",
+                                                path.display()
+                                            );
+                                        }
+                                        Err(e) => {
+                                            state.status = format!(
+                                                "Camera import failed: {e}"
+                                            );
+                                        }
+                                    }
+                                }
+                                if ui.button("Export camera").clicked() {
+                                    let f = crate::camera::CameraFile::from_rig(
+                                        camera,
+                                        state.params.camera_fov_deg,
+                                    );
+                                    match f.save(&path) {
+                                        Ok(()) => {
+                                            state.status = format!(
+                                                "Camera exported: {}",
+                                                path.display()
+                                            );
+                                        }
+                                        Err(e) => {
+                                            state.status = format!(
+                                                "Camera export failed: {e}"
+                                            );
+                                        }
+                                    }
+                                }
+                            });
                             slider_f32(
                                 ui,
                                 "Resolution scale",

@@ -1,6 +1,8 @@
 //! Smooth orbit camera over the simulation domain.
 
 use crate::params::DOMAIN_SIZE;
+use serde::{Deserialize, Serialize};
+use std::path::Path;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Camera {
@@ -57,12 +59,7 @@ impl CameraRig {
         for i in 0..3 {
             self.current.target[i] += (self.goal.target[i] - self.current.target[i]) * k;
         }
-        self.goal.pitch = self.goal.pitch.clamp(-1.35, 1.45);
-        self.goal.dist = self.goal.dist.clamp(1.2, 40.0);
-        let h = DOMAIN_SIZE;
-        self.goal.target[0] = self.goal.target[0].clamp(-h, 2.0 * h);
-        self.goal.target[1] = self.goal.target[1].clamp(-1.0, h);
-        self.goal.target[2] = self.goal.target[2].clamp(-h, 2.0 * h);
+        clamp_goal(&mut self.goal);
     }
 
     pub fn orbit(&mut self, dx: f32, dy: f32) {
@@ -149,6 +146,142 @@ impl CameraRig {
     }
 }
 
+/// Clamp a camera into the ranges `update()` enforces every frame
+/// (pitch avoids the looking-straight-down pole singularity).
+pub(crate) fn clamp_goal(c: &mut Camera) {
+    c.pitch = c.pitch.clamp(-1.35, 1.45);
+    c.dist = c.dist.clamp(1.2, 40.0);
+    let h = DOMAIN_SIZE;
+    c.target[0] = c.target[0].clamp(-h, 2.0 * h);
+    c.target[1] = c.target[1].clamp(-1.0, h);
+    c.target[2] = c.target[2].clamp(-h, 2.0 * h);
+}
+
+fn default_camera_version() -> u32 {
+    1
+}
+
+/// A camera pose as a JSON file (issue #19 phase 2) — deliberately
+/// NOT part of `Params`/presets (applying a preset never moves the
+/// camera). Spherical fields are `Option` so a partial file only
+/// overrides what it specifies (over the rig's current goal);
+/// `eye`, when present, wins over the spherical fields (target still
+/// applies as the eye pivot). Exported files are canonical:
+/// spherical fields set, `eye` absent. Unknown future fields are
+/// ignored on load (forward-compatible); missing fields default.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CameraFile {
+    #[serde(default = "default_camera_version")]
+    pub version: u32,
+    #[serde(default)]
+    pub target: Option<[f32; 3]>,
+    #[serde(default)]
+    pub azimuth_deg: Option<f32>,
+    #[serde(default)]
+    pub elevation_deg: Option<f32>,
+    #[serde(default)]
+    pub distance: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eye: Option<[f32; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fov_deg: Option<f32>,
+    #[serde(default)]
+    pub ortho: bool,
+}
+
+impl CameraFile {
+    /// Snapshot the rig's CURRENT (rendered) pose + FOV. Current, not
+    /// goal: exporting mid-glide must reproduce what is on screen.
+    pub fn from_rig(rig: &CameraRig, fov_deg: f32) -> Self {
+        let c = &rig.current;
+        Self {
+            version: 1,
+            target: Some(c.target),
+            azimuth_deg: Some(c.yaw.to_degrees()),
+            elevation_deg: Some(c.pitch.to_degrees()),
+            distance: Some(c.dist),
+            eye: None,
+            fov_deg: Some(fov_deg),
+            ortho: rig.ortho,
+        }
+    }
+
+    pub fn load(path: &Path) -> Result<Self, String> {
+        let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+        serde_json::from_str(&text).map_err(|e| e.to_string())
+    }
+
+    pub fn save(&self, path: &Path) -> Result<(), String> {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let text = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
+        std::fs::write(path, text).map_err(|e| e.to_string())
+    }
+
+    /// Apply this pose onto `rig.goal` (+ ortho flag). Unspecified
+    /// fields keep the goal's current values. With `wrap_yaw` (GUI),
+    /// yaw is wrapped to the equivalent angle nearest the current
+    /// goal yaw so the smoothing glide takes the short way round.
+    /// The result is clamped like `update()` clamps every frame.
+    pub fn apply_to_rig(&self, rig: &mut CameraRig, wrap_yaw: bool) {
+        let mut cam = rig.goal;
+        if let Some(t) = self.target {
+            cam.target = t;
+        }
+        if let Some(eye) = self.eye {
+            let (yaw, pitch, dist) = spherical_from_eye(eye, cam.target, cam.yaw);
+            cam.yaw = yaw;
+            cam.pitch = pitch;
+            cam.dist = dist;
+        } else {
+            if let Some(a) = self.azimuth_deg {
+                cam.yaw = a.to_radians();
+            }
+            if let Some(e) = self.elevation_deg {
+                cam.pitch = e.to_radians();
+            }
+            if let Some(d) = self.distance {
+                cam.dist = d;
+            }
+        }
+        if wrap_yaw {
+            cam.yaw = wrap_yaw_near(cam.yaw, rig.goal.yaw);
+        }
+        clamp_goal(&mut cam);
+        rig.goal = cam;
+        rig.ortho = self.ortho;
+    }
+}
+
+/// Inverse of `eye_of`: eye position + target → (yaw, pitch, dist).
+/// Degenerate cases (eye at target, eye overhead, non-finite) fall
+/// back to `fallback_yaw` / pitch 0 — never NaN (clamp_goal bounds
+/// the rest).
+fn spherical_from_eye(eye: [f32; 3], target: [f32; 3], fallback_yaw: f32) -> (f32, f32, f32) {
+    let off = [eye[0] - target[0], eye[1] - target[1], eye[2] - target[2]];
+    let dist = (off[0] * off[0] + off[1] * off[1] + off[2] * off[2]).sqrt();
+    if dist.partial_cmp(&1e-6) != Some(std::cmp::Ordering::Greater) || !dist.is_finite() {
+        return (fallback_yaw, 0.0, dist);
+    }
+    let pitch = (off[1] / dist).clamp(-1.0, 1.0).asin();
+    let horiz = (off[0] * off[0] + off[2] * off[2]).sqrt();
+    let yaw = if horiz < 1e-6 {
+        fallback_yaw
+    } else {
+        off[0].atan2(off[2])
+    };
+    (yaw, pitch, dist)
+}
+
+/// Equivalent angle to `yaw` within π of `reference`.
+fn wrap_yaw_near(yaw: f32, reference: f32) -> f32 {
+    reference + (yaw - reference + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU)
+        - std::f32::consts::PI
+}
+
 fn eye_of(c: &Camera) -> [f32; 3] {
     let cp = c.pitch.cos();
     let off = [
@@ -191,6 +324,127 @@ pub fn norm(a: [f32; 3]) -> [f32; 3] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn file_from(rig: &CameraRig, fov: f32) -> CameraFile {
+        CameraFile::from_rig(rig, fov)
+    }
+
+    #[test]
+    fn camera_file_roundtrip_preserves_pose() {
+        let mut rig = CameraRig::new();
+        rig.goal.yaw = -1.2;
+        rig.goal.pitch = 0.9;
+        rig.goal.dist = 7.5;
+        rig.goal.target = [3.0, 2.0, 5.0];
+        rig.ortho = true;
+        rig.snap();
+        let file = file_from(&rig, 35.0);
+        let text = serde_json::to_string_pretty(&file).unwrap();
+        let back: CameraFile = serde_json::from_str(&text).unwrap();
+        let mut rig2 = CameraRig::new();
+        back.apply_to_rig(&mut rig2, false);
+        assert!((rig2.goal.yaw - rig.goal.yaw).abs() < 1e-4);
+        assert!((rig2.goal.pitch - rig.goal.pitch).abs() < 1e-4);
+        assert!((rig2.goal.dist - rig.goal.dist).abs() < 1e-4);
+        assert_eq!(rig2.goal.target, rig.goal.target);
+        assert!(rig2.ortho);
+        assert_eq!(back.fov_deg, Some(35.0));
+        assert_eq!(back.version, 1);
+        assert!(back.eye.is_none(), "exported files are canonical spherical");
+    }
+
+    #[test]
+    fn camera_file_empty_and_partial_defaults() {
+        let empty: CameraFile = serde_json::from_str("{}").unwrap();
+        assert_eq!(empty.version, 1);
+        assert!(!empty.ortho && empty.eye.is_none() && empty.fov_deg.is_none());
+        let mut rig = CameraRig::new();
+        empty.apply_to_rig(&mut rig, false);
+        assert_eq!(
+            rig.goal.yaw,
+            Camera::default().yaw,
+            "empty file changes nothing"
+        );
+        // Partial: only azimuth specified — rest keep goal values.
+        let partial: CameraFile = serde_json::from_str("{\"azimuth_deg\": 90.0}").unwrap();
+        let mut rig2 = CameraRig::new();
+        let (pitch0, dist0, target0) = (rig2.goal.pitch, rig2.goal.dist, rig2.goal.target);
+        partial.apply_to_rig(&mut rig2, false);
+        assert!((rig2.goal.yaw - 90f32.to_radians()).abs() < 1e-6);
+        assert_eq!(rig2.goal.pitch, pitch0);
+        assert_eq!(rig2.goal.dist, dist0);
+        assert_eq!(rig2.goal.target, target0);
+    }
+
+    #[test]
+    fn camera_file_eye_inverse_and_precedence() {
+        let mut rig = CameraRig::new();
+        rig.goal.yaw = 0.9;
+        rig.goal.pitch = 0.5;
+        rig.goal.dist = 9.0;
+        rig.goal.target = [4.0, 3.0, 4.0];
+        rig.snap();
+        let eye = rig.eye();
+        let mut file = CameraFile {
+            version: 1,
+            target: Some([4.0, 3.0, 4.0]),
+            azimuth_deg: Some(0.0), // contradictory: eye must win
+            elevation_deg: Some(0.0),
+            distance: Some(1.0),
+            eye: Some(eye),
+            fov_deg: None,
+            ortho: false,
+        };
+        let mut rig2 = CameraRig::new();
+        file.apply_to_rig(&mut rig2, false);
+        let eye2 = eye_of(&rig2.goal);
+        for i in 0..3 {
+            assert!((eye2[i] - eye[i]).abs() < 1e-4, "eye roundtrip[{i}]");
+        }
+        // Degenerate eyes: no NaN, clamped output.
+        file.eye = Some([4.0, 3.0, 4.0]); // == target
+        let mut rig3 = CameraRig::new();
+        file.apply_to_rig(&mut rig3, false);
+        assert!(
+            rig3.goal.yaw.is_finite() && rig3.goal.pitch.is_finite() && rig3.goal.dist.is_finite()
+        );
+        assert!(rig3.goal.dist >= 1.2);
+        file.eye = Some([4.0, 20.0, 4.0]); // directly overhead
+        let mut rig4 = CameraRig::new();
+        file.apply_to_rig(&mut rig4, false);
+        assert!(rig4.goal.yaw.is_finite() && rig4.goal.pitch <= 1.45);
+    }
+
+    #[test]
+    fn clamp_goal_and_wrap_yaw() {
+        let mut c = Camera {
+            yaw: 0.0,
+            pitch: 10.0,
+            dist: 0.1,
+            target: [99.0, -99.0, 99.0],
+        };
+        clamp_goal(&mut c);
+        assert_eq!(c.pitch, 1.45);
+        assert_eq!(c.dist, 1.2);
+        assert_eq!(c.target, [16.0, -1.0, 16.0]);
+        let w = wrap_yaw_near(350f32.to_radians(), 0.0);
+        assert!(
+            (w - (-10f32).to_radians()).abs() < 1e-5,
+            "350° near 0 → −10°"
+        );
+        let w2 = wrap_yaw_near((720.0 + 40.0f32).to_radians(), 0.0);
+        assert!((w2 - 40f32.to_radians()).abs() < 1e-4);
+        // GUI apply wraps against a many-turns goal.
+        let mut rig = CameraRig::new();
+        rig.goal.yaw = 3.0 * std::f32::consts::TAU + 0.3;
+        let file: CameraFile = serde_json::from_str("{\"azimuth_deg\": 0.0}").unwrap();
+        file.apply_to_rig(&mut rig, true);
+        assert!(
+            (rig.goal.yaw - 3.0 * std::f32::consts::TAU).abs() < 1e-4,
+            "wrapped to nearest equivalent of goal yaw, got {}",
+            rig.goal.yaw
+        );
+    }
 
     #[test]
     fn orbit_vertical_drag_down_raises_pitch() {

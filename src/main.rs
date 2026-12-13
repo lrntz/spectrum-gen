@@ -38,9 +38,10 @@ struct Cli {
     height: u32,
     out: PathBuf,
     snapshot: Option<PathBuf>,
-    azimuth_deg: f32,
-    elevation_deg: f32,
-    distance: f32,
+    azimuth_deg: Option<f32>,
+    elevation_deg: Option<f32>,
+    distance: Option<f32>,
+    camera: Option<PathBuf>,
     steps: Option<u32>,
     grid: Option<u32>,
     time_scale: Option<f32>,
@@ -69,9 +70,10 @@ impl Default for Cli {
             height: 720,
             out: PathBuf::from("exports/sequence"),
             snapshot: None,
-            azimuth_deg: 40.107,
-            elevation_deg: 18.335,
-            distance: DOMAIN_SIZE * 1.38,
+            azimuth_deg: None,
+            elevation_deg: None,
+            distance: None,
+            camera: None,
             steps: None,
             grid: None,
             time_scale: None,
@@ -116,6 +118,10 @@ OPTIONS:
   --distance <F>                   Camera distance (default 11.04)
   --fov <DEG>                      Camera vertical FOV in degrees (default:
                                    preset value, else 50)
+  --camera <FILE.json>             Camera pose JSON (target/azimuth/
+                                   elevation/distance/eye/fov_deg/ortho);
+                                   explicit --azimuth/--elevation/--distance
+                                   and --fov win over the file (headless)
   --steps <N>                      Raymarch steps override
   --grid <N>                       Simulation grid resolution (48/64/96/128)
   --time-scale <F>                 Simulation time scale
@@ -189,20 +195,27 @@ fn parse_cli() -> Result<Cli, String> {
             "--out" => cli.out = PathBuf::from(next_val(&args, &mut i, a)?),
             "--snapshot" => cli.snapshot = Some(PathBuf::from(next_val(&args, &mut i, a)?)),
             "--azimuth" => {
-                cli.azimuth_deg = next_val(&args, &mut i, a)?
-                    .parse()
-                    .map_err(|_| "bad --azimuth".to_string())?
+                cli.azimuth_deg = Some(
+                    next_val(&args, &mut i, a)?
+                        .parse()
+                        .map_err(|_| "bad --azimuth".to_string())?,
+                )
             }
             "--elevation" => {
-                cli.elevation_deg = next_val(&args, &mut i, a)?
-                    .parse()
-                    .map_err(|_| "bad --elevation".to_string())?
+                cli.elevation_deg = Some(
+                    next_val(&args, &mut i, a)?
+                        .parse()
+                        .map_err(|_| "bad --elevation".to_string())?,
+                )
             }
             "--distance" => {
-                cli.distance = next_val(&args, &mut i, a)?
-                    .parse()
-                    .map_err(|_| "bad --distance".to_string())?
+                cli.distance = Some(
+                    next_val(&args, &mut i, a)?
+                        .parse()
+                        .map_err(|_| "bad --distance".to_string())?,
+                )
             }
+            "--camera" => cli.camera = Some(PathBuf::from(next_val(&args, &mut i, a)?)),
             "--steps" => {
                 cli.steps = Some(
                     next_val(&args, &mut i, a)?
@@ -418,11 +431,36 @@ async fn init_gpu(
     Ok((instance, adapter, device, queue))
 }
 
-fn camera_from_cli(cli: &Cli) -> CameraRig {
+/// Load the `--camera` file (issue #19 phase 2). An explicitly named
+/// file that is missing/malformed is a hard error — silently falling
+/// back to a default camera would render the wrong shot.
+fn load_camera_file(cli: &Cli) -> Result<Option<crate::camera::CameraFile>, String> {
+    match &cli.camera {
+        None => Ok(None),
+        Some(p) => crate::camera::CameraFile::load(p)
+            .map(Some)
+            .map_err(|e| format!("--camera {}: {e}", p.display())),
+    }
+}
+
+/// Pose precedence (highest first): explicit --azimuth/--elevation/
+/// --distance > --camera file > Camera::default(). Headless never
+/// runs the smoothing update(), so clamp explicitly here.
+fn camera_from_cli(cli: &Cli, file: Option<&crate::camera::CameraFile>) -> CameraRig {
     let mut rig = CameraRig::new();
-    rig.goal.yaw = cli.azimuth_deg.to_radians();
-    rig.goal.pitch = cli.elevation_deg.to_radians();
-    rig.goal.dist = cli.distance;
+    if let Some(f) = file {
+        f.apply_to_rig(&mut rig, false);
+    }
+    if let Some(a) = cli.azimuth_deg {
+        rig.goal.yaw = a.to_radians();
+    }
+    if let Some(e) = cli.elevation_deg {
+        rig.goal.pitch = e.to_radians();
+    }
+    if let Some(d) = cli.distance {
+        rig.goal.dist = d;
+    }
+    crate::camera::clamp_goal(&mut rig.goal);
     rig.snap();
     rig
 }
@@ -765,6 +803,12 @@ fn run_headless(cli: Cli) -> Result<(), String> {
         par.time_scale = ts;
     }
     apply_set_overrides(&mut par, &cli.sets)?;
+    // Camera file (issue #19): pose via camera_from_cli below; its
+    // fov_deg layers over preset/--set here, under explicit --fov.
+    let cam_file = load_camera_file(&cli)?;
+    if let Some(f) = cam_file.as_ref().and_then(|c| c.fov_deg) {
+        par.camera_fov_deg = f;
+    }
     // Explicit --fov/--seed/--fps/--loop-frames win over preset and --set.
     if let Some(f) = cli.fov_deg {
         par.camera_fov_deg = f;
@@ -824,7 +868,7 @@ fn run_headless(cli: Cli) -> Result<(), String> {
         view_formats: &[],
     });
     let view = offscreen.create_view(&wgpu::TextureViewDescriptor::default());
-    let camera = camera_from_cli(&cli);
+    let camera = camera_from_cli(&cli, cam_file.as_ref());
     let dt = par.frame_dt().max(1e-4);
 
     eprintln!(
@@ -2031,7 +2075,11 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{adaptive_scale_floor, apply_set_overrides, encode_tga};
+    use super::{
+        Cli, adaptive_scale_floor, apply_set_overrides, camera_from_cli, encode_tga,
+        load_camera_file,
+    };
+    use crate::camera::{Camera, CameraFile};
     use crate::params::Params;
 
     /// Issue #28: the adaptor's scale floor is an absolute pixel size,
@@ -2156,6 +2204,67 @@ mod tests {
         assert_eq!(label2, bare_path.to_str().unwrap());
         assert!((params2.buoyancy - 7.5).abs() < 1e-6);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn camera_from_cli_default_is_camera_default() {
+        let rig = camera_from_cli(&Cli::default(), None);
+        assert_eq!(rig.goal.yaw, Camera::default().yaw);
+        assert_eq!(rig.goal.pitch, Camera::default().pitch);
+        assert_eq!(rig.goal.dist, Camera::default().dist);
+        assert_eq!(rig.current.yaw, rig.goal.yaw, "headless rig is snapped");
+        assert!(!rig.ortho);
+    }
+
+    #[test]
+    #[allow(clippy::field_reassign_with_default)] // test pokes fields on a default Cli
+    fn camera_from_cli_file_then_cli_precedence() {
+        let file = CameraFile {
+            version: 1,
+            target: Some([3.0, 2.0, 5.0]),
+            azimuth_deg: Some(80.0),
+            elevation_deg: Some(30.0),
+            distance: Some(9.0),
+            eye: None,
+            fov_deg: Some(35.0),
+            ortho: true,
+        };
+        let rig = camera_from_cli(&Cli::default(), Some(&file));
+        assert!((rig.goal.yaw - 80f32.to_radians()).abs() < 1e-6);
+        assert!((rig.goal.pitch - 30f32.to_radians()).abs() < 1e-6);
+        assert_eq!(rig.goal.dist, 9.0);
+        assert_eq!(rig.goal.target, [3.0, 2.0, 5.0]);
+        assert!(rig.ortho);
+
+        // Explicit CLI azimuth wins; other file fields survive.
+        let mut cli = Cli::default();
+        cli.azimuth_deg = Some(10.0);
+        let rig2 = camera_from_cli(&cli, Some(&file));
+        assert!((rig2.goal.yaw - 10f32.to_radians()).abs() < 1e-6);
+        assert!((rig2.goal.pitch - 30f32.to_radians()).abs() < 1e-6);
+        assert_eq!(rig2.goal.dist, 9.0);
+    }
+
+    #[test]
+    #[allow(clippy::field_reassign_with_default)]
+    fn camera_file_load_errors_are_hard() {
+        let mut cli = Cli::default();
+        cli.camera = Some(std::path::PathBuf::from(
+            "/nonexistent/definitely-missing-camera.json",
+        ));
+        assert!(load_camera_file(&cli).is_err());
+        let dir = std::env::temp_dir().join(format!("spectrum-cam-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let bad = dir.join("bad.json");
+        std::fs::write(&bad, "{not json").unwrap();
+        cli.camera = Some(bad);
+        assert!(load_camera_file(&cli).is_err());
+        let good = dir.join("good.json");
+        std::fs::write(&good, "{}").unwrap();
+        cli.camera = Some(good);
+        assert!(load_camera_file(&cli).unwrap().is_some());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
