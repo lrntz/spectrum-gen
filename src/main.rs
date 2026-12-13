@@ -53,7 +53,7 @@ struct Cli {
     flip_cols: Option<u32>,
     fps: Option<f32>,
     loop_frames: Option<u32>,
-    out_format: Option<String>,
+    out_format: Option<ui::ExportFormat>,
     sets: Vec<String>,
     transparent: bool,
     vdb_out: Option<PathBuf>,
@@ -137,9 +137,10 @@ OPTIONS:
                                    flipbook metadata (default: preset fps, else 60)
   --loop-frames <N>                Repeat loop: hard-reset the sim every N
                                    frames (0 = off, default: preset value)
-  --format <FMT>                   png (default) or tga (uncompressed;
-                                   snapshot path extension switches to .tga;
-                                   flipbook sheet stays PNG)
+  --format <FMT>                   png (default), jpg, webp (lossless),
+                                   gif (256-colour still) or tga; snapshot
+                                   extension switches to match; flipbook
+                                   sheet stays PNG
   --set <KEY=VALUE>                Override a parameter (repeatable, headless).
                                    KEY is a snake_case Params field, e.g.
                                    --set buoyancy=0 --set smoke_density=3
@@ -277,10 +278,9 @@ fn parse_cli() -> Result<Cli, String> {
             }
             "--format" => {
                 let v = next_val(&args, &mut i, a)?;
-                cli.out_format = Some(match v.as_str() {
-                    "png" | "tga" => v,
-                    _ => return Err(format!("bad --format '{v}' (expected png or tga)")),
-                });
+                cli.out_format = Some(ui::ExportFormat::parse(&v).ok_or_else(|| {
+                    format!("bad --format '{v}' (expected png, jpg/jpeg, webp, gif or tga)")
+                })?);
             }
             "--set" => cli.sets.push(next_val(&args, &mut i, a)?),
             "--transparent" => cli.transparent = true,
@@ -511,21 +511,89 @@ fn encode_tga(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-fn save_tga(path: &Path, rgba: &[u8], width: u32, height: u32) -> Result<(), String> {
+/// Encode one RGBA frame in the chosen export format (issue #30).
+/// Validates size/length upfront — the JPEG/WebP encoders panic on
+/// buffer-length mismatch, and this must never panic on user paths.
+fn encode_frame(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    format: ui::ExportFormat,
+) -> Result<Vec<u8>, String> {
+    use ui::ExportFormat;
+    if width == 0 || height == 0 {
+        return Err("frame size is zero".to_string());
+    }
+    let expect = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|v| v.checked_mul(4))
+        .ok_or_else(|| "frame size overflow".to_string())?;
+    if rgba.len() != expect {
+        return Err("frame size mismatch".to_string());
+    }
+    match format {
+        ExportFormat::Tga => encode_tga(rgba, width, height),
+        ExportFormat::Png => {
+            let img: image::ImageBuffer<image::Rgba<u8>, _> =
+                image::ImageBuffer::from_raw(width, height, rgba)
+                    .ok_or_else(|| "frame size mismatch".to_string())?;
+            let mut buf = std::io::Cursor::new(Vec::new());
+            img.write_to(&mut buf, image::ImageFormat::Png)
+                .map_err(|e| e.to_string())?;
+            Ok(buf.into_inner())
+        }
+        ExportFormat::Jpeg => {
+            if width > 65535 || height > 65535 {
+                return Err(format!(
+                    "JPEG size {width}x{height} out of range (max 65535)"
+                ));
+            }
+            // JPEG has no alpha: strip it (documented in the UI label).
+            let mut rgb = Vec::with_capacity(width as usize * height as usize * 3);
+            for px in rgba.as_chunks::<4>().0 {
+                rgb.extend_from_slice(&px[0..3]);
+            }
+            let mut buf = std::io::Cursor::new(Vec::new());
+            let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, 90);
+            enc.encode(&rgb, width, height, image::ExtendedColorType::Rgb8)
+                .map_err(|e| e.to_string())?;
+            Ok(buf.into_inner())
+        }
+        ExportFormat::WebP => {
+            let mut buf = std::io::Cursor::new(Vec::new());
+            image::codecs::webp::WebPEncoder::new_lossless(&mut buf)
+                .encode(rgba, width, height, image::ExtendedColorType::Rgba8)
+                .map_err(|e| e.to_string())?;
+            Ok(buf.into_inner())
+        }
+        ExportFormat::Gif => {
+            if width > 65535 || height > 65535 {
+                return Err(format!(
+                    "GIF size {width}x{height} out of range (max 65535)"
+                ));
+            }
+            let mut buf = std::io::Cursor::new(Vec::new());
+            image::codecs::gif::GifEncoder::new_with_speed(&mut buf, 10)
+                .encode(rgba, width, height, image::ExtendedColorType::Rgba8)
+                .map_err(|e| e.to_string())?;
+            Ok(buf.into_inner())
+        }
+    }
+}
+
+fn save_frame(
+    path: &Path,
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    format: ui::ExportFormat,
+) -> Result<(), String> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    std::fs::write(path, encode_tga(rgba, width, height)?).map_err(|e| e.to_string())
-}
-
-fn save_frame(path: &Path, rgba: &[u8], width: u32, height: u32, tga: bool) -> Result<(), String> {
-    if tga {
-        save_tga(path, rgba, width, height)
-    } else {
-        save_png(path, rgba, width, height)
-    }
+    std::fs::write(path, encode_frame(rgba, width, height, format)?).map_err(|e| e.to_string())
 }
 
 /// In-memory flipbook cap (padded sheet bytes), shared by headless
@@ -1063,13 +1131,9 @@ fn run_headless(cli: Cli) -> Result<(), String> {
         let rgba = engine
             .readback_rgba(&offscreen, width, height)
             .ok_or("readback failed")?;
-        let tga = cli.out_format.as_deref() == Some("tga");
-        let snap_path = if tga {
-            snap.with_extension("tga")
-        } else {
-            snap.clone()
-        };
-        save_frame(&snap_path, &rgba, width, height, tga)?;
+        let fmt = cli.out_format.unwrap_or_default();
+        let snap_path = snap.with_extension(fmt.extension());
+        save_frame(&snap_path, &rgba, width, height, fmt)?;
         eprintln!("snapshot saved: {}", snap_path.display());
         if let Some(vdb_out) = &cli.vdb_out {
             let path = vdb_frame_path(vdb_out, 0, 1);
@@ -1134,10 +1198,9 @@ fn run_headless(cli: Cli) -> Result<(), String> {
         if let Some(packer) = flip_packer.as_mut() {
             packer.push_frame(&rgba)?;
         } else {
-            let tga = cli.out_format.as_deref() == Some("tga");
-            let ext = if tga { "tga" } else { "png" };
-            let path = cli.out.join(format!("frame_{f:04}.{ext}"));
-            save_frame(&path, &rgba, width, height, tga)?;
+            let fmt = cli.out_format.unwrap_or_default();
+            let path = cli.out.join(format!("frame_{f:04}.{}", fmt.extension()));
+            save_frame(&path, &rgba, width, height, fmt)?;
         }
         if f % 20 == 0 || f + 1 == cli.frames {
             eprintln!(
@@ -1215,7 +1278,7 @@ struct Runtime {
     /// Raymarch steps frozen at export start (sequence matches viewport).
     export_steps: u32,
     /// Frame format frozen at export start (TGA vs PNG, issue #17).
-    export_tga: bool,
+    export_format: ui::ExportFormat,
     /// Flipbook export mode + frozen metadata (issue #21). The packer
     /// itself is created lazily on the first captured frame (tile size
     /// is only authoritative then — see capture_sequence_frame).
@@ -1346,7 +1409,7 @@ impl Runtime {
             last_slider_scale: init_scale,
             ts_frames: 0,
             export_steps: init_steps,
-            export_tga: false,
+            export_format: ui::ExportFormat::Png,
             export_is_flipbook: false,
             export_total: 0,
             export_fps: 60.0,
@@ -1446,9 +1509,12 @@ impl Runtime {
         if let Some(rgba) = self.engine.readback_rgba(tex, w, h) {
             let dir = params::user_exports_dir();
             let _ = std::fs::create_dir_all(&dir);
-            let ext = if self.app.export_tga { "tga" } else { "png" };
-            let path = dir.join(format!("snapshot_{}.{}", stamp(), ext));
-            match save_frame(&path, &rgba, w, h, self.app.export_tga) {
+            let path = dir.join(format!(
+                "snapshot_{}.{}",
+                stamp(),
+                self.app.export_format.extension()
+            ));
+            match save_frame(&path, &rgba, w, h, self.app.export_format) {
                 Ok(()) => self.app.status = format!("Snapshot saved: {}", path.display()),
                 Err(e) => self.app.status = format!("Snapshot failed: {e}"),
             }
@@ -1678,7 +1744,7 @@ impl Runtime {
                 // Freeze steps + camera so the sequence matches the viewport
                 // frame the user saw when clicking Export.
                 self.export_steps = self.effective_steps;
-                self.export_tga = self.app.export_tga;
+                self.export_format = self.app.export_format;
                 self.export_is_flipbook = flipbook;
                 self.export_total = self.export_remaining;
                 self.export_fps = {
@@ -1912,11 +1978,12 @@ impl Runtime {
             let saved_ok = match &flip_ok {
                 Some(r) => r.is_ok(),
                 None => {
-                    let ext = if self.export_tga { "tga" } else { "png" };
-                    let path = self
-                        .export_dir
-                        .join(format!("frame_{:04}.{ext}", self.export_counter));
-                    save_frame(&path, &rgba, w, h, self.export_tga).is_ok()
+                    let path = self.export_dir.join(format!(
+                        "frame_{:04}.{}",
+                        self.export_counter,
+                        self.export_format.extension()
+                    ));
+                    save_frame(&path, &rgba, w, h, self.export_format).is_ok()
                 }
             };
             if saved_ok {
@@ -2600,6 +2667,97 @@ mod tests {
         flipbook_crop(&p.sheet, p.total_w(), 2, 2, 2, 2, &mut out).unwrap();
         assert_eq!(out, f2);
         assert!(flipbook_crop(&p.sheet, p.total_w(), 2, 2, 0, 0, &mut out).is_err());
+    }
+
+    /// 16x16 RGBA fixture: four solid opaque quadrants + gradient.
+    fn format_fixture() -> Vec<u8> {
+        let mut rgba = vec![0u8; 16 * 16 * 4];
+        for y in 0..16u32 {
+            for x in 0..16u32 {
+                let i = ((y * 16 + x) * 4) as usize;
+                let (r, g, b) = match (x >= 8, y >= 8) {
+                    (false, false) => (255, 0, 0),
+                    (true, false) => (0, 255, 0),
+                    (false, true) => (0, 0, 255),
+                    (true, true) => (200, 180, 20),
+                };
+                rgba[i] = r;
+                rgba[i + 1] = g;
+                rgba[i + 2] = b;
+                rgba[i + 3] = 255;
+            }
+        }
+        rgba
+    }
+
+    #[test]
+    fn encode_frame_magic_and_decode_back() {
+        use super::encode_frame;
+        use crate::ui::ExportFormat;
+        let rgba = format_fixture();
+        let center = |img: &image::RgbImage, x: u32, y: u32| img.get_pixel(x, y).0;
+        let close = |a: [u8; 3], b: [u8; 3], tol: i32| {
+            (0..3).all(|c| (a[c] as i32 - b[c] as i32).abs() <= tol)
+        };
+
+        let png = encode_frame(&rgba, 16, 16, ExportFormat::Png).unwrap();
+        assert_eq!(&png[0..8], b"\x89PNG\r\n\x1a\n");
+        let dec = image::load_from_memory_with_format(&png, image::ImageFormat::Png)
+            .unwrap()
+            .to_rgba8();
+        assert_eq!(dec.as_raw(), rgba.as_slice(), "PNG lossless roundtrip");
+
+        let jpg = encode_frame(&rgba, 16, 16, ExportFormat::Jpeg).unwrap();
+        assert_eq!(&jpg[0..3], b"\xFF\xD8\xFF");
+        let dec = image::load_from_memory_with_format(&jpg, image::ImageFormat::Jpeg)
+            .unwrap()
+            .to_rgb8();
+        assert!(
+            close(center(&dec, 4, 4), [255, 0, 0], 12),
+            "jpeg TL quadrant"
+        );
+        assert!(
+            close(center(&dec, 12, 12), [200, 180, 20], 12),
+            "jpeg BR quadrant"
+        );
+
+        let webp = encode_frame(&rgba, 16, 16, ExportFormat::WebP).unwrap();
+        assert_eq!(&webp[0..4], b"RIFF");
+        assert_eq!(&webp[8..12], b"WEBP");
+        let dec = image::load_from_memory_with_format(&webp, image::ImageFormat::WebP)
+            .unwrap()
+            .to_rgba8();
+        assert_eq!(dec.as_raw(), rgba.as_slice(), "WebP lossless roundtrip");
+
+        let gif = encode_frame(&rgba, 16, 16, ExportFormat::Gif).unwrap();
+        assert_eq!(&gif[0..6], b"GIF89a");
+        let dec = image::load_from_memory_with_format(&gif, image::ImageFormat::Gif)
+            .unwrap()
+            .to_rgb8();
+        assert_eq!(dec.dimensions(), (16, 16));
+        assert!(close(center(&dec, 4, 4), [255, 0, 0], 2), "gif TL quadrant");
+        assert!(
+            close(center(&dec, 12, 4), [0, 255, 0], 2),
+            "gif TR quadrant"
+        );
+
+        let tga = encode_frame(&rgba, 16, 16, ExportFormat::Tga).unwrap();
+        assert_eq!(tga[2], 2);
+        assert_eq!(tga.len(), 18 + rgba.len());
+    }
+
+    #[test]
+    fn encode_frame_rejects_bad_input() {
+        use super::encode_frame;
+        use crate::ui::ExportFormat;
+        // Length mismatch must Err, never panic (encoders assert).
+        assert!(encode_frame(&[0u8; 8], 16, 16, ExportFormat::Png).is_err());
+        assert!(encode_frame(&[0u8; 8], 16, 16, ExportFormat::Jpeg).is_err());
+        assert!(encode_frame(&[0u8; 8], 16, 16, ExportFormat::WebP).is_err());
+        assert!(encode_frame(&[], 0, 16, ExportFormat::Png).is_err());
+        // Dimension limits for JPEG/GIF (u16 fields).
+        assert!(encode_frame(&[], 65536, 1, ExportFormat::Jpeg).is_err());
+        assert!(encode_frame(&[], 65536, 1, ExportFormat::Gif).is_err());
     }
 
     #[test]

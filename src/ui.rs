@@ -29,6 +29,73 @@ pub struct UiActions {
     pub save_preset: Option<String>,
 }
 
+/// Export image format (issue #30). Lives in AppState/CLI, NOT in
+/// Params — an export-destination preference like sequence_frames,
+/// so preset switching never changes it (#29 class).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ExportFormat {
+    #[default]
+    Png,
+    Jpeg,
+    WebP,
+    Gif,
+    Tga,
+}
+
+impl ExportFormat {
+    pub const ALL: [ExportFormat; 5] = [
+        ExportFormat::Png,
+        ExportFormat::Jpeg,
+        ExportFormat::WebP,
+        ExportFormat::Gif,
+        ExportFormat::Tga,
+    ];
+
+    pub fn extension(self) -> &'static str {
+        match self {
+            ExportFormat::Png => "png",
+            ExportFormat::Jpeg => "jpg",
+            ExportFormat::WebP => "webp",
+            ExportFormat::Gif => "gif",
+            ExportFormat::Tga => "tga",
+        }
+    }
+
+    /// Short button/combo label.
+    pub fn short_label(self) -> &'static str {
+        match self {
+            ExportFormat::Png => "PNG",
+            ExportFormat::Jpeg => "JPEG",
+            ExportFormat::WebP => "WebP",
+            ExportFormat::Gif => "GIF",
+            ExportFormat::Tga => "TGA",
+        }
+    }
+
+    /// Combo label carrying the format's caveats.
+    pub fn label(self) -> &'static str {
+        match self {
+            ExportFormat::Png => "PNG (lossless)",
+            ExportFormat::Jpeg => "JPEG (no alpha)",
+            ExportFormat::WebP => "WebP (lossless)",
+            ExportFormat::Gif => "GIF (256-colour still)",
+            ExportFormat::Tga => "TGA (uncompressed)",
+        }
+    }
+
+    /// Parse a CLI `--format` value (case-insensitive; jpg/jpeg both).
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "png" => Some(ExportFormat::Png),
+            "jpg" | "jpeg" => Some(ExportFormat::Jpeg),
+            "webp" => Some(ExportFormat::WebP),
+            "gif" => Some(ExportFormat::Gif),
+            "tga" => Some(ExportFormat::Tga),
+            _ => None,
+        }
+    }
+}
+
 /// A finished flipbook sheet kept for the inspector preview (#21).
 pub struct FlipbookSheet {
     pub rgba: Vec<u8>,
@@ -77,8 +144,8 @@ pub struct AppState {
     pub frame_times: Vec<f32>,
     pub status: String,
     pub sequence_frames: u32,
-    /// Export frames as TGA instead of PNG (#17; frozen per export).
-    pub export_tga: bool,
+    /// Export image format (#30; frozen per export like steps/scale).
+    pub export_format: ExportFormat,
     pub export_dir_name: String,
     pub save_name: String,
     /// Text being edited for `params.seed`; committed on Enter/focus
@@ -184,7 +251,7 @@ impl AppState {
             frame_times: Vec::with_capacity(180),
             status: "Ready".to_string(),
             sequence_frames: 120,
-            export_tga: false,
+            export_format: ExportFormat::Png,
             // Bundle-aware default (per-user app-support dir inside a
             // macOS .app, ./exports otherwise); user-editable in the UI.
             export_dir_name: user_exports_dir().join("sequence").display().to_string(),
@@ -741,7 +808,13 @@ pub fn draw(
                     );
                     ui.add_space(4.0);
                     if ui
-                        .button(RichText::new("Save PNG snapshot  (S)").size(13.0))
+                        .button(
+                            RichText::new(format!(
+                                "Save {} snapshot  (S)",
+                                state.export_format.short_label()
+                            ))
+                            .size(13.0),
+                        )
                         .clicked()
                     {
                         actions.screenshot = true;
@@ -760,14 +833,24 @@ pub fn draw(
                                 .desired_width(170.0),
                         );
                     });
-                    ui.checkbox(
-                        &mut state.export_tga,
-                        RichText::new("TGA instead of PNG (uncompressed)")
-                            .color(TEXT_MAIN)
-                            .size(12.5),
-                    );
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Format").color(TEXT_MAIN).size(12.5));
+                        egui::ComboBox::from_id_salt("export_format")
+                            .selected_text(state.export_format.label())
+                            .show_ui(ui, |ui| {
+                                for f in ExportFormat::ALL {
+                                    ui.selectable_value(&mut state.export_format, f, f.label());
+                                }
+                            });
+                    });
                     if ui
-                        .button(RichText::new("Render PNG sequence").size(13.0))
+                        .button(
+                            RichText::new(format!(
+                                "Render {} sequence",
+                                state.export_format.short_label()
+                            ))
+                            .size(13.0),
+                        )
                         .clicked()
                     {
                         actions.export_sequence = true;
@@ -1848,6 +1931,30 @@ mod tests {
         assert!(state.params.transparent_background);
         assert!((state.params.fps - 24.0).abs() < 1e-6);
         assert_eq!(state.params.loop_frames, 90);
+    }
+
+    #[test]
+    fn export_format_parse_and_extension() {
+        use super::ExportFormat::*;
+        assert_eq!(ExportFormat::parse("png"), Some(Png));
+        assert_eq!(ExportFormat::parse("JPG"), Some(Jpeg));
+        assert_eq!(ExportFormat::parse("jpeg"), Some(Jpeg));
+        assert_eq!(ExportFormat::parse("WebP"), Some(WebP));
+        assert_eq!(ExportFormat::parse("gif"), Some(Gif));
+        assert_eq!(ExportFormat::parse("tga"), Some(Tga));
+        assert_eq!(ExportFormat::parse("tiff"), None);
+        assert_eq!(ExportFormat::parse(""), None);
+        assert_eq!(ExportFormat::parse("bmp"), None);
+        let mut exts: Vec<&str> = ExportFormat::ALL.iter().map(|f| f.extension()).collect();
+        let n = exts.len();
+        exts.sort();
+        exts.dedup();
+        assert_eq!(exts.len(), n, "extensions unique");
+        assert!(
+            ExportFormat::ALL
+                .iter()
+                .all(|f| !f.extension().starts_with('.'))
+        );
     }
 
     #[test]

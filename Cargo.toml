@@ -21,8 +21,13 @@ egui-winit = "0.38"
 pollster = "0.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-# PNG encode/decode only — used for frame/sequence export.
-image = { version = "0.25", default-features = false, features = ["png"] }
+# Image encode/decode — frame/sequence export formats (issue #30):
+# png (lossless), jpeg (pure-Rust zune-based encoder), webp (lossless
+# via image-webp), gif (256-colour stills). D-004 justification in
+# DEVELOPMENT_LOG.md: features of the existing dep, +3 pure-Rust
+# transitive crates, no native libs; JXL has no viable pure-Rust
+# encoder in image 0.25 and is intentionally not offered.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
 
 [profile.release]
 opt-level = 3
