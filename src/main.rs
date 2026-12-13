@@ -528,6 +528,157 @@ fn save_frame(path: &Path, rgba: &[u8], width: u32, height: u32, tga: bool) -> R
     }
 }
 
+/// In-memory flipbook cap (padded sheet bytes), shared by headless
+/// and GUI export (issue #21).
+const FLIPBOOK_CAP_BYTES: u64 = 768 * 1024 * 1024;
+
+/// Incremental flipbook packer (issue #21): allocates the padded
+/// sheet once and tiles frames in as they arrive — headless renders
+/// and the GUI export share this exact path. Layout is row-major,
+/// first frame top-left (recorded in flipbook.json).
+struct FlipbookPacker {
+    sheet: Vec<u8>,
+    cols: u32,
+    rows: u32,
+    frames_total: u32,
+    frame_w: u32,
+    frame_h: u32,
+    fps: f32,
+    preset: String,
+    placed: u32,
+}
+
+impl FlipbookPacker {
+    fn new(
+        frames: u32,
+        frame_w: u32,
+        frame_h: u32,
+        cols_opt: Option<u32>,
+        fps: f32,
+        preset: &str,
+    ) -> Result<Self, String> {
+        let cols = cols_opt
+            .unwrap_or_else(|| (frames as f32).sqrt().ceil() as u32)
+            .max(1);
+        let rows = frames.div_ceil(cols).max(1);
+        let total_w = cols
+            .checked_mul(frame_w)
+            .ok_or_else(|| "flipbook size overflow".to_string())?;
+        let total_h = rows
+            .checked_mul(frame_h)
+            .ok_or_else(|| "flipbook size overflow".to_string())?;
+        let bytes = (total_w as u64)
+            .checked_mul(total_h as u64)
+            .and_then(|v| v.checked_mul(4))
+            .ok_or_else(|| "flipbook size overflow".to_string())?;
+        if bytes > FLIPBOOK_CAP_BYTES {
+            return Err(format!(
+                "flipbook would need {} MiB in memory; render fewer/smaller frames or drop --flipbook",
+                bytes / (1024 * 1024)
+            ));
+        }
+        Ok(Self {
+            sheet: vec![0u8; bytes as usize],
+            cols,
+            rows,
+            frames_total: frames,
+            frame_w,
+            frame_h,
+            fps,
+            preset: preset.to_string(),
+            placed: 0,
+        })
+    }
+
+    fn total_w(&self) -> u32 {
+        self.cols * self.frame_w
+    }
+
+    fn total_h(&self) -> u32 {
+        self.rows * self.frame_h
+    }
+
+    fn push_frame(&mut self, rgba: &[u8]) -> Result<(), String> {
+        if self.placed >= self.frames_total {
+            return Err("flipbook frame count exceeded".to_string());
+        }
+        let expect = self.frame_w as usize * self.frame_h as usize * 4;
+        if rgba.len() != expect {
+            return Err("frame size mismatch".to_string());
+        }
+        let i = self.placed;
+        let cx = (i % self.cols) * self.frame_w;
+        let cy = (i / self.cols) * self.frame_h;
+        let tw = self.total_w() as usize;
+        let row_bytes = self.frame_w as usize * 4;
+        for y in 0..self.frame_h as usize {
+            let src = y * row_bytes;
+            let dst = ((cy as usize + y) * tw + cx as usize) * 4;
+            self.sheet[dst..dst + row_bytes].copy_from_slice(&rgba[src..src + row_bytes]);
+        }
+        self.placed += 1;
+        Ok(())
+    }
+
+    fn meta_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "cols": self.cols,
+            "rows": self.rows,
+            "frames": self.frames_total,
+            "frame_width": self.frame_w,
+            "frame_height": self.frame_h,
+            "fps": self.fps,
+            "preset": self.preset,
+            "layout": "row-major, first frame top-left",
+        })
+    }
+
+    /// Write flipbook.png + flipbook.json into `dir`; returns the
+    /// sheet bytes too (GUI inspector reuses them without re-reading).
+    fn finish(self, dir: &Path) -> Result<(PathBuf, Vec<u8>), String> {
+        let sheet_path = dir.join("flipbook.png");
+        save_png(&sheet_path, &self.sheet, self.total_w(), self.total_h())?;
+        let meta_path = dir.join("flipbook.json");
+        std::fs::write(
+            &meta_path,
+            serde_json::to_string_pretty(&self.meta_json()).unwrap_or_default(),
+        )
+        .map_err(|e| e.to_string())?;
+        Ok((sheet_path, self.sheet))
+    }
+}
+
+/// Copy tile `idx` out of a packed sheet (inspector preview, #21).
+/// Returns the tile size (frame_w, frame_h); `out` is resized to fit.
+#[allow(dead_code)] // used by the GUI inspector (next commit in this series)
+pub(crate) fn flipbook_crop(
+    sheet: &[u8],
+    total_w: u32,
+    frame_w: u32,
+    frame_h: u32,
+    cols: u32,
+    idx: u32,
+    out: &mut Vec<u8>,
+) -> Result<(u32, u32), String> {
+    if cols == 0 {
+        return Err("flipbook cols=0".to_string());
+    }
+    let cx = (idx % cols) * frame_w;
+    let cy = (idx / cols) * frame_h;
+    let row_bytes = frame_w as usize * 4;
+    out.clear();
+    out.reserve(row_bytes * frame_h as usize);
+    for y in 0..frame_h as usize {
+        let src = ((cy as usize + y) * total_w as usize + cx as usize) * 4;
+        let end = src + row_bytes;
+        if end > sheet.len() {
+            return Err("flipbook crop out of bounds".to_string());
+        }
+        out.extend_from_slice(&sheet[src..end]);
+    }
+    Ok((frame_w, frame_h))
+}
+
 fn stamp() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -929,15 +1080,20 @@ fn run_headless(cli: Cli) -> Result<(), String> {
     }
 
     std::fs::create_dir_all(&cli.out).map_err(|e| e.to_string())?;
-    // Flipbook mode keeps frames in memory to tile them at the end.
-    let flip_bytes = cli.frames as u64 * width as u64 * height as u64 * 4;
-    if cli.flipbook && flip_bytes > 768 * 1024 * 1024 {
-        return Err(format!(
-            "flipbook would need {} MiB in memory; render fewer/smaller frames or drop --flipbook",
-            flip_bytes / (1024 * 1024)
-        ));
-    }
-    let mut flip_frames: Vec<Vec<u8>> = Vec::new();
+    // Flipbook mode tiles frames into one sheet in memory (issue #21
+    // packer; cap checked on the padded sheet size inside new()).
+    let mut flip_packer: Option<FlipbookPacker> = if cli.flipbook {
+        Some(FlipbookPacker::new(
+            cli.frames,
+            width,
+            height,
+            cli.flip_cols,
+            par.fps,
+            &preset_name,
+        )?)
+    } else {
+        None
+    };
     for f in 0..cli.frames {
         if let Some(vdb_out) = &cli.vdb_out {
             // VDB mode: export fields per frame (no raster render needed).
@@ -975,8 +1131,8 @@ fn run_headless(cli: Cli) -> Result<(), String> {
         let rgba = engine
             .readback_rgba(&offscreen, width, height)
             .ok_or("readback failed")?;
-        if cli.flipbook {
-            flip_frames.push(rgba);
+        if let Some(packer) = flip_packer.as_mut() {
+            packer.push_frame(&rgba)?;
         } else {
             let tga = cli.out_format.as_deref() == Some("tga");
             let ext = if tga { "tga" } else { "png" };
@@ -996,43 +1152,9 @@ fn run_headless(cli: Cli) -> Result<(), String> {
             engine.reset();
         }
     }
-    if cli.flipbook {
-        let cols = cli
-            .flip_cols
-            .unwrap_or_else(|| (cli.frames as f32).sqrt().ceil() as u32)
-            .max(1);
-        let rows = cli.frames.div_ceil(cols).max(1);
-        let total_w = cols * width;
-        let total_h = rows * height;
-        let mut sheet = vec![0u8; total_w as usize * total_h as usize * 4];
-        for (i, frame) in flip_frames.iter().enumerate() {
-            let cx = (i as u32 % cols) * width;
-            let cy = (i as u32 / cols) * height;
-            for y in 0..height as usize {
-                let src = y * width as usize * 4;
-                let dst = ((cy as usize + y) * total_w as usize + cx as usize) * 4;
-                sheet[dst..dst + width as usize * 4]
-                    .copy_from_slice(&frame[src..src + width as usize * 4]);
-            }
-        }
-        let sheet_path = cli.out.join("flipbook.png");
-        save_png(&sheet_path, &sheet, total_w, total_h)?;
-        let meta = serde_json::json!({
-            "cols": cols,
-            "rows": rows,
-            "frames": cli.frames,
-            "frame_width": width,
-            "frame_height": height,
-            "fps": par.fps,
-            "preset": preset_name,
-            "layout": "row-major, first frame top-left",
-        });
-        let meta_path = cli.out.join("flipbook.json");
-        std::fs::write(
-            &meta_path,
-            serde_json::to_string_pretty(&meta).unwrap_or_default(),
-        )
-        .map_err(|e| e.to_string())?;
+    if let Some(packer) = flip_packer {
+        let (total_w, total_h) = (packer.total_w(), packer.total_h());
+        let (sheet_path, _sheet) = packer.finish(&cli.out)?;
         eprintln!(
             "flipbook saved: {} ({}x{} sheet)",
             sheet_path.display(),
@@ -2266,6 +2388,63 @@ mod tests {
         cli.camera = Some(good);
         assert!(load_camera_file(&cli).unwrap().is_some());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn flipbook_packer_tiles_row_major_with_padding() {
+        use super::FlipbookPacker;
+        // 3 frames of 2x1, cols=2 -> sheet 4x2, last tile zero-padded.
+        let mut p = FlipbookPacker::new(3, 2, 1, Some(2), 24.0, "Test").unwrap();
+        let f = |v: u8| -> Vec<u8> { vec![v; 8] };
+        p.push_frame(&f(1)).unwrap();
+        p.push_frame(&f(2)).unwrap();
+        p.push_frame(&f(3)).unwrap();
+        assert_eq!(p.total_w(), 4);
+        assert_eq!(p.total_h(), 2);
+        let expected: Vec<u8> = vec![
+            1, 1, 1, 1, 1, 1, 1, 1, // frame 0 (2px)
+            2, 2, 2, 2, 2, 2, 2, 2, // frame 1
+            3, 3, 3, 3, 3, 3, 3, 3, // frame 2
+            0, 0, 0, 0, 0, 0, 0, 0, // padding tile
+        ];
+        assert_eq!(p.sheet, expected);
+        // 4th push exceeds the declared frame count.
+        assert!(p.push_frame(&f(4)).is_err());
+        let meta = p.meta_json();
+        assert_eq!(meta["cols"], 2);
+        assert_eq!(meta["rows"], 2);
+        assert_eq!(meta["frames"], 3);
+        assert_eq!(meta["fps"], 24.0);
+        assert_eq!(meta["preset"], "Test");
+    }
+
+    #[test]
+    fn flipbook_packer_rejects_bad_input() {
+        use super::FlipbookPacker;
+        let mut p = FlipbookPacker::new(2, 4, 4, None, 60.0, "X").unwrap();
+        assert!(p.push_frame(&[0u8; 10]).is_err(), "size mismatch");
+        // Cap: absurd frame count/dims must error before allocating.
+        assert!(FlipbookPacker::new(100_000, 1920, 1080, None, 60.0, "X").is_err());
+        assert!(FlipbookPacker::new(1, u32::MAX, 2, Some(4), 60.0, "X").is_err());
+    }
+
+    #[test]
+    fn flipbook_crop_extracts_tile() {
+        use super::{FlipbookPacker, flipbook_crop};
+        let mut p = FlipbookPacker::new(3, 2, 2, Some(2), 60.0, "X").unwrap();
+        let f0 = vec![1u8; 16];
+        let f1 = vec![2u8; 16];
+        let f2 = vec![3u8; 16];
+        p.push_frame(&f0).unwrap();
+        p.push_frame(&f1).unwrap();
+        p.push_frame(&f2).unwrap();
+        let mut out = Vec::new();
+        let (w, h) = flipbook_crop(&p.sheet, p.total_w(), 2, 2, 2, 1, &mut out).unwrap();
+        assert_eq!((w, h), (2, 2));
+        assert_eq!(out, f1);
+        flipbook_crop(&p.sheet, p.total_w(), 2, 2, 2, 2, &mut out).unwrap();
+        assert_eq!(out, f2);
+        assert!(flipbook_crop(&p.sheet, p.total_w(), 2, 2, 0, 0, &mut out).is_err());
     }
 
     #[test]
