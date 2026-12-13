@@ -774,12 +774,8 @@ pub fn draw(
                             .color(TEXT_MUTED)
                             .size(11.0),
                     );
-                    ui.add_space(4.0);
-                    ui.label(
-                        RichText::new(&state.status)
-                            .color(Color32::from_rgb(0x9F, 0xC8, 0x8F))
-                            .size(12.0),
-                    );
+                    // Status text lives in the bottom bar (always
+                    // visible) — it used to sit below the fold here.
                 });
         });
 
@@ -1636,6 +1632,17 @@ pub fn draw(
                         [egui::pos2(rect.left(), gy), egui::pos2(rect.right(), gy)],
                         egui::Stroke::new(1.0, Color32::from_rgb(0x3A, 0x44, 0x55)),
                     );
+                }
+                // Status messages (export progress/errors, saves) —
+                // always visible here; previously buried at the bottom
+                // of the scrolling left panel (#21 follow-up).
+                if !state.status.is_empty() && state.status != "Ready" {
+                    ui.label(
+                        RichText::new(&state.status)
+                            .color(Color32::from_rgb(0x9F, 0xC8, 0x8F))
+                            .size(12.0),
+                    );
+                    ui.separator();
                 }
                 ui.label(
                     RichText::new(format!("{:.0} fps · {:.1} ms", perf.fps, perf.frame_ms))

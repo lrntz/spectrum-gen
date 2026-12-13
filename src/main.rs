@@ -1643,40 +1643,71 @@ impl Runtime {
             self.app.want_export = false;
             self.app.want_export_flipbook = false;
             self.export_dir = PathBuf::from(&self.app.export_dir_name);
-            self.export_remaining = self.app.sequence_frames.max(1);
-            self.export_counter = 0;
-            // Freeze steps + camera so the sequence matches the viewport
-            // frame the user saw when clicking Export.
-            self.export_steps = self.effective_steps;
-            self.export_tga = self.app.export_tga;
-            self.export_is_flipbook = flipbook;
-            self.export_total = self.export_remaining;
-            self.export_fps = {
-                let f = self.app.params.fps;
-                if f.is_finite() && f > 0.0 { f } else { 60.0 }
-            };
-            self.export_preset = self.app.active_preset.clone();
-            self.flip_packer = None;
-            // Restore the slider scale for the export (issue #28):
-            // offline rendering has no fps to trade, so frames must not
-            // inherit whatever the adaptor had decayed to.
-            self.effective_scale = self.last_slider_scale.clamp(0.25, 2.5);
-            self.camera.snap();
-            self.app.playing = true;
-            self.app.status = if flipbook {
-                format!(
-                    "Exporting flipbook: {} frames to {}…",
-                    self.export_remaining,
-                    self.export_dir.display()
-                )
+            // Pre-flight cap check (#21 follow-up): estimate the padded
+            // sheet from the same formula that sizes the offscreen
+            // (viewport x ppp x slider scale, restored below) so an
+            // over-cap flipbook fails IMMEDIATELY with an actionable
+            // message instead of aborting at the first captured frame.
+            let frames = self.app.sequence_frames.max(1);
+            let flip_too_big: Option<u64> = if flipbook {
+                let ppp = self.window.scale_factor() as f32;
+                let vr = self.app.viewport_rect;
+                let scale = self.last_slider_scale.clamp(0.25, 2.5);
+                let ow = (((vr.width() * ppp).max(1.0) * scale) as u32).max(1);
+                let oh = (((vr.height() * ppp).max(1.0) * scale) as u32).max(1);
+                let cols = (frames as f32).sqrt().ceil() as u32;
+                let rows = frames.div_ceil(cols.max(1)).max(1);
+                (ow as u64)
+                    .checked_mul(cols as u64)
+                    .and_then(|w| w.checked_mul(oh as u64))
+                    .and_then(|a| a.checked_mul(rows as u64))
+                    .and_then(|a| a.checked_mul(4))
+                    .filter(|b| *b > FLIPBOOK_CAP_BYTES)
             } else {
-                format!(
-                    "Exporting {} frames to {}…",
-                    self.export_remaining,
-                    self.export_dir.display()
-                )
+                None
             };
-            let _ = std::fs::create_dir_all(&self.export_dir);
+            if let Some(bytes) = flip_too_big {
+                self.app.status = format!(
+                    "Flipbook too large: ~{} MiB sheet (cap {} MiB) — reduce Seq. frames, window size, or resolution scale",
+                    bytes / (1024 * 1024),
+                    FLIPBOOK_CAP_BYTES / (1024 * 1024)
+                );
+            } else {
+                self.export_remaining = self.app.sequence_frames.max(1);
+                self.export_counter = 0;
+                // Freeze steps + camera so the sequence matches the viewport
+                // frame the user saw when clicking Export.
+                self.export_steps = self.effective_steps;
+                self.export_tga = self.app.export_tga;
+                self.export_is_flipbook = flipbook;
+                self.export_total = self.export_remaining;
+                self.export_fps = {
+                    let f = self.app.params.fps;
+                    if f.is_finite() && f > 0.0 { f } else { 60.0 }
+                };
+                self.export_preset = self.app.active_preset.clone();
+                self.flip_packer = None;
+                // Restore the slider scale for the export (issue #28):
+                // offline rendering has no fps to trade, so frames must not
+                // inherit whatever the adaptor had decayed to.
+                self.effective_scale = self.last_slider_scale.clamp(0.25, 2.5);
+                self.camera.snap();
+                self.app.playing = true;
+                self.app.status = if flipbook {
+                    format!(
+                        "Exporting flipbook: {} frames to {}…",
+                        self.export_remaining,
+                        self.export_dir.display()
+                    )
+                } else {
+                    format!(
+                        "Exporting {} frames to {}…",
+                        self.export_remaining,
+                        self.export_dir.display()
+                    )
+                };
+                let _ = std::fs::create_dir_all(&self.export_dir);
+            }
         }
         if self.app.want_export_vdb {
             self.app.want_export_vdb = false;
@@ -1867,6 +1898,7 @@ impl Runtime {
                         Ok(p) => self.flip_packer = Some(p),
                         Err(e) => {
                             self.export_remaining = 0;
+                            self.export_is_flipbook = false;
                             self.app.status = format!("Flipbook export failed: {e}");
                             self.last_instant = Instant::now();
                             return;
@@ -1905,6 +1937,7 @@ impl Runtime {
                 }
             } else {
                 self.export_remaining = 0;
+                self.export_is_flipbook = false;
                 self.flip_packer = None;
                 self.app.status = if self.export_is_flipbook {
                     match &flip_ok {
@@ -1923,6 +1956,7 @@ impl Runtime {
     /// Finish a GUI flipbook export: write flipbook.png/.json via the
     /// packer, then hand the sheet to the inspector preview (issue #21).
     fn finish_flipbook_export(&mut self) {
+        self.export_is_flipbook = false;
         let Some(packer) = self.flip_packer.take() else {
             self.app.status = format!("Sequence exported to {}", self.export_dir.display());
             return;
