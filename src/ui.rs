@@ -62,6 +62,8 @@ pub struct AppState {
     pub frame_times: Vec<f32>,
     pub status: String,
     pub sequence_frames: u32,
+    /// Export frames as TGA instead of PNG (#17; frozen per export).
+    pub export_tga: bool,
     pub export_dir_name: String,
     pub save_name: String,
     /// Text being edited for `params.seed`; committed on Enter/focus
@@ -151,6 +153,7 @@ impl AppState {
             frame_times: Vec::with_capacity(180),
             status: "Ready".to_string(),
             sequence_frames: 120,
+            export_tga: false,
             // Bundle-aware default (per-user app-support dir inside a
             // macOS .app, ./exports otherwise); user-editable in the UI.
             export_dir_name: user_exports_dir().join("sequence").display().to_string(),
@@ -630,6 +633,12 @@ pub fn draw(
                                 .desired_width(170.0),
                         );
                     });
+                    ui.checkbox(
+                        &mut state.export_tga,
+                        RichText::new("TGA instead of PNG (uncompressed)")
+                            .color(TEXT_MAIN)
+                            .size(12.5),
+                    );
                     if ui
                         .button(RichText::new("Render PNG sequence").size(13.0))
                         .clicked()

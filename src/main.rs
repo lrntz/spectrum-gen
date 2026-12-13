@@ -52,6 +52,7 @@ struct Cli {
     flip_cols: Option<u32>,
     fps: Option<f32>,
     loop_frames: Option<u32>,
+    out_format: Option<String>,
     sets: Vec<String>,
     transparent: bool,
     vdb_out: Option<PathBuf>,
@@ -82,6 +83,7 @@ impl Default for Cli {
             flip_cols: None,
             fps: None,
             loop_frames: None,
+            out_format: None,
             sets: Vec::new(),
             transparent: false,
             vdb_out: None,
@@ -128,6 +130,9 @@ OPTIONS:
                                    flipbook metadata (default: preset fps, else 60)
   --loop-frames <N>                Repeat loop: hard-reset the sim every N
                                    frames (0 = off, default: preset value)
+  --format <FMT>                   png (default) or tga (uncompressed;
+                                   snapshot path extension switches to .tga;
+                                   flipbook sheet stays PNG)
   --set <KEY=VALUE>                Override a parameter (repeatable, headless).
                                    KEY is a snake_case Params field, e.g.
                                    --set buoyancy=0 --set smoke_density=3
@@ -255,6 +260,13 @@ fn parse_cli() -> Result<Cli, String> {
                         .parse()
                         .map_err(|_| "bad --loop-frames".to_string())?,
                 )
+            }
+            "--format" => {
+                let v = next_val(&args, &mut i, a)?;
+                cli.out_format = Some(match v.as_str() {
+                    "png" | "tga" => v,
+                    _ => return Err(format!("bad --format '{v}' (expected png or tga)")),
+                });
             }
             "--set" => cli.sets.push(next_val(&args, &mut i, a)?),
             "--transparent" => cli.transparent = true,
@@ -405,6 +417,57 @@ fn save_png(path: &Path, rgba: &[u8], width: u32, height: u32) -> Result<(), Str
         image::ImageBuffer::from_raw(width, height, rgba)
             .ok_or_else(|| "frame size mismatch".to_string())?;
     img.save(path).map_err(|e| e.to_string())
+}
+
+/// Encode an RGBA frame as uncompressed 32-bit TGA (issue #17). TGA
+/// truecolor is BGRA-ordered (swap R<->B below — the classic silent
+/// wrong-colours trap) and descriptor 0x28 marks 8 alpha bits plus
+/// top-row-first origin, matching our upright top-down buffer.
+fn encode_tga(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>, String> {
+    if width == 0 || height == 0 || width > 0xFFFF || height > 0xFFFF {
+        return Err(format!(
+            "TGA size {width}x{height} out of range (1..=65535)"
+        ));
+    }
+    let expect = width as usize * height as usize * 4;
+    if rgba.len() != expect {
+        return Err("frame size mismatch".to_string());
+    }
+    let mut out = Vec::with_capacity(18 + expect);
+    out.push(0); // image id length
+    out.push(0); // color map type
+    out.push(2); // uncompressed truecolor
+    out.extend_from_slice(&[0, 0, 0, 0, 0]); // cmap start (2) + length (2) + depth (1)
+    out.extend_from_slice(&0u16.to_le_bytes()); // x origin
+    out.extend_from_slice(&0u16.to_le_bytes()); // y origin
+    out.extend_from_slice(&(width as u16).to_le_bytes());
+    out.extend_from_slice(&(height as u16).to_le_bytes());
+    out.push(32); // bits per pixel
+    out.push(0x28); // 8 alpha bits | top-origin
+    for px in rgba.as_chunks::<4>().0 {
+        out.push(px[2]);
+        out.push(px[1]);
+        out.push(px[0]);
+        out.push(px[3]);
+    }
+    Ok(out)
+}
+
+fn save_tga(path: &Path, rgba: &[u8], width: u32, height: u32) -> Result<(), String> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    std::fs::write(path, encode_tga(rgba, width, height)?).map_err(|e| e.to_string())
+}
+
+fn save_frame(path: &Path, rgba: &[u8], width: u32, height: u32, tga: bool) -> Result<(), String> {
+    if tga {
+        save_tga(path, rgba, width, height)
+    } else {
+        save_png(path, rgba, width, height)
+    }
 }
 
 fn stamp() -> u64 {
@@ -785,8 +848,14 @@ fn run_headless(cli: Cli) -> Result<(), String> {
         let rgba = engine
             .readback_rgba(&offscreen, width, height)
             .ok_or("readback failed")?;
-        save_png(snap, &rgba, width, height)?;
-        eprintln!("snapshot saved: {}", snap.display());
+        let tga = cli.out_format.as_deref() == Some("tga");
+        let snap_path = if tga {
+            snap.with_extension("tga")
+        } else {
+            snap.clone()
+        };
+        save_frame(&snap_path, &rgba, width, height, tga)?;
+        eprintln!("snapshot saved: {}", snap_path.display());
         if let Some(vdb_out) = &cli.vdb_out {
             let path = vdb_frame_path(vdb_out, 0, 1);
             write_vdb_from_engine(&engine, &path, par.flame_threshold)?;
@@ -845,8 +914,10 @@ fn run_headless(cli: Cli) -> Result<(), String> {
         if cli.flipbook {
             flip_frames.push(rgba);
         } else {
-            let path = cli.out.join(format!("frame_{f:04}.png"));
-            save_png(&path, &rgba, width, height)?;
+            let tga = cli.out_format.as_deref() == Some("tga");
+            let ext = if tga { "tga" } else { "png" };
+            let path = cli.out.join(format!("frame_{f:04}.{ext}"));
+            save_frame(&path, &rgba, width, height, tga)?;
         }
         if f % 20 == 0 || f + 1 == cli.frames {
             eprintln!(
@@ -957,6 +1028,8 @@ struct Runtime {
     ts_frames: u32,
     /// Raymarch steps frozen at export start (sequence matches viewport).
     export_steps: u32,
+    /// Frame format frozen at export start (TGA vs PNG, issue #17).
+    export_tga: bool,
     adapt_timer: f32,
     export_remaining: u32,
     export_dir: PathBuf,
@@ -1079,6 +1152,7 @@ impl Runtime {
             last_slider_scale: init_scale,
             ts_frames: 0,
             export_steps: init_steps,
+            export_tga: false,
             adapt_timer: 0.0,
             export_remaining: 0,
             export_dir: params::user_exports_dir().join("sequence"),
@@ -1171,8 +1245,9 @@ impl Runtime {
         if let Some(rgba) = self.engine.readback_rgba(tex, w, h) {
             let dir = params::user_exports_dir();
             let _ = std::fs::create_dir_all(&dir);
-            let path = dir.join(format!("snapshot_{}.png", stamp()));
-            match save_png(&path, &rgba, w, h) {
+            let ext = if self.app.export_tga { "tga" } else { "png" };
+            let path = dir.join(format!("snapshot_{}.{}", stamp(), ext));
+            match save_frame(&path, &rgba, w, h, self.app.export_tga) {
                 Ok(()) => self.app.status = format!("Snapshot saved: {}", path.display()),
                 Err(e) => self.app.status = format!("Snapshot failed: {e}"),
             }
@@ -1370,6 +1445,7 @@ impl Runtime {
             // Freeze steps + camera so the sequence matches the viewport
             // frame the user saw when clicking Export.
             self.export_steps = self.effective_steps;
+            self.export_tga = self.app.export_tga;
             // Restore the slider scale for the export (issue #28):
             // offline rendering has no fps to trade, so frames must not
             // inherit whatever the adaptor had decayed to.
@@ -1554,10 +1630,11 @@ impl Runtime {
         let (w, h) = (*w, *h);
         let _ = std::fs::create_dir_all(&self.export_dir);
         if let Some(rgba) = self.engine.readback_rgba(tex, w, h) {
+            let ext = if self.export_tga { "tga" } else { "png" };
             let path = self
                 .export_dir
-                .join(format!("frame_{:04}.png", self.export_counter));
-            if save_png(&path, &rgba, w, h).is_ok() {
+                .join(format!("frame_{:04}.{ext}", self.export_counter));
+            if save_frame(&path, &rgba, w, h, self.export_tga).is_ok() {
                 self.export_counter += 1;
                 self.export_remaining -= 1;
                 if self.export_remaining == 0 {
@@ -1903,7 +1980,7 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{adaptive_scale_floor, apply_set_overrides};
+    use super::{adaptive_scale_floor, apply_set_overrides, encode_tga};
     use crate::params::Params;
 
     /// Issue #28: the adaptor's scale floor is an absolute pixel size,
@@ -1941,6 +2018,38 @@ mod tests {
         let mut p = Params::default();
         apply_set_overrides(&mut p, &["loop_frames=90".to_string()]).expect("loop override");
         assert_eq!(p.loop_frames, 90);
+    }
+
+    #[test]
+    fn tga_encoding_swaps_rb_and_sets_header() {
+        // 2x2 RGBA with distinct channels per pixel.
+        let rgba: [u8; 16] = [
+            255, 0, 0, 255, //
+            0, 255, 0, 128, //
+            0, 0, 255, 255, //
+            10, 20, 30, 40,
+        ];
+        let out = encode_tga(&rgba, 2, 2).expect("tga encode");
+        assert_eq!(out.len(), 18 + 16);
+        assert_eq!(out[0], 0, "id length");
+        assert_eq!(out[1], 0, "color map type");
+        assert_eq!(out[2], 2, "uncompressed truecolor");
+        assert_eq!(u16::from_le_bytes([out[12], out[13]]), 2, "width");
+        assert_eq!(u16::from_le_bytes([out[14], out[15]]), 2, "height");
+        assert_eq!(out[16], 32, "bits per pixel");
+        assert_eq!(out[17], 0x28, "8 alpha bits | top-origin");
+        // Payload is BGRA (R<->B swapped), top row first.
+        assert_eq!(&out[18..22], &[0, 0, 255, 255]);
+        assert_eq!(&out[22..26], &[0, 255, 0, 128]);
+        assert_eq!(&out[26..30], &[255, 0, 0, 255]);
+        assert_eq!(&out[30..34], &[30, 20, 10, 40]);
+    }
+
+    #[test]
+    fn tga_rejects_bad_sizes() {
+        assert!(encode_tga(&[0; 4], 0, 1).is_err());
+        assert!(encode_tga(&[0; 4], 2, 2).is_err(), "length mismatch");
+        assert!(encode_tga(&[], 65536, 1).is_err());
     }
 
     #[test]
