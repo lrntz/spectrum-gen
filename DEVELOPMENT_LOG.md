@@ -127,6 +127,19 @@ byte-identical to v0.7.0 (verified all-8 hash gate).
   all-8 defaults byte-identical to v0.7.0; per-feature gates above.
   Version bumped to 0.8.0; tag withheld pending owner review.
 
+## 2026-12-13 — v0.8.0 follow-up fixes (on main, pre-release): per-render export folders, status cleanup
+
+- **Per-render output folders**: every GUI sequence/flipbook export
+  now lands in its own timestamped subfolder
+  (`sequence_YYYY-MM-DD_HHmmss` / `flipbook_…`, UTC, `-2` suffix on
+  same-second collision) under the chosen export folder, so renders
+  never overwrite each other. Headless `--out` unchanged (explicit
+  user-chosen directory). Date conversion + uniqueness unit-tested.
+- **Status bar**: preset clicks no longer put the preset description
+  into the status line (user: "serves no purpose" next to the perf
+  metrics) — status stays "Preset applied: {name}". The descriptive
+  text still lives under the preset list where it belongs.
+
 ## 2026-12-13 — v0.6.0 (on main, release pending owner review): scene FPS + repeat loop, TGA export, force objects, colliders
 
 Selected group from open issues #11, #17, #9, #10 (all Phase-1 scoped;

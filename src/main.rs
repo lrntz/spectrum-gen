@@ -754,6 +754,49 @@ fn stamp() -> u64 {
         .unwrap_or(0)
 }
 
+/// Civil date (proleptic Gregorian) from days since 1970-01-01
+/// (Howard Hinnant's algorithm) — for export folder names.
+fn civil_from_days(z0: i64) -> (i64, u32, u32) {
+    let z = z0 + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+/// Per-render output folder name: `sequence_2026-12-13_112000` (UTC).
+fn render_dir_name(flipbook: bool, stamp_secs: u64) -> String {
+    let days = (stamp_secs / 86_400) as i64;
+    let rem = stamp_secs % 86_400;
+    let (y, mo, d) = civil_from_days(days);
+    let kind = if flipbook { "flipbook" } else { "sequence" };
+    format!(
+        "{kind}_{y:04}-{mo:02}-{d:02}_{:02}{:02}{:02}",
+        rem / 3600,
+        (rem % 3600) / 60,
+        rem % 60
+    )
+}
+
+/// Each GUI sequence/flipbook export gets its OWN subfolder under
+/// the chosen export folder (no overwriting previous renders);
+/// same-second collisions get a `-2`, `-3` suffix.
+fn unique_render_dir(base: &Path, flipbook: bool, stamp_secs: u64) -> PathBuf {
+    let stem = render_dir_name(flipbook, stamp_secs);
+    let mut cand = base.join(&stem);
+    let mut n = 2u32;
+    while cand.exists() {
+        cand = base.join(format!("{stem}-{n}"));
+        n += 1;
+    }
+    cand
+}
+
 /// Estimated GPU memory (MiB) held by simulation field textures:
 /// 7 × rgba16float volumes (vel×2, scalars×2, pressure×2, divergence)
 /// plus the 128³ RGBA8 noise texture.
@@ -1708,7 +1751,10 @@ impl Runtime {
             let flipbook = self.app.want_export_flipbook;
             self.app.want_export = false;
             self.app.want_export_flipbook = false;
-            self.export_dir = PathBuf::from(&self.app.export_dir_name);
+            // Per-render subfolder (sequence_YYYY-MM-DD_HHmmss) so
+            // successive exports never overwrite each other.
+            self.export_dir =
+                unique_render_dir(&PathBuf::from(&self.app.export_dir_name), flipbook, stamp());
             // Pre-flight cap check (#21 follow-up): estimate the padded
             // sheet from the same formula that sizes the offscreen
             // (viewport x ppp x slider scale, restored below) so an
@@ -2770,6 +2816,37 @@ mod tests {
         .expect("point lights override");
         assert_eq!(p.point_lights.len(), 1);
         assert_eq!(p.point_lights[0].position, [2.0, 5.0, 2.0]);
+    }
+
+    #[test]
+    fn render_dir_naming_and_uniqueness() {
+        use super::{render_dir_name, unique_render_dir};
+        assert_eq!(render_dir_name(false, 0), "sequence_1970-01-01_000000");
+        // 1_700_000_000 = 2023-11-14T22:13:20Z (known epoch milestone).
+        assert_eq!(
+            render_dir_name(false, 1_700_000_000),
+            "sequence_2023-11-14_221320"
+        );
+        assert_eq!(
+            render_dir_name(true, 1_700_000_000),
+            "flipbook_2023-11-14_221320"
+        );
+        let dir =
+            std::env::temp_dir().join(format!("spectrum-renderdir-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let first = unique_render_dir(&dir, false, 1_700_000_000);
+        assert_eq!(
+            first.file_name().unwrap().to_str().unwrap(),
+            "sequence_2023-11-14_221320"
+        );
+        std::fs::create_dir_all(&first).unwrap();
+        let second = unique_render_dir(&dir, false, 1_700_000_000);
+        assert_eq!(
+            second.file_name().unwrap().to_str().unwrap(),
+            "sequence_2023-11-14_221320-2"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

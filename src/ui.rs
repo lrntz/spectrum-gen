@@ -672,7 +672,7 @@ pub fn draw(
                     }
                     ui.add_space(4.0);
                     // Filtered indices (original positions for apply_preset),
-                    // then snapshot names/descs of the visible rows only.
+                    // then snapshot names of the visible rows only.
                     let visible = filter_preset_indices(
                         &state.presets,
                         &state.preset_query,
@@ -681,10 +681,6 @@ pub fn draw(
                     let names: Vec<String> = visible
                         .iter()
                         .map(|&i| state.presets[i].name.clone())
-                        .collect();
-                    let descs: Vec<String> = visible
-                        .iter()
-                        .map(|&i| state.presets[i].description.clone())
                         .collect();
                     if names.is_empty() {
                         ui.label(
@@ -714,11 +710,10 @@ pub fn draw(
                         .fill(fill)
                         .corner_radius(CornerRadius::same(8));
                         if ui.add_sized([ui.available_width(), 30.0], btn).clicked() {
-                            let desc = descs[row].clone();
+                            // Status stays "Preset applied: {name}" — the
+                            // description text in the status bar served no
+                            // purpose (user report, v0.8.0 follow-up).
                             state.apply_preset(i);
-                            if !desc.is_empty() {
-                                state.status = format!("{} — {}", name, desc);
-                            }
                         }
                     }
                     // Active preset description (+ category/tags, issue #26)
