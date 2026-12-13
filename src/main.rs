@@ -121,8 +121,9 @@ OPTIONS:
   --time-scale <F>                 Simulation time scale
   --seed <N>                       Noise seed (default: preset value, else
                                    0 = legacy default texture)
-  --dump-preset <NAME>             Write a preset as JSON and exit
-  --dump-out <FILE>                Output file for --dump-preset
+  --dump-preset <NAME|all>         Write a preset as JSON and exit ('all'
+                                   materializes every built-in preset)
+  --dump-out <FILE|DIR>            Output file (or directory for 'all')
   --flipbook                       Also pack the sequence into flipbook.png
                                    (+ flipbook.json metadata) in --out dir
   --flip-cols <N>                  Flipbook columns (default: ceil(sqrt(frames)))
@@ -294,17 +295,34 @@ fn load_preset_params(name: Option<&str>, merged: &[Preset]) -> (Params, String)
             let p = merged.first().cloned().unwrap_or_else(|| Preset {
                 name: "Campfire".into(),
                 description: String::new(),
+                tags: Vec::new(),
+                category: String::new(),
                 params: Params::default(),
             });
             let label = p.name.clone();
             (p.params, label)
         }
         Some(n) if n.to_lowercase().ends_with(".json") && Path::new(n).exists() => {
-            match std::fs::read_to_string(n).and_then(|t| Ok(Params::from_json(&t)?)) {
-                Ok(mut p) => {
-                    p.clamp();
-                    (p, n.to_string())
-                }
+            // Accept BOTH shapes: shipped preset files are full Preset
+            // objects ({name, description, params}); bare Params files
+            // also load. (Previously only bare Params was tried, so
+            // shipped preset files silently fell back to defaults.)
+            // A bare Params object can never parse as Preset (missing
+            // name/params), so the order is safe.
+            let loaded = std::fs::read_to_string(n)
+                .map_err(|e| e.to_string())
+                .and_then(|t| {
+                    if let Ok(mut p) = serde_json::from_str::<Preset>(&t) {
+                        p.params.clamp();
+                        Ok((p.params, p.name))
+                    } else {
+                        Params::from_json(&t)
+                            .map_err(|e| e.to_string())
+                            .map(|p| (p, n.to_string()))
+                    }
+                });
+            match loaded {
+                Ok(pair) => pair,
                 Err(e) => {
                     eprintln!(
                         "warning: could not load preset file {n}: {e}; using Campfire defaults"
@@ -328,6 +346,8 @@ fn load_preset_params(name: Option<&str>, merged: &[Preset]) -> (Params, String)
             let d = merged.first().cloned().unwrap_or_else(|| Preset {
                 name: "Campfire".into(),
                 description: String::new(),
+                tags: Vec::new(),
+                category: String::new(),
                 params: Params::default(),
             });
             let label = d.name.clone();
@@ -1213,6 +1233,8 @@ impl Runtime {
         let preset = Preset {
             name: name.to_string(),
             description: "User preset (saved from Spectrum)".into(),
+            tags: Vec::new(),
+            category: String::new(),
             params: self.app.params.clone(),
         };
         let text = serde_json::to_string_pretty(&preset).unwrap_or_default();
@@ -1930,29 +1952,58 @@ fn main() {
         // shipped preset file even when a same-named user file overrides it.
         let builtins = params::builtin_presets();
         let lower = name.to_lowercase();
-        let (par, label, description) = if let Some(p) = builtins
+        // `--dump-preset all`: materialize every built-in (issue #26
+        // library). --dump-out, if given, is the target DIRECTORY.
+        if lower == "all" {
+            let dir = cli
+                .dump_out
+                .clone()
+                .unwrap_or_else(|| PathBuf::from("presets"));
+            let mut failed = false;
+            for p in &builtins {
+                let out = dir.join(format!("{}.json", p.name.replace(' ', "_")));
+                let text = serde_json::to_string_pretty(p).unwrap_or_default();
+                match std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&out, text)) {
+                    Ok(()) => println!("preset '{}' written to {}", p.name, out.display()),
+                    Err(e) => {
+                        eprintln!("failed to write preset {}: {e}", out.display());
+                        failed = true;
+                    }
+                }
+            }
+            std::process::exit(if failed { 1 } else { 0 });
+        }
+        // Clone the WHOLE preset so metadata (tags/category) survives the dump.
+        let preset: Preset = if let Some(p) = builtins
             .iter()
             .find(|p| p.name.to_lowercase() == lower || p.name.to_lowercase().contains(&lower))
         {
-            (p.params.clone(), p.name.clone(), p.description.clone())
+            p.clone()
         } else {
             let merged = params::all_presets();
-            let (par, label) = load_preset_params(Some(name), &merged);
-            let description = merged
+            if let Some(p) = merged
                 .iter()
-                .find(|p| p.name.eq_ignore_ascii_case(&label))
-                .map(|p| p.description.clone())
-                .unwrap_or_else(|| format!("Dumped preset: {label}"));
-            (par, label, description)
+                .find(|p| p.name.eq_ignore_ascii_case(name.as_str()))
+            {
+                p.clone()
+            } else {
+                let (par, label) = load_preset_params(Some(name), &merged);
+                let found = merged.iter().find(|p| p.name.eq_ignore_ascii_case(&label));
+                Preset {
+                    name: label.clone(),
+                    description: found
+                        .map(|p| p.description.clone())
+                        .unwrap_or_else(|| format!("Dumped preset: {label}")),
+                    tags: found.map(|p| p.tags.clone()).unwrap_or_default(),
+                    category: found.map(|p| p.category.clone()).unwrap_or_default(),
+                    params: par,
+                }
+            }
         };
+        let label = preset.name.clone();
         let out = cli.dump_out.clone().unwrap_or_else(|| {
             PathBuf::from("presets").join(format!("{}.json", label.replace(' ', "_")))
         });
-        let preset = Preset {
-            name: label.clone(),
-            description,
-            params: par,
-        };
         let text = serde_json::to_string_pretty(&preset).unwrap_or_default();
         match std::fs::create_dir_all(out.parent().unwrap_or(Path::new(".")))
             .and_then(|()| std::fs::write(&out, text))
@@ -2074,6 +2125,38 @@ mod tests {
         .expect("colliders override");
         assert_eq!(p.colliders.len(), 1);
         assert_eq!(p.colliders[0].kind, crate::params::ColliderKind::Sphere);
+    }
+
+    #[test]
+    #[allow(clippy::field_reassign_with_default)] // test pokes fields on a default
+    fn load_preset_params_reads_full_preset_and_bare_files() {
+        use super::load_preset_params;
+        let dir =
+            std::env::temp_dir().join(format!("spectrum-preset-test-{}-load", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let merged = crate::params::all_presets();
+
+        // Full Preset object (the shipped-file shape) must load its
+        // params, not fall back to defaults (issue #26 bug fix).
+        let mut full = crate::params::builtin_presets()[0].clone();
+        full.params.buoyancy = 9.25;
+        let full_path = dir.join("full.json");
+        std::fs::write(&full_path, serde_json::to_string_pretty(&full).unwrap()).unwrap();
+        let (params, label) = load_preset_params(Some(full_path.to_str().unwrap()), &merged);
+        assert_eq!(label, full.name);
+        assert!((params.buoyancy - 9.25).abs() < 1e-6);
+
+        // Bare Params object still loads (label = path).
+        let mut bare = Params::default();
+        bare.buoyancy = 7.5;
+        let bare_path = dir.join("bare.json");
+        std::fs::write(&bare_path, bare.to_json()).unwrap();
+        let (params2, label2) = load_preset_params(Some(bare_path.to_str().unwrap()), &merged);
+        assert_eq!(label2, bare_path.to_str().unwrap());
+        assert!((params2.buoyancy - 7.5).abs() < 1e-6);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

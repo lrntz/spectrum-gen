@@ -1,0 +1,119 @@
+{
+  "name": "Chimney Smoke",
+  "description": "Cold smoke column — no combustion.",
+  "tags": [
+    "smoke-only",
+    "cold",
+    "grey",
+    "flame-free",
+    "column"
+  ],
+  "category": "Smoke",
+  "params": {
+    "grid_res": 64,
+    "substeps": 2,
+    "time_scale": 1.0,
+    "fps": 60.0,
+    "loop_frames": 0,
+    "buoyancy": 5.5,
+    "vorticity": 1.5,
+    "drag": 0.3,
+    "turbulence": 0.55,
+    "turbulence_scale": 3.0,
+    "turbulence_speed": 0.7,
+    "seed": 0,
+    "wind": [
+      0.0,
+      0.0,
+      0.0
+    ],
+    "pressure_iters": 6,
+    "smoke_dissipation": 0.08,
+    "fuel_dissipation": 0.15,
+    "temp_cooling": 0.5,
+    "burn_rate": 0.0,
+    "heat_release": 1.25,
+    "smoke_yield": 0.0,
+    "fire_palette": 0,
+    "custom_fire_colors": [
+      [
+        0.1,
+        0.01,
+        0.0
+      ],
+      [
+        0.6,
+        0.08,
+        0.0
+      ],
+      [
+        1.0,
+        0.35,
+        0.03
+      ],
+      [
+        1.0,
+        0.65,
+        0.12
+      ],
+      [
+        1.0,
+        0.9,
+        0.55
+      ]
+    ],
+    "flame_intensity": 2.3,
+    "flame_bias": 0.15,
+    "flame_threshold": 0.12,
+    "smoke_density": 0.95,
+    "smoke_color": [
+      0.32,
+      0.34,
+      0.4
+    ],
+    "smoke_flame_light": 0.0,
+    "ambient_light": 0.45,
+    "sun_light": 1.1,
+    "sun_direction": [
+      -0.45,
+      0.75,
+      -0.4
+    ],
+    "smoke_shadow": 0.7,
+    "detail": 0.7,
+    "detail_scale": 3.0,
+    "raymarch_steps": 128,
+    "exposure": 1.05,
+    "resolution_scale": 1.0,
+    "camera_fov_deg": 50.0,
+    "background": [
+      0.02,
+      0.03,
+      0.05
+    ],
+    "transparent_background": false,
+    "show_floor": true,
+    "show_bounds": false,
+    "auto_quality": true,
+    "emitters": [
+      {
+        "enabled": true,
+        "position": [
+          4.0,
+          0.2,
+          4.0
+        ],
+        "radius": 0.75,
+        "shape": "disc",
+        "height": 0.9,
+        "rate": 1.2,
+        "fuel": 0.0,
+        "smoke": 3.0,
+        "temp": 0.9,
+        "swirl": 0.25
+      }
+    ],
+    "forces": [],
+    "colliders": []
+  }
+}

@@ -1,16 +1,27 @@
 {
   "name": "Campfire",
   "description": "Balanced camp fire with lazy smoke.",
+  "tags": [
+    "fire",
+    "smoke",
+    "default",
+    "gentle",
+    "outdoor"
+  ],
+  "category": "Fire",
   "params": {
     "grid_res": 64,
     "substeps": 2,
     "time_scale": 1.0,
+    "fps": 60.0,
+    "loop_frames": 0,
     "buoyancy": 5.5,
     "vorticity": 1.5,
     "drag": 0.3,
     "turbulence": 1.25,
     "turbulence_scale": 3.0,
     "turbulence_speed": 0.7,
+    "seed": 0,
     "wind": [
       0.0,
       0.0,
@@ -24,6 +35,33 @@
     "heat_release": 1.25,
     "smoke_yield": 0.65,
     "fire_palette": 0,
+    "custom_fire_colors": [
+      [
+        0.1,
+        0.01,
+        0.0
+      ],
+      [
+        0.6,
+        0.08,
+        0.0
+      ],
+      [
+        1.0,
+        0.35,
+        0.03
+      ],
+      [
+        1.0,
+        0.65,
+        0.12
+      ],
+      [
+        1.0,
+        0.9,
+        0.55
+      ]
+    ],
     "flame_intensity": 2.3,
     "flame_bias": 0.15,
     "flame_threshold": 0.12,
@@ -36,17 +74,24 @@
     "smoke_flame_light": 0.7,
     "ambient_light": 0.35,
     "sun_light": 1.1,
+    "sun_direction": [
+      -0.45,
+      0.75,
+      -0.4
+    ],
     "smoke_shadow": 0.7,
     "detail": 0.55,
     "detail_scale": 3.0,
     "raymarch_steps": 128,
     "exposure": 1.05,
     "resolution_scale": 1.0,
+    "camera_fov_deg": 50.0,
     "background": [
-      0.05,
-      0.07,
-      0.11
+      0.02,
+      0.03,
+      0.05
     ],
+    "transparent_background": false,
     "show_floor": true,
     "show_bounds": false,
     "auto_quality": true,
@@ -59,6 +104,8 @@
           4.0
         ],
         "radius": 1.0,
+        "shape": "disc",
+        "height": 0.9,
         "rate": 1.0,
         "fuel": 2.4,
         "smoke": 1.05,
@@ -73,12 +120,16 @@
           4.4
         ],
         "radius": 0.45,
+        "shape": "disc",
+        "height": 0.9,
         "rate": 0.5,
         "fuel": 1.2,
         "smoke": 0.5,
         "temp": 0.85,
         "swirl": 0.9
       }
-    ]
+    ],
+    "forces": [],
+    "colliders": []
   }
 }

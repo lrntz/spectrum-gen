@@ -7,7 +7,7 @@
 
 use crate::params::{
     ColliderKind, DOMAIN_SIZE, EmitterShape, ForceKind, MAX_COLLIDERS, MAX_EMITTERS, MAX_FORCES,
-    Params, Preset, user_exports_dir,
+    Params, Preset, category_label, filter_preset_indices, user_exports_dir,
 };
 use egui::{Align, Color32, CornerRadius, Layout, RichText, ScrollArea, Slider, Vec2};
 
@@ -72,6 +72,9 @@ pub struct AppState {
     /// Text being edited for `params.seed`; committed on Enter/focus
     /// loss only, so regenerating the noise can't thrash mid-typing.
     pub seed_input: String,
+    /// Preset library search text + category filter (issue #26).
+    pub preset_query: String,
+    pub preset_category: Option<String>,
     // mouse orbit state (physical pixels)
     pub cursor_phys: (f32, f32),
     pub dragging: Option<DragKind>,
@@ -148,6 +151,8 @@ impl AppState {
         Self {
             params,
             seed_input,
+            preset_query: String::new(),
+            preset_category: None,
             presets,
             active_preset,
             playing: true,
@@ -503,13 +508,67 @@ pub fn draw(
                             .strong(),
                     );
                     ui.add_space(6.0);
-                    let names: Vec<String> = state.presets.iter().map(|x| x.name.clone()).collect();
-                    let descs: Vec<String> = state
-                        .presets
+                    // Search + category filter (issue #26). Shortcuts are
+                    // already gated by egui_wants_keyboard_input, so typing
+                    // here cannot trigger Space/R/F/S transport actions.
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut state.preset_query)
+                                .desired_width(170.0)
+                                .hint_text("Search presets…"),
+                        );
+                        if !state.preset_query.is_empty() && ui.small_button("×").clicked() {
+                            state.preset_query.clear();
+                        }
+                    });
+                    {
+                        // Category chips in first-appearance order.
+                        let mut cats: Vec<String> = Vec::new();
+                        for p in &state.presets {
+                            let l = category_label(p).to_string();
+                            if !cats.contains(&l) {
+                                cats.push(l);
+                            }
+                        }
+                        ui.horizontal_wrapped(|ui| {
+                            let all_active = state.preset_category.is_none();
+                            if ui.selectable_label(all_active, "All").clicked() {
+                                state.preset_category = None;
+                            }
+                            for c in &cats {
+                                let active = state.preset_category.as_deref() == Some(c.as_str());
+                                if ui.selectable_label(active, c.as_str()).clicked() {
+                                    state.preset_category =
+                                        if active { None } else { Some(c.clone()) };
+                                }
+                            }
+                        });
+                    }
+                    ui.add_space(4.0);
+                    // Filtered indices (original positions for apply_preset),
+                    // then snapshot names/descs of the visible rows only.
+                    let visible = filter_preset_indices(
+                        &state.presets,
+                        &state.preset_query,
+                        state.preset_category.as_deref(),
+                    );
+                    let names: Vec<String> = visible
                         .iter()
-                        .map(|x| x.description.clone())
+                        .map(|&i| state.presets[i].name.clone())
                         .collect();
-                    for (i, name) in names.iter().enumerate() {
+                    let descs: Vec<String> = visible
+                        .iter()
+                        .map(|&i| state.presets[i].description.clone())
+                        .collect();
+                    if names.is_empty() {
+                        ui.label(
+                            RichText::new("No presets match")
+                                .color(TEXT_MUTED)
+                                .size(12.0),
+                        );
+                    }
+                    for (row, &i) in visible.iter().enumerate() {
+                        let name = &names[row];
                         let active = *name == state.active_preset;
                         let fill = if active {
                             Color32::from_rgb(0x3A, 0x24, 0x12)
@@ -529,19 +588,25 @@ pub fn draw(
                         .fill(fill)
                         .corner_radius(CornerRadius::same(8));
                         if ui.add_sized([ui.available_width(), 30.0], btn).clicked() {
-                            let desc = descs[i].clone();
+                            let desc = descs[row].clone();
                             state.apply_preset(i);
                             if !desc.is_empty() {
                                 state.status = format!("{} — {}", name, desc);
                             }
                         }
                     }
-                    // Active preset description
+                    // Active preset description (+ category/tags, issue #26)
                     if let Some(pr) = state.presets.iter().find(|x| x.name == state.active_preset)
                         && !pr.description.is_empty()
                     {
                         ui.add_space(4.0);
                         ui.label(RichText::new(&pr.description).color(TEXT_MUTED).size(12.0));
+                        let mut meta = category_label(pr).to_string();
+                        if !pr.tags.is_empty() {
+                            meta.push_str(" · ");
+                            meta.push_str(&pr.tags.join(", "));
+                        }
+                        ui.label(RichText::new(meta).color(TEXT_MUTED).size(11.0));
                     }
 
                     ui.add_space(8.0);

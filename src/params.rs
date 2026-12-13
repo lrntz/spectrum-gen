@@ -660,18 +660,101 @@ pub struct Preset {
     pub name: String,
     #[serde(default)]
     pub description: String,
+    /// Search/filter tags (issue #26); always emitted (repo style).
+    #[serde(default)]
+    pub tags: Vec<String>,
+    /// Library category (issue #26); "" = uncategorised.
+    #[serde(default)]
+    pub category: String,
     pub params: Params,
 }
 
 impl Preset {
-    fn new(name: &str, description: &str, mut params: Params) -> Self {
+    fn new(
+        name: &str,
+        description: &str,
+        tags: &[&str],
+        category: &str,
+        mut params: Params,
+    ) -> Self {
         params.clamp();
         Self {
             name: name.to_string(),
             description: description.to_string(),
+            tags: tags.iter().map(|t| t.to_string()).collect(),
+            category: category.to_string(),
             params,
         }
     }
+}
+
+/// Normalize loaded preset metadata: tags trimmed/lowercased/deduped
+/// (order-preserving), category trimmed.
+fn normalize_preset_meta(p: &mut Preset) {
+    let mut seen: Vec<String> = Vec::new();
+    let mut tags: Vec<String> = Vec::new();
+    for t in p.tags.drain(..) {
+        let t = t.trim().to_lowercase();
+        if !t.is_empty() && !seen.contains(&t) {
+            seen.push(t.clone());
+            tags.push(t);
+        }
+    }
+    p.tags = tags;
+    p.category = p.category.trim().to_string();
+}
+
+/// Display label for a preset's category ("" → "Uncategorised").
+pub fn category_label(p: &Preset) -> &str {
+    if p.category.is_empty() {
+        "Uncategorised"
+    } else {
+        &p.category
+    }
+}
+
+/// Indices of presets matching a search query + optional category
+/// filter (issue #26). Query: whitespace-split tokens, every token
+/// must substring-match (case-insensitive) the name, description,
+/// category label, or any tag. Empty query + no category → all.
+/// Category compares case-insensitively against `category_label`.
+pub fn filter_preset_indices(
+    presets: &[Preset],
+    query: &str,
+    category: Option<&str>,
+) -> Vec<usize> {
+    let tokens: Vec<String> = query
+        .to_lowercase()
+        .split_whitespace()
+        .map(str::to_string)
+        .collect();
+    let cat = category.map(str::to_lowercase);
+    let mut out = Vec::new();
+    for (i, p) in presets.iter().enumerate() {
+        if let Some(c) = &cat
+            && category_label(p).to_lowercase() != *c
+        {
+            continue;
+        }
+        if tokens.is_empty() {
+            out.push(i);
+            continue;
+        }
+        let hay_name = p.name.to_lowercase();
+        let hay_desc = p.description.to_lowercase();
+        let hay_cat = category_label(p).to_lowercase();
+        let hay_tags: Vec<String> = p.tags.iter().map(|t| t.to_lowercase()).collect();
+        let matches = tokens.iter().all(|tok| {
+            hay_name.contains(tok.as_str())
+                || hay_desc.contains(tok.as_str())
+                || hay_cat.contains(tok.as_str())
+                || hay_tags.iter().any(|t| t.contains(tok.as_str()))
+        });
+        if matches {
+            out.push(i);
+        }
+    }
+    out
 }
 
 /// Built-in preset library (order is shown in the UI).
@@ -686,6 +769,8 @@ pub fn builtin_presets() -> Vec<Preset> {
     out.push(Preset::new(
         "Campfire",
         "Balanced camp fire with lazy smoke.",
+        &["fire", "smoke", "default", "gentle", "outdoor"],
+        "Fire",
         {
             let mut p = Params::default();
             p.emitters = vec![
@@ -700,6 +785,8 @@ pub fn builtin_presets() -> Vec<Preset> {
     out.push(Preset::new(
         "Bunsen Burner",
         "Clean blue gas flame, minimal smoke.",
+        &["gas", "blue", "clean", "smoke-free", "laboratory"],
+        "Gas",
         {
             let mut p = Params::default();
             p.fire_palette = 2;
@@ -728,6 +815,8 @@ pub fn builtin_presets() -> Vec<Preset> {
     out.push(Preset::new(
         "Torch",
         "Tall narrow flame leaning in the wind.",
+        &["fire", "wind", "tall", "lean", "outdoor"],
+        "Fire",
         {
             let mut p = Params::default();
             p.emitters = vec![Emitter::new([c, 0.15, c], 0.7, 1.1, 3.4, 0.9, 1.05, 0.35)];
@@ -743,6 +832,8 @@ pub fn builtin_presets() -> Vec<Preset> {
     out.push(Preset::new(
         "Bonfire",
         "Large roaring fire with a heavy smoke column.",
+        &["fire", "large", "heavy-smoke", "roaring", "outdoor"],
+        "Fire",
         {
             let mut p = Params::default();
             p.grid_res = 96;
@@ -764,6 +855,8 @@ pub fn builtin_presets() -> Vec<Preset> {
     out.push(Preset::new(
         "Chimney Smoke",
         "Cold smoke column — no combustion.",
+        &["smoke-only", "cold", "grey", "flame-free", "column"],
+        "Smoke",
         {
             let mut p = Params::default();
             p.emitters = vec![Emitter::new([c, 0.2, c], 0.75, 1.2, 0.0, 3.0, 0.9, 0.25)];
@@ -785,6 +878,8 @@ pub fn builtin_presets() -> Vec<Preset> {
     out.push(Preset::new(
         "Volcano Vent",
         "Violent eruption: dark ash and a hot core.",
+        &["eruption", "ash", "dark", "turbulent", "hot-core"],
+        "Smoke",
         {
             let mut p = Params::default();
             p.grid_res = 96;
@@ -807,6 +902,8 @@ pub fn builtin_presets() -> Vec<Preset> {
     out.push(Preset::new(
         "Gas Flare",
         "Industrial blue flare, mostly invisible smoke.",
+        &["gas", "blue", "industrial", "wind", "smoke-free"],
+        "Gas",
         {
             let mut p = Params::default();
             p.fire_palette = 2;
@@ -824,6 +921,8 @@ pub fn builtin_presets() -> Vec<Preset> {
     out.push(Preset::new(
         "Twin Jets",
         "Two swirling jets collide and mix.",
+        &["jets", "swirl", "turbulence", "demo", "colliding"],
+        "Fire",
         {
             let mut p = Params::default();
             p.emitters = vec![
@@ -866,7 +965,12 @@ pub fn load_user_presets(dirs: &[std::path::PathBuf]) -> Vec<Preset> {
                 continue;
             };
             // Accept either a full Preset object or a bare Params object.
-            if let Ok(p) = serde_json::from_str::<Preset>(&text) {
+            // Both paths clamp + normalize metadata (previously the
+            // full-Preset path skipped clamp() — a hand-edited file
+            // could smuggle out-of-range values into the GUI).
+            if let Ok(mut p) = serde_json::from_str::<Preset>(&text) {
+                p.params.clamp();
+                normalize_preset_meta(&mut p);
                 push_unique(p, &mut out);
             } else if let Ok(params) = Params::from_json(&text) {
                 let name = path
@@ -878,6 +982,8 @@ pub fn load_user_presets(dirs: &[std::path::PathBuf]) -> Vec<Preset> {
                     Preset {
                         name,
                         description: "User preset".into(),
+                        tags: Vec::new(),
+                        category: String::new(),
                         params,
                     },
                     &mut out,
@@ -986,12 +1092,11 @@ pub fn preset_search_dirs() -> Vec<std::path::PathBuf> {
     dirs
 }
 
-/// Built-in presets with user presets merged in: a user preset whose name
-/// matches a built-in (case-insensitive) *replaces* it in place; new user
-/// presets are appended.  This is the single preset list used everywhere.
-pub fn all_presets() -> Vec<Preset> {
-    let mut out = builtin_presets();
-    for user in load_user_presets(&preset_search_dirs()) {
+/// Merge user presets into the built-in list: same-name (case-insensitive)
+/// replaces in place, new names append. Pure — testable without the FS.
+pub fn merge_presets(builtins: Vec<Preset>, users: Vec<Preset>) -> Vec<Preset> {
+    let mut out = builtins;
+    for user in users {
         if let Some(existing) = out
             .iter_mut()
             .find(|x| x.name.eq_ignore_ascii_case(&user.name))
@@ -1002,6 +1107,13 @@ pub fn all_presets() -> Vec<Preset> {
         }
     }
     out
+}
+
+/// Built-in presets with user presets merged in: a user preset whose name
+/// matches a built-in (case-insensitive) *replaces* it in place; new user
+/// presets are appended.  This is the single preset list used everywhere.
+pub fn all_presets() -> Vec<Preset> {
+    merge_presets(builtin_presets(), load_user_presets(&preset_search_dirs()))
 }
 
 #[cfg(test)]
@@ -1074,6 +1186,8 @@ mod tests {
         let text = serde_json::to_string(&presets[0]).unwrap();
         let back: Preset = serde_json::from_str(&text).unwrap();
         assert_eq!(back.name, presets[0].name);
+        assert_eq!(back.tags, presets[0].tags);
+        assert_eq!(back.category, presets[0].category);
     }
 
     #[test]
@@ -1295,6 +1409,121 @@ mod tests {
         value.as_object_mut().unwrap().remove("smoke_shadow");
         let back = Params::from_json(&value.to_string()).expect("legacy JSON");
         assert!((back.smoke_shadow - 0.7).abs() < 1e-6);
+    }
+
+    #[test]
+    fn old_preset_json_without_tags_category_loads() {
+        let text = serde_json::to_string(&builtin_presets()[0]).unwrap();
+        let mut value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        value.as_object_mut().unwrap().remove("tags");
+        value.as_object_mut().unwrap().remove("category");
+        let back: Preset = serde_json::from_str(&value.to_string()).expect("legacy JSON");
+        assert!(back.tags.is_empty());
+        assert_eq!(back.category, "");
+        assert_eq!(category_label(&back), "Uncategorised");
+    }
+
+    #[test]
+    fn builtin_presets_have_tags_and_categories() {
+        let presets = builtin_presets();
+        assert_eq!(presets.len(), 8);
+        for p in &presets {
+            assert!(!p.category.is_empty(), "{} needs a category", p.name);
+            assert!(!p.tags.is_empty(), "{} needs tags", p.name);
+        }
+        assert_eq!(presets[7].name, "Twin Jets");
+    }
+
+    #[test]
+    fn filter_preset_indices_matches_query_and_category() {
+        let presets = builtin_presets();
+        let idx = |q: &str, c: Option<&str>| filter_preset_indices(&presets, q, c);
+        let all: Vec<usize> = (0..presets.len()).collect();
+        assert_eq!(idx("", None), all);
+        assert_eq!(idx("   ", None), all, "whitespace-only query matches all");
+        // Tag-only match, case-insensitive.
+        assert_eq!(idx("SMOKE-FREE", None), vec![1, 6]);
+        // Multi-token AND across fields (name + tag/description).
+        assert_eq!(idx("blue industrial", None), vec![6]);
+        // Category filter (case-insensitive, label-based).
+        assert_eq!(idx("", Some("gas")), vec![1, 6]);
+        assert_eq!(idx("", Some("GAS")), vec![1, 6]);
+        assert_eq!(idx("blue", Some("Gas")), vec![1, 6]);
+        assert_eq!(idx("blue", Some("Fire")), Vec::<usize>::new());
+        // Category-token in query matches via category label.
+        assert_eq!(idx("smoke", Some("Smoke")), vec![4, 5]);
+        // No match.
+        assert!(idx("zzz-no-match", None).is_empty());
+    }
+
+    #[test]
+    fn merge_presets_replaces_in_place_and_appends() {
+        let builtins = builtin_presets();
+        let original_second = builtins[1].name.clone();
+        let mut replacement = builtins[1].clone();
+        replacement.description = "replaced".into();
+        replacement.params.buoyancy = 9.0;
+        let mut extra = builtins[0].clone();
+        extra.name = "My Own Preset".into();
+        let merged = merge_presets(builtins, vec![replacement, extra]);
+        assert_eq!(merged.len(), 9);
+        assert_eq!(
+            merged[1].name, original_second,
+            "replacement keeps its index"
+        );
+        assert_eq!(merged[1].description, "replaced");
+        assert_eq!(merged[8].name, "My Own Preset", "new names append");
+    }
+
+    #[test]
+    fn load_user_presets_clamps_and_normalizes() {
+        let dir =
+            std::env::temp_dir().join(format!("spectrum-preset-test-{}-clamp", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Full-Preset file with out-of-range params + messy tags.
+        let mut p = builtin_presets()[0].clone();
+        p.name = "Clamp Test".into();
+        p.params.buoyancy = 1000.0;
+        p.tags = vec!["  Fire ".into(), "FIRE".into(), "".into(), "Smoke".into()];
+        p.category = "  Fire  ".into();
+        std::fs::write(
+            dir.join("clamp.json"),
+            serde_json::to_string_pretty(&p).unwrap(),
+        )
+        .unwrap();
+        let loaded = load_user_presets(std::slice::from_ref(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(loaded.len(), 1);
+        assert!(
+            loaded[0].params.buoyancy <= 16.0,
+            "full-Preset path must clamp"
+        );
+        assert_eq!(
+            loaded[0].tags,
+            vec!["fire".to_string(), "smoke".to_string()]
+        );
+        assert_eq!(loaded[0].category, "Fire");
+    }
+
+    #[test]
+    fn shipped_preset_files_match_builtins() {
+        // Drift guard (issue #26): presets/*.json materialized by
+        // `--dump-preset all` must equal the built-ins exactly.
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("presets");
+        for b in builtin_presets() {
+            let file = root.join(format!("{}.json", b.name.replace(' ', "_")));
+            let text = std::fs::read_to_string(&file)
+                .unwrap_or_else(|e| panic!("missing shipped preset {}: {e}", file.display()));
+            let loaded: Preset = serde_json::from_str(&text)
+                .unwrap_or_else(|e| panic!("parse {}: {e}", file.display()));
+            assert_eq!(
+                serde_json::to_value(&loaded).unwrap(),
+                serde_json::to_value(&b).unwrap(),
+                "{} drifted from builtin — rerun --dump-preset all",
+                file.display()
+            );
+        }
     }
 
     #[test]
