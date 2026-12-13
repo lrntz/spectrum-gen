@@ -32,7 +32,15 @@ changes the result instantly, with no baking.
 - **Force objects & colliders** — up to 8 point/vortex/line forces
   (attract, repel, curl a plume, or duct-blow along a segment) and 4
   analytic colliders (sphere/box/plane) that deflect the flow around
-  solids.
+  solids. Colliders can also be *subtractive*: smoke and/or flame
+  (separate toggles) reaching the surface are removed entirely.
+- **Resizable domain & object outlines** — the cubic domain edge is
+  a preset field (2–32 world units, Simulation panel; object
+  positions stay absolute world units). Viewport outlines for
+  emitters, forces, colliders, point lights and the domain box —
+  with arrows showing up-draughts, swirl, force directions and
+  plane normals — overlay the volume (editor-only, never exported)
+  and toggle in the Render panel.
 - **Export** — PNG/JPEG/WebP/GIF/TGA snapshots, image sequences and
   flipbooks (with an in-app flipbook preview) from the UI, or fully
   scripted headless renders from the CLI (great for pipelines/CI). Camera poses save to
@@ -144,7 +152,7 @@ UI (egui) edits Params live; presets are JSON snapshots of Params.
 - Simulation domain: 8×8×8 world units, floor at `y = 0`.
 - Fields (rgba16float): velocity xyz; scalars = smoke, fuel, temperature.
 - Dependencies are intentionally minimal: `wgpu`, `winit`, `egui`
-  (+ wgpu/winit bindings), `pollster`, `serde(_json)`, `image` (PNG only).
+  (+ wgpu/winit bindings), `pollster`, `serde(_json)`, `image`.
 
 ## Project docs
 

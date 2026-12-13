@@ -5,6 +5,79 @@ Newest first. Each entry: what changed, why, and how it was verified.
 
 ---
 
+## 2026-12-13 — v0.9.0 (on main, release pending owner review): subtractive colliders, resizable domain, object outlines
+
+Batch from #33, #32, #31 (the three newest issues, filed together
+after v0.8.0). All defaults byte-identical to v0.8.0 (all-8-preset
+snapshot SHA256 gate, warmup 300 @640×360, same GPU — including a
+shipped-file load of the regenerated `presets/Campfire.json` and a
+disabled-subtractive-collider render, both hashing to baseline).
+
+- **#33 subtractive colliders**: per-collider `subtract_smoke` /
+  `subtract_flame` booleans (serde-defaulted false; old JSON loads
+  unchanged). New dedicated pass `collider_subtract.wgsl` after
+  sources (stock shaders untouched — the pass-isolation rule):
+  channels reaching the 2-cell contact band are zeroed — smoke →
+  `s.x`, flame → `s.y+s.z` (fuel+temp, so no reignition; smoke
+  passes on cold). Flags packed as a trailing `collider_flags`
+  vec4-per-collider append (928→992 B, layout test updated);
+  dispatch gated on any enabled flagged collider, so the default
+  command stream is unchanged. GUI: two checkboxes per collider +
+  overlap hint (emitter injection inside the band is scrubbed the
+  same substep — documented in the shader header). QA (Campfire,
+  sphere r1.3 in the plume): grid64 plain nonzero 33389/topY 2.81 →
+  smoke-only 29718/2.56 (fuel/temp maxima unchanged); grid32 plain
+  3962 → both 2897 with the smoke cloud visibly carved in
+  snapshots, flame-only 3959 (smoke retained ≈ plain) proving the
+  channel separation; disabled+flags ≡ no-collider hash.
+- **#32 resizable domain**: `Params.domain_size` (serde default
+  8.0 = former constant; clamp 2–32, sanitized first in `clamp()`
+  so object ranges follow it; `Params::domain()` is the pack-site
+  accessor for clamp-bypassing GUI edits). Sim/render shaders
+  already took domain as a uniform — zero WGSL changes: cell and
+  domain slots in `pack_sim_uniform`, `cam_right.w`, field-stats
+  world-Y, and the VDB cell all feed from it. Camera:
+  `Camera::default_for(domain)`, `CameraRig.domain` +
+  `set_domain`, `clamp_goal(c, domain)` with the distance ceiling
+  scaled as `max(40, 5·domain)` (identical at domain 8). GUI:
+  Domain slider (Simulation panel); a change resets the sim in
+  `redraw()` (world→cell mapping changed; no realloc) — domain is
+  a scene field, deliberately NOT preserved across preset switches
+  (#29 tuple). Object positions are absolute world units and are
+  NOT rescaled (documented in UI + field doc). Headless:
+  `--set domain_size=…` works via the generic override; default
+  camera framing, VDB cell and stats follow the preset domain.
+  Presets regenerated (`--dump-preset all`): additions only
+  (`domain_size`, `show_object_outlines`, `point_lights`). QA:
+  d16 topY 6.38 world (absolute semantics), d4 topY 3.97 ≈ ceiling,
+  d100 clamps to 32 and runs; d16 VDB byte-size identical to d8
+  (same grid; cell threaded); snapshots confirm framing at 4/16.
+- **#31 object outlines**: editor-only egui overlay (never baked
+  into snapshots/sequences — those paths hash-identical to v0.8.0
+  prove it). egui paints after the volume blit, so outlines are
+  visible through the volumetrics. Pure world-space segment
+  builders replicate the sim shapes (disc ellipsoid radii incl.
+  the 1.5h floor, box/cylinder/capsule, collider SDFs, light
+  range cutoff) for the domain box, emitters, forces, colliders
+  and point lights (enabled only; labels E/F/C/L). Direction
+  arrows: emitter up-draught (+ swirl arc when swirl>0), point
+  poles outward/inward by strength sign, vortex 270° arc +
+  arrowhead in the `sign·cross(perp,axis)` sense (finite ends or
+  domain-clipped axis line), line-duct arrow along the segment,
+  plane patch + arrow along +normal into free space, light centre
+  ticks. Projection inverts render.wgsl's ray construction
+  (perspective near-clip per segment; ortho half-height =
+  dist·tanHalf). `show_object_outlines` (serde default ON) joins
+  the #29 preserved-prefs tuple. QA: unit tests (target→screen
+  centre, behind-camera culled, ortho top edge, builders per kind
+  incl. disabled→domain-only) + GUI screenshot of a test scene
+  with every object type: emitter ellipsoids/arrows sit on the
+  flames through the volume, collider/force/light glyphs correct.
+- **Verified**: `cargo test` 75/75 (66 baseline + 9 new), fmt/clippy
+  clean, release build; all-8 defaults byte-identical to v0.8.0;
+  per-feature gates above. Version bumped to 0.9.0; tag withheld
+  pending owner review of the `builds/` package.
+
 ## 2026-12-13 — v0.7.0 (on main, release pending owner review): preset library, camera files, GUI flipbook + inspector
 
 Group from #26, #19 (Phase 2), #21 (all previously scoped; anchors
