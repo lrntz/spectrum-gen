@@ -62,6 +62,20 @@ fn write_uniform<T>(queue: &wgpu::Queue, buffer: &wgpu::Buffer, value: &T) {
     queue.write_buffer(buffer, 0, bytes);
 }
 
+/// Sub-step count for a frame: at least the user's `want`, raised so
+/// no sub-step exceeds the solver's stable 0.05 s. Previously the
+/// excess was silently truncated by a clamp (e.g. fps=12 with
+/// substeps=1 advanced only 0.05 s per 1/12 s frame); at default
+/// cadence (substeps=2, dt≈0.008–0.033 s) this is provably unchanged.
+fn effective_substeps(frame_dt: f32, want: u32) -> u32 {
+    let want = want.max(1);
+    if frame_dt.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) {
+        return want;
+    }
+    let by_dt = (frame_dt / 0.05).ceil() as u32;
+    want.max(by_dt).max(1)
+}
+
 fn make_buffer(device: &wgpu::Device, label: &str, size: u64) -> wgpu::Buffer {
     device.create_buffer(&wgpu::BufferDescriptor {
         label: Some(label),
@@ -741,8 +755,8 @@ impl Engine {
 
     /// Advance the simulation by `frame_dt` seconds (split into sub-steps).
     pub fn step(&mut self, params: &Params, frame_dt: f32) {
-        let substeps = params.substeps.max(1);
-        let dt = (frame_dt / substeps as f32).clamp(0.0, 0.05);
+        let substeps = effective_substeps(frame_dt, params.substeps);
+        let dt = frame_dt / substeps as f32;
         if dt <= 0.0 {
             return;
         }
@@ -1765,6 +1779,20 @@ mod tests {
         }
         let distinct = seen.iter().filter(|&&s| s).count();
         assert!(distinct > 200, "seed 1 noise too degenerate: {distinct}");
+    }
+
+    #[test]
+    fn effective_substeps_never_truncates_frame_dt() {
+        // Default cadence keeps the requested count (bit-identical path).
+        assert_eq!(super::effective_substeps(1.0 / 60.0, 2), 2);
+        assert_eq!(super::effective_substeps(1.0 / 60.0, 1), 1);
+        // Low fps raises the count instead of clamping dt to 0.05 s.
+        assert_eq!(super::effective_substeps(1.0 / 12.0, 1), 2);
+        assert_eq!(super::effective_substeps(1.0 / 12.0, 2), 2);
+        assert_eq!(super::effective_substeps(0.2, 2), 4);
+        // Degenerate inputs keep the requested count.
+        assert_eq!(super::effective_substeps(0.0, 3), 3);
+        assert_eq!(super::effective_substeps(-1.0, 0), 1);
     }
 
     /// The WGSL `RenderU` struct must mirror this layout field-for-field;

@@ -566,6 +566,7 @@ pub fn draw(
                         (0.0, 4.0),
                         "×",
                     );
+                    slider_f32(ui, "Scene FPS", &mut state.params.fps, (12.0, 240.0), "");
                     ui.label(
                         RichText::new(format!(
                             "Sim time: {:.1} s · grid {}³",

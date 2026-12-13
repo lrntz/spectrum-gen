@@ -50,7 +50,7 @@ struct Cli {
     dump_out: Option<PathBuf>,
     flipbook: bool,
     flip_cols: Option<u32>,
-    fps: f32,
+    fps: Option<f32>,
     sets: Vec<String>,
     transparent: bool,
     vdb_out: Option<PathBuf>,
@@ -79,7 +79,7 @@ impl Default for Cli {
             dump_out: None,
             flipbook: false,
             flip_cols: None,
-            fps: 60.0,
+            fps: None,
             sets: Vec::new(),
             transparent: false,
             vdb_out: None,
@@ -102,7 +102,8 @@ OPTIONS:
                                    Torch, Bonfire, Chimney Smoke, Volcano Vent,
                                    Gas Flare, Twin Jets) or a preset JSON file
   --frames <N>                     PNG sequence length (default 60)
-  --warmup <N>                     Sim steps before first capture (default 120)
+  --warmup <N>                     Sim steps before first capture (default 120;
+                                   each step advances 1/fps × time-scale s)
   --width <N> --height <N>         Render size (default 1280x720)
   --out <DIR>                      Sequence output directory (default exports/sequence)
   --snapshot <FILE.png>            Save a single PNG after warmup
@@ -121,7 +122,8 @@ OPTIONS:
   --flipbook                       Also pack the sequence into flipbook.png
                                    (+ flipbook.json metadata) in --out dir
   --flip-cols <N>                  Flipbook columns (default: ceil(sqrt(frames)))
-  --fps <N>                        FPS recorded in flipbook metadata (default 60)
+  --fps <N>                        Scene FPS: deterministic step cadence +
+                                   flipbook metadata (default: preset fps, else 60)
   --set <KEY=VALUE>                Override a parameter (repeatable, headless).
                                    KEY is a snake_case Params field, e.g.
                                    --set buoyancy=0 --set smoke_density=3
@@ -237,9 +239,11 @@ fn parse_cli() -> Result<Cli, String> {
                 )
             }
             "--fps" => {
-                cli.fps = next_val(&args, &mut i, a)?
-                    .parse()
-                    .map_err(|_| "bad --fps".to_string())?
+                cli.fps = Some(
+                    next_val(&args, &mut i, a)?
+                        .parse()
+                        .map_err(|_| "bad --fps".to_string())?,
+                )
             }
             "--set" => cli.sets.push(next_val(&args, &mut i, a)?),
             "--transparent" => cli.transparent = true,
@@ -667,12 +671,15 @@ fn run_headless(cli: Cli) -> Result<(), String> {
         par.time_scale = ts;
     }
     apply_set_overrides(&mut par, &cli.sets)?;
-    // Explicit --fov/--seed win over preset and --set (documented precedence).
+    // Explicit --fov/--seed/--fps win over preset and --set (documented precedence).
     if let Some(f) = cli.fov_deg {
         par.camera_fov_deg = f;
     }
     if let Some(s) = cli.seed {
         par.seed = s;
+    }
+    if let Some(f) = cli.fps {
+        par.fps = f;
     }
     if cli.transparent {
         par.transparent_background = true;
@@ -721,7 +728,7 @@ fn run_headless(cli: Cli) -> Result<(), String> {
     });
     let view = offscreen.create_view(&wgpu::TextureViewDescriptor::default());
     let camera = camera_from_cli(&cli);
-    let dt = (1.0 / 60.0 * par.time_scale).max(1e-4);
+    let dt = par.frame_dt().max(1e-4);
 
     eprintln!(
         "preset '{preset_name}' grid {} warmup {} frames {} -> {}",
@@ -861,7 +868,7 @@ fn run_headless(cli: Cli) -> Result<(), String> {
             "frames": cli.frames,
             "frame_width": width,
             "frame_height": height,
-            "fps": cli.fps,
+            "fps": par.fps,
             "preset": preset_name,
             "layout": "row-major, first frame top-left",
         });
@@ -1186,7 +1193,7 @@ impl Runtime {
             // frames evolve identically to headless renders (real-dt
             // stepping made exports drift from the viewport preview).
             let frame_dt = if self.export_remaining > 0 {
-                (1.0 / 60.0 * self.app.params.time_scale).clamp(0.0001, 0.066)
+                self.app.params.frame_dt().clamp(0.0001, 0.25)
             } else {
                 (dt * self.app.params.time_scale).clamp(0.0001, 0.066)
             };
@@ -1313,7 +1320,7 @@ impl Runtime {
         if self.app.want_step {
             self.app.want_step = false;
             let p = self.app.params.clone();
-            let sdt = (1.0 / 60.0 * p.time_scale).clamp(0.0001, 0.066);
+            let sdt = p.frame_dt().clamp(0.0001, 0.25);
             self.engine.step(&p, sdt);
         }
         if self.app.want_screenshot {
@@ -1889,6 +1896,13 @@ mod tests {
         let mut p = Params::default();
         apply_set_overrides(&mut p, &["seed=42".to_string()]).expect("seed override");
         assert_eq!(p.seed, 42);
+    }
+
+    #[test]
+    fn set_override_applies_fps() {
+        let mut p = Params::default();
+        apply_set_overrides(&mut p, &["fps=24".to_string()]).expect("fps override");
+        assert!((p.fps - 24.0).abs() < 1e-6);
     }
 
     #[test]

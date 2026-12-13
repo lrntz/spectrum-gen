@@ -139,6 +139,13 @@ pub struct Params {
     pub substeps: u32,
     /// 0..=4 multiplier on the frame timestep.
     pub time_scale: f32,
+    /// Scene frame rate (frames/s): the deterministic stepping cadence
+    /// for headless renders, GUI sequence export and Step-once (one
+    /// frame = 1/fps × time_scale). Live GUI play stays wall-clock —
+    /// `time_scale` is the live speed there. Default 60 reproduces
+    /// the former hard-coded cadence exactly (issue #11).
+    #[serde(default = "default_fps")]
+    pub fps: f32,
     /// Buoyant acceleration of hot gas (world units/s² at temp = 1).
     pub buoyancy: f32,
     /// Vorticity confinement strength (keeps small eddies alive).
@@ -246,6 +253,10 @@ fn default_camera_fov_deg() -> f32 {
     50.0
 }
 
+fn default_fps() -> f32 {
+    60.0
+}
+
 fn default_sun_direction() -> [f32; 3] {
     [-0.45, 0.75, -0.40]
 }
@@ -266,6 +277,7 @@ impl Default for Params {
             grid_res: 64,
             substeps: 2,
             time_scale: 1.0,
+            fps: default_fps(),
             buoyancy: 5.5,
             vorticity: 1.5,
             drag: 0.30,
@@ -319,6 +331,10 @@ impl Params {
         self.grid_res = self.grid_res.clamp(32, 256);
         self.substeps = self.substeps.clamp(1, 8);
         self.time_scale = self.time_scale.clamp(0.0, 4.0);
+        if !self.fps.is_finite() || self.fps <= 0.0 {
+            self.fps = 60.0;
+        }
+        self.fps = self.fps.clamp(12.0, 240.0);
         self.buoyancy = self.buoyancy.clamp(0.0, 16.0);
         self.vorticity = self.vorticity.clamp(0.0, 6.0);
         self.drag = self.drag.clamp(0.0, 1.0);
@@ -381,6 +397,19 @@ impl Params {
             e.temp = e.temp.clamp(0.0, 2.0);
             e.swirl = e.swirl.clamp(0.0, 8.0);
         }
+    }
+
+    /// Fixed timestep for one deterministic (export/headless/Step)
+    /// frame in seconds. Sanitizes a degenerate fps the same way
+    /// `clamp()` does (GUI edits bypass `clamp()`); at the default
+    /// fps=60 this is exactly the former `1/60 * time_scale`.
+    pub fn frame_dt(&self) -> f32 {
+        let fps = if self.fps.is_finite() && self.fps > 0.0 {
+            self.fps
+        } else {
+            60.0
+        };
+        (1.0 / fps) * self.time_scale
     }
 
     #[allow(dead_code)]
@@ -788,6 +817,7 @@ mod tests {
         p.camera_fov_deg = 35.0;
         p.sun_direction = [0.0, 1.0, 0.0];
         p.seed = 42;
+        p.fps = 24.0;
         p.emitters[0].shape = EmitterShape::Box;
         p.emitters[0].height = 2.5;
         p.emitters
@@ -798,6 +828,7 @@ mod tests {
         assert!((back.camera_fov_deg - 35.0).abs() < 1e-6);
         assert_eq!(back.sun_direction, [0.0, 1.0, 0.0]);
         assert_eq!(back.seed, 42);
+        assert!((back.fps - 24.0).abs() < 1e-6);
         assert_eq!(back.emitters[0].shape, EmitterShape::Box);
         assert!((back.emitters[0].height - 2.5).abs() < 1e-6);
         assert_eq!(back.emitters.len(), p.emitters.len());
@@ -885,6 +916,38 @@ mod tests {
         let back = Params::from_json(&value.to_string()).expect("legacy JSON");
         assert_eq!(back.emitters[0].shape, EmitterShape::Disc);
         assert!((back.emitters[0].height - 0.9).abs() < 1e-6);
+    }
+
+    #[test]
+    fn old_preset_json_without_fps_loads() {
+        // Preset files saved before `fps` existed must load at 60 fps
+        // (the former hard-coded cadence).
+        let text = Params::default().to_json();
+        let mut value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        value.as_object_mut().unwrap().remove("fps");
+        let back = Params::from_json(&value.to_string()).expect("legacy JSON");
+        assert!((back.fps - 60.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn fps_clamp_and_frame_dt() {
+        let mut p = Params::default();
+        assert!((p.frame_dt() - 1.0 / 60.0).abs() < 1e-9);
+        p.fps = 24.0;
+        assert!((p.frame_dt() - 1.0 / 24.0).abs() < 1e-9);
+        p.fps = 0.0;
+        p.clamp();
+        assert!((p.fps - 60.0).abs() < 1e-6, "degenerate fps resets to 60");
+        p.fps = f32::NAN;
+        assert!(
+            (p.frame_dt() - 1.0 / 60.0).abs() < 1e-9,
+            "frame_dt sanitizes NaN"
+        );
+        p.clamp();
+        assert!((p.fps - 60.0).abs() < 1e-6);
+        p.fps = 9999.0;
+        p.clamp();
+        assert!((p.fps - 240.0).abs() < 1e-6);
     }
 
     #[test]
