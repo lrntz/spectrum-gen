@@ -309,6 +309,11 @@ pub struct Engine {
     /// Cached blit bind group keyed by source (offscreen) size; invalidated
     /// whenever the offscreen texture is recreated.
     blit_bg: Option<((u32, u32), wgpu::BindGroup)>,
+    /// Backplate blit pipeline cache (issue #19 phase 3), built lazily.
+    blit_plate_cache: HashMap<wgpu::TextureFormat, (wgpu::BindGroupLayout, wgpu::RenderPipeline)>,
+    /// Aspect uniform for the plate blit (created lazily, rewritten
+    /// per encode).
+    blit_plate_uniform: Option<wgpu::Buffer>,
     pub frame_index: u32,
 }
 
@@ -507,6 +512,8 @@ impl Engine {
             render_format: None,
             blit_cache: HashMap::new(),
             blit_bg: None,
+            blit_plate_cache: HashMap::new(),
+            blit_plate_uniform: None,
             frame_index: 0,
         };
 
@@ -1551,6 +1558,179 @@ impl Engine {
             rect.3.max(1.0) as u32,
         );
         let _ = (dw, dh);
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, &bg, &[]);
+        pass.draw(0..3, 0..1);
+    }
+
+    /// Blit the (transparent) volume over a backplate texture into
+    /// the viewport rect (issue #19 phase 3). `plate_aspect` is the
+    /// plate's w/h; letterbox-contain is centred with edges clamped,
+    /// matching the CPU composite used for exports in main.rs.
+    #[allow(clippy::too_many_arguments)] // texture views/sizes are the API here
+    pub fn encode_blit_plate(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        src: &wgpu::TextureView,
+        plate: &wgpu::TextureView,
+        plate_aspect: f32,
+        dst: &wgpu::TextureView,
+        dst_format: wgpu::TextureFormat,
+        dst_size: (u32, u32),
+        rect: (f32, f32, f32, f32),
+    ) {
+        let (layout, pipeline) = self.blit_plate_cache.entry(dst_format).or_insert_with(|| {
+            let layout = self
+                .device
+                .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                    label: Some("blit plate layout"),
+                    entries: &[
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 0,
+                            visibility: wgpu::ShaderStages::FRAGMENT,
+                            ty: wgpu::BindingType::Buffer {
+                                has_dynamic_offset: false,
+                                min_binding_size: None,
+                                ty: wgpu::BufferBindingType::Uniform,
+                            },
+                            count: None,
+                        },
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 1,
+                            visibility: wgpu::ShaderStages::FRAGMENT,
+                            ty: wgpu::BindingType::Texture {
+                                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                                view_dimension: wgpu::TextureViewDimension::D2,
+                                multisampled: false,
+                            },
+                            count: None,
+                        },
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 2,
+                            visibility: wgpu::ShaderStages::FRAGMENT,
+                            ty: wgpu::BindingType::Texture {
+                                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                                view_dimension: wgpu::TextureViewDimension::D2,
+                                multisampled: false,
+                            },
+                            count: None,
+                        },
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 3,
+                            visibility: wgpu::ShaderStages::FRAGMENT,
+                            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                            count: None,
+                        },
+                    ],
+                });
+            let pl = self
+                .device
+                .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some("blit plate pipeline layout"),
+                    bind_group_layouts: &[Some(&layout)],
+                    immediate_size: 0,
+                });
+            let module = self
+                .device
+                .create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("blit plate"),
+                    source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(include_str!(
+                        "shaders/blit_plate.wgsl"
+                    ))),
+                });
+            let pipeline = self
+                .device
+                .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some("blit plate"),
+                    layout: Some(&pl),
+                    vertex: wgpu::VertexState {
+                        module: &module,
+                        entry_point: Some("vs_main"),
+                        buffers: &[],
+                        compilation_options: Default::default(),
+                    },
+                    fragment: Some(wgpu::FragmentState {
+                        module: &module,
+                        entry_point: Some("fs_main"),
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format: dst_format,
+                            blend: None,
+                            write_mask: wgpu::ColorWrites::ALL,
+                        })],
+                        compilation_options: Default::default(),
+                    }),
+                    primitive: wgpu::PrimitiveState::default(),
+                    depth_stencil: None,
+                    multisample: wgpu::MultisampleState::default(),
+                    cache: None,
+                    multiview_mask: None,
+                });
+            (layout, pipeline)
+        });
+        if self.blit_plate_uniform.is_none() {
+            self.blit_plate_uniform = Some(self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("blit plate uniform"),
+                size: 16,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }));
+        }
+        let target_aspect = rect.2.max(1.0) / rect.3.max(1.0);
+        write_uniform(
+            &self.queue,
+            self.blit_plate_uniform.as_ref().expect("plate uniform"),
+            &[plate_aspect, target_aspect, 0.0, 0.0],
+        );
+        let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("blit plate bind group"),
+            layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self
+                        .blit_plate_uniform
+                        .as_ref()
+                        .expect("plate uniform")
+                        .as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(src),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(plate),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::Sampler(&self.clamp_samp),
+                },
+            ],
+        });
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("blit plate to surface"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: dst,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                },
+                depth_slice: None,
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        let _ = dst_size;
+        pass.set_viewport(rect.0, rect.1, rect.2.max(1.0), rect.3.max(1.0), 0.0, 1.0);
+        pass.set_scissor_rect(
+            rect.0 as u32,
+            rect.1 as u32,
+            rect.2.max(1.0) as u32,
+            rect.3.max(1.0) as u32,
+        );
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, &bg, &[]);
         pass.draw(0..3, 0..1);

@@ -65,6 +65,7 @@ struct Cli {
     vdb_threshold: Option<f32>,
     pass: Option<String>,
     pack: Option<Vec<String>>,
+    backplate: Option<PathBuf>,
     varies: Vec<String>,
     variations: u32,
 }
@@ -106,6 +107,7 @@ impl Default for Cli {
             vdb_threshold: None,
             pass: None,
             pack: None,
+            backplate: None,
             varies: Vec::new(),
             variations: 1,
         }
@@ -186,6 +188,10 @@ OPTIONS:
                                    smoke_mask, flame_mask, emissive or
                                    temperature (scalar passes are raw
                                    0..1, no tonemap)
+  --backplate <FILE>               Composite a reference image under
+                                   the volume (letterboxed; forces
+                                   transparent accumulation; LDR
+                                   formats only, EXR ignores it)
   --vary <FIELD=MIN,MAX>           Wedging (issue #13): vary a numeric
                                    Params field uniformly in [MIN,MAX]
                                    per variation (repeatable)
@@ -356,6 +362,7 @@ fn parse_cli() -> Result<Cli, String> {
                 }
                 cli.pack = Some(channels);
             }
+            "--backplate" => cli.backplate = Some(PathBuf::from(next_val(&args, &mut i, a)?)),
             "--vary" => cli.varies.push(next_val(&args, &mut i, a)?),
             "--variations" => {
                 cli.variations = next_val(&args, &mut i, a)?
@@ -615,6 +622,91 @@ fn encode_tga(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>, String> {
         out.push(px[3]);
     }
     Ok(out)
+}
+
+/// Load a backplate reference image as RGBA8 (issue #19 phase 3).
+/// Any format the `image` crate can decode (png/jpeg/webp/gif).
+fn load_plate_rgba(path: &Path) -> Result<(Vec<u8>, u32, u32), String> {
+    let img = image::ImageReader::open(path)
+        .map_err(|e| format!("backplate {}: {e}", path.display()))?
+        .decode()
+        .map_err(|e| format!("backplate {}: {e}", path.display()))?;
+    let rgba = img.to_rgba8();
+    Ok((rgba.as_raw().to_vec(), rgba.width(), rgba.height()))
+}
+
+/// Composite a backplate UNDER a transparent-mode frame in place
+/// (issue #19 phase 3): letterbox-contain centred, edges clamped
+/// (replicated), bilinear sampling. `rgba` is straight-alpha LDR
+/// (rgb = premultiplied volume emission, a = coverage); output is
+/// opaque. Shared by headless exports and GUI captures; the
+/// viewport uses the GPU twin (`blit_plate.wgsl`) with identical
+/// letterbox math.
+fn composite_backplate(rgba: &mut [u8], width: u32, height: u32, plate: &[u8], pw: u32, ph: u32) {
+    if pw == 0 || ph == 0 || width == 0 || height == 0 || plate.len() < (pw * ph * 4) as usize {
+        return;
+    }
+    let (w, h) = (width as f32, height as f32);
+    let (pwf, phf) = (pw as f32, ph as f32);
+    let scale = (w / pwf).min(h / phf);
+    let ox = (w - pwf * scale) * 0.5;
+    let oy = (h - phf * scale) * 0.5;
+    let sample = |u: f32, v: f32| -> [f32; 3] {
+        let x = u.clamp(0.0, pwf - 1.0);
+        let y = v.clamp(0.0, phf - 1.0);
+        let (x0, y0) = (x.floor() as u32, y.floor() as u32);
+        let (x1, y1) = ((x0 + 1).min(pw - 1), (y0 + 1).min(ph - 1));
+        let (fx, fy) = (x - x0 as f32, y - y0 as f32);
+        let mut out = [0.0f32; 3];
+        for c in 0..3 {
+            let at = |xx: u32, yy: u32| plate[((yy * pw + xx) * 4) as usize + c] as f32 / 255.0;
+            let top = at(x0, y0) * (1.0 - fx) + at(x1, y0) * fx;
+            let bot = at(x0, y1) * (1.0 - fx) + at(x1, y1) * fx;
+            out[c] = top * (1.0 - fy) + bot * fy;
+        }
+        out
+    };
+    for y in 0..height {
+        for x in 0..width {
+            let idx = ((y * width + x) * 4) as usize;
+            if idx + 3 >= rgba.len() {
+                return;
+            }
+            let a = rgba[idx + 3] as f32 / 255.0;
+            if a >= 0.999 {
+                continue;
+            }
+            let pu = ((x as f32 + 0.5) - ox) / scale - 0.5;
+            let pv = ((y as f32 + 0.5) - oy) / scale - 0.5;
+            let p = sample(pu, pv);
+            // Blend in linear space (matches the GPU viewport path,
+            // where both textures are sampled as sRGB -> linear).
+            for c in 0..3 {
+                let vol_lin = srgb_to_linear(rgba[idx + c] as f32 / 255.0);
+                let plate_lin = srgb_to_linear(p[c]);
+                let v = linear_to_srgb(vol_lin + plate_lin * (1.0 - a));
+                rgba[idx + c] = (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+            }
+            rgba[idx + 3] = 255;
+        }
+    }
+}
+
+fn srgb_to_linear(c: f32) -> f32 {
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn linear_to_srgb(c: f32) -> f32 {
+    let c = c.max(0.0);
+    if c <= 0.0031308 {
+        c * 12.92
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
+    }
 }
 
 /// Encode one RGBA frame in the chosen export format (issue #30).
@@ -1627,6 +1719,15 @@ fn run_headless(cli: Cli) -> Result<(), String> {
     if cli.transparent {
         par.transparent_background = true;
     }
+    // Backplate (issue #19 phase 3): forces transparent accumulation
+    // so the plate composites underneath; LDR formats only.
+    let plate = match &cli.backplate {
+        Some(p) => {
+            par.transparent_background = true;
+            Some(load_plate_rgba(p)?)
+        }
+        None => None,
+    };
     // Explicit VDB flags win over preset and --set (issue #20).
     if let Some(axis) = &cli.vdb_axis {
         par.vdb_axis = axis.clone();
@@ -1772,9 +1873,12 @@ fn run_headless(cli: Cli) -> Result<(), String> {
                     steps_override,
                 );
                 engine.queue.submit([encoder.finish()]);
-                let rgba = engine
+                let mut rgba = engine
                     .readback_rgba(&offscreen, width, height)
                     .ok_or("readback failed")?;
+                if let Some((plate_rgba, pw, ph)) = &plate {
+                    composite_backplate(&mut rgba, width, height, plate_rgba, *pw, *ph);
+                }
                 save_frame(&snap_path, &rgba, width, height, fmt)?;
             }
             eprintln!("snapshot saved: {}", snap_path.display());
@@ -1863,9 +1967,12 @@ fn run_headless(cli: Cli) -> Result<(), String> {
                     steps_override,
                 );
                 engine.queue.submit([encoder.finish()]);
-                let rgba = engine
+                let mut rgba = engine
                     .readback_rgba(&offscreen, width, height)
                     .ok_or("readback failed")?;
+                if let Some((plate_rgba, pw, ph)) = &plate {
+                    composite_backplate(&mut rgba, width, height, plate_rgba, *pw, *ph);
+                }
                 if let Some(packer) = flip_packer.as_mut() {
                     packer.push_frame(&rgba)?;
                 } else {
@@ -1947,6 +2054,15 @@ struct Runtime {
     app: ui::AppState,
     camera: CameraRig,
     offscreen: Option<(wgpu::Texture, u32, u32)>,
+    /// Backplate GPU texture + view (issue #19 phase 3), loaded
+    /// lazily from `app.backplate_path` when enabled.
+    backplate_tex: Option<wgpu::Texture>,
+    backplate_view: Option<wgpu::TextureView>,
+    /// Decoded plate pixels kept for CPU export compositing.
+    backplate_image: Option<(Vec<u8>, u32, u32)>,
+    backplate_loaded: Option<PathBuf>,
+    backplate_failed: Option<PathBuf>,
+    backplate_aspect: f32,
     last_instant: Instant,
     fps_ema: f32,
     frame_ms_ema: f32,
@@ -2083,6 +2199,12 @@ impl Runtime {
             app,
             camera: CameraRig::with_domain(init_domain),
             offscreen: None,
+            backplate_tex: None,
+            backplate_view: None,
+            backplate_image: None,
+            backplate_loaded: None,
+            backplate_failed: None,
+            backplate_aspect: 1.0,
             last_instant: Instant::now(),
             fps_ema: 60.0,
             frame_ms_ema: 16.6,
@@ -2184,6 +2306,70 @@ impl Runtime {
         }
     }
 
+    /// Lazily decode + upload the backplate image when enabled and
+    /// the path changed (issue #19 phase 3). Failures are reported
+    /// once via the status bar and not retried until the path changes.
+    fn ensure_backplate_loaded(&mut self) {
+        if !self.app.backplate_enabled {
+            return;
+        }
+        let path = PathBuf::from(&self.app.backplate_path);
+        if self.backplate_loaded.as_ref() == Some(&path)
+            || self.backplate_failed.as_ref() == Some(&path)
+        {
+            return;
+        }
+        match load_plate_rgba(&path) {
+            Ok((rgba, w, h)) => {
+                let tex = self.engine.device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("backplate"),
+                    size: wgpu::Extent3d {
+                        width: w,
+                        height: h,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Rgba8UnormSrgb,
+                    usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                });
+                self.engine.queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &tex,
+                        mip_level: 0,
+                        origin: Default::default(),
+                        aspect: Default::default(),
+                    },
+                    &rgba,
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(w * 4),
+                        rows_per_image: Some(h),
+                    },
+                    wgpu::Extent3d {
+                        width: w,
+                        height: h,
+                        depth_or_array_layers: 1,
+                    },
+                );
+                self.backplate_view =
+                    Some(tex.create_view(&wgpu::TextureViewDescriptor::default()));
+                self.backplate_tex = Some(tex);
+                self.backplate_aspect = w as f32 / h.max(1) as f32;
+                self.backplate_image = Some((rgba, w, h));
+                self.backplate_failed = None;
+                self.backplate_loaded = Some(path.clone());
+                self.app.status = format!("Backplate loaded: {}", path.display());
+            }
+            Err(e) => {
+                self.backplate_failed = Some(path);
+                self.app.status = format!("Backplate failed: {e}");
+            }
+        }
+    }
+
     fn capture_snapshot(&mut self) {
         let Some((tex, w, h)) = &self.offscreen else {
             return;
@@ -2211,7 +2397,14 @@ impl Runtime {
             }
             return;
         }
-        if let Some(rgba) = self.engine.readback_rgba(tex, w, h) {
+        if let Some(mut rgba) = self.engine.readback_rgba(tex, w, h) {
+            // Backplate composite (issue #19): the offscreen holds
+            // transparent accumulation while the plate is on.
+            if self.app.backplate_enabled
+                && let Some((plate_rgba, pw, ph)) = &self.backplate_image
+            {
+                composite_backplate(&mut rgba, w, h, plate_rgba, *pw, *ph);
+            }
             let dir = params::user_exports_dir();
             let _ = std::fs::create_dir_all(&dir);
             let path = dir.join(format!(
@@ -2561,6 +2754,10 @@ impl Runtime {
         if need_new {
             self.recreate_offscreen(ow, oh);
         }
+        // Backplate (issue #19 phase 3): load on demand; the volume
+        // renders transparent underneath it in the viewport only.
+        self.ensure_backplate_loaded();
+        let backplate_on = self.app.backplate_enabled && self.backplate_tex.is_some();
 
         let mut encoder =
             self.engine
@@ -2571,9 +2768,13 @@ impl Runtime {
         if let Some((tex, w, h)) = &self.offscreen {
             let (w, h) = (*w, *h);
             let tex_view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+            let mut vp_params = self.app.params.clone();
+            if backplate_on {
+                vp_params.transparent_background = true;
+            }
             self.engine.encode_volume(
                 &mut encoder,
-                &self.app.params.clone(),
+                &vp_params,
                 &self.camera,
                 &tex_view,
                 (w, h),
@@ -2583,15 +2784,30 @@ impl Runtime {
                     self.effective_steps
                 }),
             );
-            self.engine.encode_blit(
-                &mut encoder,
-                &tex_view,
-                &frame_view,
-                self.config.format,
-                (size.width, size.height),
-                (w, h),
-                (vx, vy, vw, vh),
-            );
+            if backplate_on {
+                let plate_view = self.backplate_view.as_ref().expect("loaded plate");
+                let aspect = self.backplate_aspect;
+                self.engine.encode_blit_plate(
+                    &mut encoder,
+                    &tex_view,
+                    plate_view,
+                    aspect,
+                    &frame_view,
+                    self.config.format,
+                    (size.width, size.height),
+                    (vx, vy, vw, vh),
+                );
+            } else {
+                self.engine.encode_blit(
+                    &mut encoder,
+                    &tex_view,
+                    &frame_view,
+                    self.config.format,
+                    (size.width, size.height),
+                    (w, h),
+                    (vx, vy, vw, vh),
+                );
+            }
         }
 
         // egui paint on top.
@@ -2705,7 +2921,13 @@ impl Runtime {
             self.last_instant = Instant::now();
             return;
         }
-        if let Some(rgba) = self.engine.readback_rgba(tex, w, h) {
+        if let Some(mut rgba) = self.engine.readback_rgba(tex, w, h) {
+            // Backplate composite (issue #19) before pack/save.
+            if self.app.backplate_enabled
+                && let Some((plate_rgba, pw, ph)) = &self.backplate_image
+            {
+                composite_backplate(&mut rgba, w, h, plate_rgba, *pw, *ph);
+            }
             // Flipbook mode: tile into the packer instead of saving
             // per-frame files (sheet itself always PNG, like headless).
             // The packer is created lazily here: tile dims are only
@@ -3191,7 +3413,7 @@ fn main() {
 mod tests {
     use super::{
         Cli, adaptive_scale_floor, apply_set_overrides, build_variations, camera_from_cli,
-        encode_tga, load_camera_file, swizzle_velocity, variation_path,
+        composite_backplate, encode_tga, load_camera_file, swizzle_velocity, variation_path,
     };
     use crate::camera::{Camera, CameraFile};
     use crate::params::Params;
@@ -3311,6 +3533,43 @@ mod tests {
         assert_eq!(
             variation_path(Path::new("exports/seq"), 0, false),
             Path::new("exports/seq")
+        );
+    }
+
+    #[test]
+    fn backplate_composite_letterboxes_and_respects_alpha() {
+        // Plate 2x2: red, green / blue, white. Frame 4x2, all alpha 0
+        // (fully transparent volume) -> output is the letterboxed
+        // plate: scale 1, centred with ox=1; x=0 and x=3 clamp edges.
+        let plate: Vec<u8> = vec![
+            255, 0, 0, 255, 0, 255, 0, 255, // row0 red, green
+            0, 0, 255, 255, 255, 255, 255, 255, // row1 blue, white
+        ];
+        let mut rgba = vec![0u8; 4 * 2 * 4];
+        composite_backplate(&mut rgba, 4, 2, &plate, 2, 2);
+        let px = |x: usize, y: usize| -> [u8; 4] {
+            let i = (y * 4 + x) * 4;
+            [rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3]]
+        };
+        assert_eq!(px(0, 0), [255, 0, 0, 255], "left edge clamps to red");
+        assert_eq!(px(1, 0), [255, 0, 0, 255], "x=1 -> plate px0 red");
+        assert_eq!(px(2, 0), [0, 255, 0, 255], "x=2 -> plate px1 green");
+        assert_eq!(px(3, 1), [255, 255, 255, 255], "right edge white");
+        assert_eq!(px(1, 1), [0, 0, 255, 255], "blue");
+        // Opaque volume pixel (alpha 255) is untouched by the plate.
+        let mut rgba2 = vec![10u8, 20, 30, 255];
+        composite_backplate(&mut rgba2, 1, 1, &plate, 2, 2);
+        assert_eq!(rgba2, vec![10, 20, 30, 255]);
+        // Half-covered pixel blends straight over.
+        let mut rgba3 = vec![0u8, 0, 0, 128];
+        composite_backplate(&mut rgba3, 1, 1, &plate, 2, 2);
+        assert_eq!(rgba3[3], 255, "composite is opaque");
+        // 1x1 target samples the plate centre (bilinear sRGB grey
+        // 0.5 -> linear 0.214) at coverage 1-128/255 ~= 0.498 ->
+        // linear 0.107 -> sRGB ~0.36 -> ~92 per channel.
+        assert!(
+            (85..=100).contains(&rgba3[0]) && rgba3[0] == rgba3[1] && rgba3[1] == rgba3[2],
+            "centre grey blend: {rgba3:?}"
         );
     }
 

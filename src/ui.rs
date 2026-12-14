@@ -171,6 +171,12 @@ pub struct AppState {
     pub preset_thumbs_tried: std::collections::HashSet<String>,
     /// Camera JSON path for import/export (issue #19 phase 2).
     pub camera_path: String,
+    /// Backplate reference image (issue #19 phase 3): composited
+    /// under the transparent volume in the viewport and in LDR
+    /// exports. Editor preference like `camera_path` — not a Params
+    /// field, so presets don't carry machine-local paths.
+    pub backplate_path: String,
+    pub backplate_enabled: bool,
     // mouse orbit state (physical pixels)
     pub cursor_phys: (f32, f32),
     pub dragging: Option<DragKind>,
@@ -260,6 +266,15 @@ impl AppState {
             preset_thumbs: std::collections::HashMap::new(),
             preset_thumbs_tried: std::collections::HashSet::new(),
             camera_path: user_exports_dir().join("camera.json").display().to_string(),
+            // SPECTRUM_BACKPLATE=<file> preloads a plate (debug/QA hook,
+            // same pattern as SPECTRUM_DEBUG_CAMERA).
+            backplate_path: std::env::var("SPECTRUM_BACKPLATE").unwrap_or_else(|_| {
+                user_exports_dir()
+                    .join("backplate.png")
+                    .display()
+                    .to_string()
+            }),
+            backplate_enabled: std::env::var_os("SPECTRUM_BACKPLATE").is_some(),
             presets,
             active_preset,
             playing: true,
@@ -2224,6 +2239,24 @@ pub fn draw(
                                         }
                                     }
                                 }
+                            });
+                            // Backplate reference image (issue #19
+                            // phase 3): letterboxed under the volume.
+                            ui.checkbox(
+                                &mut state.backplate_enabled,
+                                RichText::new("Backplate (reference image under volume)")
+                                    .color(TEXT_MAIN)
+                                    .size(12.5),
+                            );
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("Plate").color(TEXT_MAIN).size(12.5),
+                                );
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut state.backplate_path)
+                                        .desired_width(170.0)
+                                        .hint_text("backplate.png"),
+                                );
                             });
                             slider_f32(
                                 ui,
