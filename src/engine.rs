@@ -8,7 +8,7 @@
 //!   pressure  x = pressure (Jacobi warm-start persists across steps)
 
 use crate::camera::CameraRig;
-use crate::params::{MAX_COLLIDERS, MAX_EMITTERS, MAX_FORCES, MAX_POINT_LIGHTS, Params};
+use crate::params::{LoopMode, MAX_COLLIDERS, MAX_EMITTERS, MAX_FORCES, MAX_POINT_LIGHTS, Params};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::mpsc;
@@ -38,6 +38,14 @@ struct SimUniform {
     /// subtract_flame, spare, spare] — trailing append after
     /// `colliders` so existing offsets stay put.
     collider_flags: [[f32; 4]; MAX_COLLIDERS],
+}
+
+/// Seamless-loop crossfade uniform (issue #11), mirrors blend.wgsl.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct BlendUniform {
+    grid: [u32; 4],
+    misc: [f32; 4],
 }
 
 #[repr(C)]
@@ -97,6 +105,18 @@ fn effective_substeps(frame_dt: f32, want: u32) -> u32 {
     }
     let by_dt = (frame_dt / 0.05).ceil() as u32;
     want.max(by_dt).max(1)
+}
+
+/// Crossfade weight for seamless loops (issue #11): `None` outside the
+/// blend window, otherwise 1/blend ..= (blend-1)/blend. The step that
+/// reaches `cycle == len` restores the snapshot instead (t = 1).
+fn loop_blend_t(cycle: u64, len: u32, blend: u32) -> Option<f32> {
+    let len = len as u64;
+    let blend = (blend as u64).min(len.saturating_sub(1));
+    if blend == 0 || cycle >= len || cycle <= len - blend {
+        return None;
+    }
+    Some((cycle - (len - blend)) as f32 / blend as f32)
 }
 
 /// Normalize a direction in f64 (returns `fallback` for degenerate /
@@ -265,6 +285,14 @@ pub struct Engine {
     pipe_advect_scal: wgpu::ComputePipeline,
     pipe_sources: wgpu::ComputePipeline,
     pipe_clear: wgpu::ComputePipeline,
+    /// Seamless-loop crossfade pass (issue #11), separate layout so the
+    /// stock sim bind groups stay untouched.
+    pipe_blend: wgpu::ComputePipeline,
+    blend_layout: wgpu::BindGroupLayout,
+    blend_uniform: wgpu::Buffer,
+    /// 4 bind groups indexed by (velIn<<1)|scalIn; output is the other
+    /// ping-pong slot.
+    blend_bg: Vec<wgpu::BindGroup>,
     /// 8 bind groups indexed by (velIn<<2)|(scalIn<<1)|pressIn.
     sim_bg: Vec<wgpu::BindGroup>,
 
@@ -290,6 +318,19 @@ pub struct Engine {
     /// Count of `step()` calls since reset (repeat-loop bound, #11).
     /// CPU-only; unlike `sim_time` it is exact under variable dt.
     pub sim_frame: u64,
+
+    // ---- seamless-loop state (issue #11; textures allocated lazily) ----
+    loop_vel: Option<wgpu::Texture>,
+    loop_scal: Option<wgpu::Texture>,
+    loop_press: Option<wgpu::Texture>,
+    loop_snapshot_valid: bool,
+    loop_snapshot_time: f32,
+    loop_snapshot_frame: u64,
+    /// Frames stepped since the current loop cycle began.
+    loop_cycle: u64,
+    /// (length, mode, blend frames) the current cycle was armed with;
+    /// changing any of them re-arms the cycle from the current state.
+    loop_cfg: Option<(u32, LoopMode, u32)>,
 
     // GPU timestamp queries (issue #3): [sim begin, sim end, render begin, render end]
     query_set: Option<wgpu::QuerySet>,
@@ -375,6 +416,43 @@ impl Engine {
         let pipe_advect_scal = make_compute("advect scalars", "advect", "advectScalars");
         let pipe_sources = make_compute("sources", "sources", "main");
         let pipe_clear = make_compute("clear", "clear", "main");
+
+        // ---- seamless-loop crossfade pipeline (issue #11) ----
+        let blend_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("loop blend layout"),
+            entries: &[
+                uniform_entry(0),
+                tex_entry(1, true),
+                tex_entry(2, true),
+                tex_entry(3, true),
+                tex_entry(4, true),
+                tex_entry(5, false),
+                tex_entry(6, false),
+            ],
+        });
+        let blend_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("loop blend"),
+            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(include_str!("shaders/blend.wgsl"))),
+        });
+        let blend_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("loop blend pipeline layout"),
+                bind_group_layouts: &[Some(&blend_layout)],
+                immediate_size: 0,
+            });
+        let pipe_blend = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("loop blend"),
+            layout: Some(&blend_pipeline_layout),
+            module: &blend_module,
+            entry_point: Some("main"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let blend_uniform = make_buffer(
+            &device,
+            "loop blend uniform",
+            std::mem::size_of::<BlendUniform>() as u64,
+        );
 
         // ---------- samplers ----------
         let clamp_samp = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -478,6 +556,18 @@ impl Engine {
             pipe_advect_scal,
             pipe_sources,
             pipe_clear,
+            pipe_blend,
+            blend_layout,
+            blend_uniform,
+            blend_bg: Vec::new(),
+            loop_vel: None,
+            loop_scal: None,
+            loop_press: None,
+            loop_snapshot_valid: false,
+            loop_snapshot_time: 0.0,
+            loop_snapshot_frame: 0,
+            loop_cycle: 0,
+            loop_cfg: None,
             sim_bg: Vec::new(),
             vel: [make_field("vel0"), make_field("vel1")],
             scal: [make_field("scal0"), make_field("scal1")],
@@ -541,7 +631,8 @@ impl Engine {
                 format: FIELD_FORMAT,
                 usage: wgpu::TextureUsages::STORAGE_BINDING
                     | wgpu::TextureUsages::TEXTURE_BINDING
-                    | wgpu::TextureUsages::COPY_SRC,
+                    | wgpu::TextureUsages::COPY_SRC
+                    | wgpu::TextureUsages::COPY_DST,
                 view_formats: &[],
             })
         };
@@ -550,6 +641,12 @@ impl Engine {
         self.press = [make_field("pressure 0"), make_field("pressure 1")];
         self.div = make_field("divergence");
         self.grid_res = res;
+        // Grid size changed: any loop snapshot is meaningless.
+        self.loop_vel = None;
+        self.loop_scal = None;
+        self.loop_press = None;
+        self.blend_bg.clear();
+        self.loop_snapshot_valid = false;
 
         let view = |t: &wgpu::Texture| t.create_view(&wgpu::TextureViewDescriptor::default());
         let div_view = view(&self.div);
@@ -821,6 +918,11 @@ impl Engine {
         self.cur_press = 0;
         self.sim_time = 0.0;
         self.sim_frame = 0;
+        // A reset clears the fields, so the saved seamless-loop state
+        // no longer matches; re-arm on the next looped step.
+        self.loop_snapshot_valid = false;
+        self.loop_cycle = 0;
+        self.loop_cfg = None;
         // Restart the render-jitter phase too (issue #13): frame_index
         // seeds the raymarch jitter hash, so without this a sim reset
         // (variation batch, loop restart) renders a different jitter
@@ -838,12 +940,270 @@ impl Engine {
         self.current_seed = seed;
     }
 
+    /// (Re)create the loop snapshot textures + crossfade bind groups at
+    /// the current grid resolution. Lazy: a run without seamless
+    /// looping never pays the extra VRAM.
+    fn ensure_loop_snapshot(&mut self) {
+        if self.loop_vel.is_some() {
+            return;
+        }
+        let res = self.grid_res;
+        let make = |label: &str| {
+            self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d {
+                    width: res,
+                    height: res,
+                    depth_or_array_layers: res,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D3,
+                format: FIELD_FORMAT,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::COPY_SRC
+                    | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            })
+        };
+        self.loop_vel = Some(make("loop velocity"));
+        self.loop_scal = Some(make("loop scalars"));
+        self.loop_press = Some(make("loop pressure"));
+
+        let view = |t: &wgpu::Texture| t.create_view(&wgpu::TextureViewDescriptor::default());
+        let vel_views = [view(&self.vel[0]), view(&self.vel[1])];
+        let scal_views = [view(&self.scal[0]), view(&self.scal[1])];
+        let snap_vel = view(self.loop_vel.as_ref().expect("loop velocity"));
+        let snap_scal = view(self.loop_scal.as_ref().expect("loop scalars"));
+        let layout = &self.blend_layout;
+        self.blend_bg = (0..4)
+            .map(|idx| {
+                let s = idx & 1;
+                let v = (idx >> 1) & 1;
+                self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("loop blend bind group"),
+                    layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: self.blend_uniform.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::TextureView(&vel_views[v]),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: wgpu::BindingResource::TextureView(&scal_views[s]),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: wgpu::BindingResource::TextureView(&snap_vel),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 4,
+                            resource: wgpu::BindingResource::TextureView(&snap_scal),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 5,
+                            resource: wgpu::BindingResource::TextureView(&vel_views[1 - v]),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 6,
+                            resource: wgpu::BindingResource::TextureView(&scal_views[1 - s]),
+                        },
+                    ],
+                })
+            })
+            .collect();
+    }
+
+    fn copy_field(
+        encoder: &mut wgpu::CommandEncoder,
+        src: &wgpu::Texture,
+        dst: &wgpu::Texture,
+        grid: u32,
+    ) {
+        encoder.copy_texture_to_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: src,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyTextureInfo {
+                texture: dst,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::Extent3d {
+                width: grid,
+                height: grid,
+                depth_or_array_layers: grid,
+            },
+        );
+    }
+
+    /// Save the current velocity/scalar/pressure fields as the loop
+    /// start state (issue #11). Called by `step_looped` before the
+    /// first step of a seamless cycle (and again after a user reset).
+    pub fn capture_loop_snapshot(&mut self) {
+        self.ensure_loop_snapshot();
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("loop snapshot"),
+            });
+        let grid = self.grid_res;
+        Self::copy_field(
+            &mut encoder,
+            &self.vel[self.cur_vel],
+            self.loop_vel.as_ref().expect("loop velocity"),
+            grid,
+        );
+        Self::copy_field(
+            &mut encoder,
+            &self.scal[self.cur_scal],
+            self.loop_scal.as_ref().expect("loop scalars"),
+            grid,
+        );
+        Self::copy_field(
+            &mut encoder,
+            &self.press[self.cur_press],
+            self.loop_press.as_ref().expect("loop pressure"),
+            grid,
+        );
+        self.queue.submit([encoder.finish()]);
+        self.loop_snapshot_valid = true;
+        self.loop_snapshot_time = self.sim_time;
+        self.loop_snapshot_frame = self.sim_frame;
+    }
+
+    /// Restore the saved loop start fields and clocks (issue #11).
+    fn restore_loop_snapshot(&mut self) {
+        if !self.loop_snapshot_valid {
+            return;
+        }
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("loop restore"),
+            });
+        let grid = self.grid_res;
+        Self::copy_field(
+            &mut encoder,
+            self.loop_vel.as_ref().expect("loop velocity"),
+            &self.vel[self.cur_vel],
+            grid,
+        );
+        Self::copy_field(
+            &mut encoder,
+            self.loop_scal.as_ref().expect("loop scalars"),
+            &self.scal[self.cur_scal],
+            grid,
+        );
+        Self::copy_field(
+            &mut encoder,
+            self.loop_press.as_ref().expect("loop pressure"),
+            &self.press[self.cur_press],
+            grid,
+        );
+        self.queue.submit([encoder.finish()]);
+        self.sim_time = self.loop_snapshot_time;
+        self.sim_frame = self.loop_snapshot_frame;
+        // Frame 0 of every loop uses the same jitter phase, so looped
+        // exports reproduce the first cycle (issue #13 convention).
+        self.frame_index = 0;
+    }
+
+    /// Crossfade the current fields towards the loop snapshot by `t`
+    /// (0 = current, 1 = snapshot). Writes the other ping-pong slots
+    /// and flips the current indices.
+    fn blend_loop_snapshot(&mut self, t: f32) {
+        self.ensure_loop_snapshot();
+        let uniform = BlendUniform {
+            grid: [self.grid_res, self.grid_res, self.grid_res, 0],
+            misc: [t.clamp(0.0, 1.0), 0.0, 0.0, 0.0],
+        };
+        write_uniform(&self.queue, &self.blend_uniform, &uniform);
+        let (gx, gy, gz) = self.dispatch_groups();
+        let idx = self.cur_vel * 2 + self.cur_scal;
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("loop blend"),
+            });
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("loop blend"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.pipe_blend);
+            pass.set_bind_group(0, &self.blend_bg[idx], &[]);
+            pass.dispatch_workgroups(gx, gy, gz);
+        }
+        self.queue.submit([encoder.finish()]);
+        self.cur_vel = 1 - self.cur_vel;
+        self.cur_scal = 1 - self.cur_scal;
+    }
+
+    /// Step one frame with the loop policy from `params` (issue #11).
+    /// `Repeat` preserves the legacy hard reset; `Seamless` captures
+    /// the pre-step state at cycle start, crossfades the final
+    /// `loop_blend_frames` frames towards it, then restores it exactly.
+    /// Callers should use this instead of `step` whenever loop
+    /// playback/export is possible.
+    pub fn step_looped(&mut self, params: &Params, frame_dt: f32) {
+        if frame_dt <= 0.0 {
+            return;
+        }
+        let lf = params.loop_frames;
+        if lf == 0 {
+            self.loop_cycle = 0;
+            self.loop_cfg = None;
+            self.step(params, frame_dt);
+            return;
+        }
+        let cfg = (lf, params.loop_mode, params.loop_blend_frames);
+        if self.loop_cfg != Some(cfg) {
+            self.loop_cfg = Some(cfg);
+            self.loop_cycle = 0;
+            self.loop_snapshot_valid = false;
+        }
+        let seamless = params.loop_mode == LoopMode::Seamless;
+        if seamless && !self.loop_snapshot_valid {
+            self.capture_loop_snapshot();
+        }
+        self.step(params, frame_dt);
+        self.loop_cycle = self.loop_cycle.wrapping_add(1);
+        let len = lf as u64;
+        if seamless && let Some(t) = loop_blend_t(self.loop_cycle, lf, params.loop_blend_frames) {
+            self.blend_loop_snapshot(t);
+        }
+        if self.loop_cycle >= len {
+            if seamless {
+                self.restore_loop_snapshot();
+                self.loop_cycle = 0;
+            } else {
+                self.reset();
+            }
+        }
+    }
+
     fn pack_sim_uniform(&self, params: &Params, dt: f32) -> SimUniform {
         let grid = self.grid_res;
         let mut emitters = [[0.0; 4]; MAX_EMITTERS * 4];
         for (i, e) in params.emitters.iter().take(MAX_EMITTERS).enumerate() {
             let b = i * 4;
-            emitters[b] = [e.position[0], e.position[1], e.position[2], e.radius];
+            // Issue #8: a non-empty path overrides the static position.
+            // Sampling is frame-based so exports/tracks/paths share one
+            // deterministic clock (sim_frame, not wall time).
+            let (pos, path_vel, inherit) = match e.sample_path(self.sim_frame as f32, params.fps) {
+                Some((pos, vel)) => (pos, vel, e.path_inherit_velocity),
+                None => (e.position, [0.0; 3], 0.0),
+            };
+            emitters[b] = [pos[0], pos[1], pos[2], e.radius];
             emitters[b + 1] = [e.fuel, e.smoke, e.temp, e.rate];
             emitters[b + 2] = [
                 e.swirl,
@@ -851,6 +1211,10 @@ impl Engine {
                 e.shape.code(),
                 e.height,
             ];
+            // Spare row (previously all zero): path velocity + inherit
+            // factor. Zero for static emitters, so the stock shader
+            // path is bit-identical.
+            emitters[b + 3] = [path_vel[0], path_vel[1], path_vel[2], inherit];
         }
         let mut forces = [[0.0; 4]; MAX_FORCES * 3];
         for (i, f) in params.forces.iter().take(MAX_FORCES).enumerate() {
@@ -2562,5 +2926,50 @@ mod tests {
         p.point_lights = (0..10).map(|_| good.clone()).collect();
         let (_, n) = super::pack_point_lights(&p);
         assert_eq!(n, 4);
+    }
+
+    #[test]
+    fn loop_blend_schedule_ramps_to_the_seam() {
+        // len 10, blend 4 -> cycles 7,8,9 are 0.25/0.5/0.75; cycle 10
+        // is the restore path (None here).
+        assert_eq!(super::loop_blend_t(0, 10, 4), None);
+        assert_eq!(super::loop_blend_t(6, 10, 4), None);
+        assert_eq!(super::loop_blend_t(7, 10, 4), Some(0.25));
+        assert_eq!(super::loop_blend_t(8, 10, 4), Some(0.5));
+        assert_eq!(super::loop_blend_t(9, 10, 4), Some(0.75));
+        assert_eq!(super::loop_blend_t(10, 10, 4), None);
+        // Blend longer than the loop clamps to len-1; blend 0 disables.
+        assert_eq!(super::loop_blend_t(2, 3, 99), Some(0.5));
+        assert_eq!(super::loop_blend_t(1, 3, 0), None);
+        assert_eq!(super::loop_blend_t(1, 1, 1), None);
+    }
+
+    #[test]
+    fn emitter_spare_row_carries_path_velocity() {
+        // The static path packs the spare row as zero, so existing
+        // presets keep the stock shader output.
+        let mut p = crate::params::Params::default();
+        let engine_pack = |p: &crate::params::Params| {
+            // Mirror the packing expression without a GPU engine.
+            let e = &p.emitters[0];
+            match e.sample_path(5.0, 60.0) {
+                Some((_, vel)) => [vel[0], vel[1], vel[2], e.path_inherit_velocity],
+                None => [0.0; 4],
+            }
+        };
+        assert_eq!(engine_pack(&p), [0.0; 4]);
+        p.emitters[0].path = vec![
+            crate::params::PathKey {
+                frame: 0,
+                position: [1.0, 0.0, 1.0],
+            },
+            crate::params::PathKey {
+                frame: 10,
+                position: [3.0, 0.0, 1.0],
+            },
+        ];
+        let row = engine_pack(&p);
+        assert!(row[0] > 0.0 && row[1] == 0.0 && row[2] == 0.0);
+        assert!((row[3] - 1.0).abs() < 1e-6);
     }
 }

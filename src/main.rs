@@ -55,6 +55,10 @@ struct Cli {
     flip_cols: Option<u32>,
     fps: Option<f32>,
     loop_frames: Option<u32>,
+    loop_mode: Option<params::LoopMode>,
+    loop_blend: Option<u32>,
+    keyframes: Vec<String>,
+    path_keys: Vec<String>,
     out_format: Option<ui::ExportFormat>,
     sets: Vec<String>,
     transparent: bool,
@@ -97,6 +101,10 @@ impl Default for Cli {
             flip_cols: None,
             fps: None,
             loop_frames: None,
+            loop_mode: None,
+            loop_blend: None,
+            keyframes: Vec::new(),
+            path_keys: Vec::new(),
             out_format: None,
             sets: Vec::new(),
             transparent: false,
@@ -159,8 +167,18 @@ OPTIONS:
   --flip-cols <N>                  Flipbook columns (default: ceil(sqrt(frames)))
   --fps <N>                        Scene FPS: deterministic step cadence +
                                    flipbook metadata (default: preset fps, else 60)
-  --loop-frames <N>                Repeat loop: hard-reset the sim every N
-                                   frames (0 = off, default: preset value)
+  --loop-frames <N>                Loop length in frames (0 = off, default:
+                                   preset value)
+  --loop-mode <MODE>               repeat (hard restart, default) or seamless
+                                   (crossfade into the saved loop start)
+  --loop-blend <N>                 Seamless mode: crossfade frames (default 12)
+  --keyframe <FIELD@FRAME=VALUE>   Add a scalar keyframe (repeatable), e.g.
+                                   --keyframe flame_intensity@0=1 \
+                                   --keyframe flame_intensity@60=5. Fields:
+                                   globals (flame_intensity, buoyancy, wind.x,
+                                   ...) and emitterN.rate/fuel/smoke/temp/swirl
+  --path-key <E@FRAME=X,Y,Z>       Add an emitter path key (repeatable), e.g.
+                                   --path-key 0@0=4,0.2,4 --path-key 0@30=2,0.2,6
   --format <FMT>                   png (default), jpg, webp (lossless),
                                    gif (256-colour still), tga or exr
                                    (linear HDR half float, pre-tonemap);
@@ -329,6 +347,29 @@ fn parse_cli() -> Result<Cli, String> {
                         .parse()
                         .map_err(|_| "bad --loop-frames".to_string())?,
                 )
+            }
+            "--loop-mode" => {
+                let v = next_val(&args, &mut i, a)?;
+                cli.loop_mode = Some(params::LoopMode::parse(&v).ok_or_else(|| {
+                    format!("bad --loop-mode '{v}' (expected repeat or seamless)")
+                })?);
+            }
+            "--loop-blend" => {
+                cli.loop_blend = Some(
+                    next_val(&args, &mut i, a)?
+                        .parse()
+                        .map_err(|_| "bad --loop-blend".to_string())?,
+                )
+            }
+            "--keyframe" => {
+                let v = next_val(&args, &mut i, a)?;
+                parse_keyframe_spec(&v)?;
+                cli.keyframes.push(v);
+            }
+            "--path-key" => {
+                let v = next_val(&args, &mut i, a)?;
+                parse_path_key_spec(&v)?;
+                cli.path_keys.push(v);
             }
             "--format" => {
                 let v = next_val(&args, &mut i, a)?;
@@ -1306,6 +1347,69 @@ fn process_cpu_ram(state: &mut Option<(Instant, u64)>) -> (f32, f32) {
 
 /// Apply `--set key=value` overrides to params (headless/scripting).
 /// Keys are snake_case `Params` field names; values are JSON literals.
+/// Parse `FIELD@FRAME=VALUE` for `--keyframe` (issue #12).
+fn parse_keyframe_spec(spec: &str) -> Result<(String, u32, f32), String> {
+    let (lhs, raw) = spec
+        .rsplit_once('=')
+        .ok_or_else(|| format!("--keyframe expects FIELD@FRAME=VALUE, got '{spec}'"))?;
+    let (field, frame) = lhs
+        .rsplit_once('@')
+        .ok_or_else(|| format!("--keyframe expects FIELD@FRAME=VALUE, got '{spec}'"))?;
+    let field = field.trim();
+    if field.is_empty() {
+        return Err("--keyframe field is empty".to_string());
+    }
+    let frame: u32 = frame
+        .trim()
+        .parse()
+        .map_err(|_| format!("bad --keyframe frame '{}' (expected u32)", frame.trim()))?;
+    let value: f32 = raw
+        .trim()
+        .parse()
+        .map_err(|_| format!("bad --keyframe value '{}' (expected number)", raw.trim()))?;
+    if !value.is_finite() {
+        return Err("--keyframe value must be finite".to_string());
+    }
+    Ok((field.to_string(), frame, value))
+}
+
+/// Parse `EMITTER@FRAME=X,Y,Z` for `--path-key` (issue #8).
+fn parse_path_key_spec(spec: &str) -> Result<(usize, u32, [f32; 3]), String> {
+    let (lhs, raw) = spec
+        .rsplit_once('=')
+        .ok_or_else(|| format!("--path-key expects EMITTER@FRAME=X,Y,Z, got '{spec}'"))?;
+    let (emitter, frame) = lhs
+        .rsplit_once('@')
+        .ok_or_else(|| format!("--path-key expects EMITTER@FRAME=X,Y,Z, got '{spec}'"))?;
+    let emitter: usize = emitter.trim().parse().map_err(|_| {
+        format!(
+            "bad --path-key emitter '{}' (expected index)",
+            emitter.trim()
+        )
+    })?;
+    let frame: u32 = frame
+        .trim()
+        .parse()
+        .map_err(|_| format!("bad --path-key frame '{}' (expected u32)", frame.trim()))?;
+    let parts: Vec<&str> = raw.split(',').map(|s| s.trim()).collect();
+    if parts.len() != 3 {
+        return Err(format!(
+            "bad --path-key position '{}' (expected X,Y,Z)",
+            raw.trim()
+        ));
+    }
+    let mut pos = [0.0f32; 3];
+    for (i, part) in parts.iter().enumerate() {
+        pos[i] = part
+            .parse()
+            .map_err(|_| format!("bad --path-key coordinate '{part}'"))?;
+        if !pos[i].is_finite() {
+            return Err("--path-key coordinates must be finite".to_string());
+        }
+    }
+    Ok((emitter, frame, pos))
+}
+
 fn apply_set_overrides(par: &mut Params, sets: &[String]) -> Result<(), String> {
     if sets.is_empty() {
         return Ok(());
@@ -1514,15 +1618,17 @@ fn dump_thumbs(dir: &Path) -> Result<(), String> {
         engine.reset();
         let dt = par.frame_dt().max(1e-4);
         for _ in 0..300 {
-            engine.step(&par, dt);
+            let eval = par.evaluated_at(engine.sim_frame.wrapping_add(1) as f32);
+            engine.step(&eval, dt);
         }
         let camera = camera_from_cli(&default_cli, None, par.domain());
+        let eval = par.evaluated_at(engine.sim_frame as f32);
         let mut encoder = engine
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("thumbnail render"),
             });
-        engine.encode_volume(&mut encoder, &par, &camera, &view, (width, height), None);
+        engine.encode_volume(&mut encoder, &eval, &camera, &view, (width, height), None);
         engine.queue.submit([encoder.finish()]);
         let rgba = engine
             .readback_rgba(&offscreen, width, height)
@@ -1716,6 +1822,33 @@ fn run_headless(cli: Cli) -> Result<(), String> {
     if let Some(l) = cli.loop_frames {
         par.loop_frames = l;
     }
+    if let Some(m) = cli.loop_mode {
+        par.loop_mode = m;
+    }
+    if let Some(b) = cli.loop_blend {
+        par.loop_blend_frames = b;
+    }
+    // Animation CLI parity (issues #8/#12): keys are added after
+    // preset/--set values, so they coexist with authored tracks.
+    for spec in &cli.keyframes {
+        let (field, frame, value) = parse_keyframe_spec(spec)?;
+        if !par.add_key(&field, frame, value) {
+            return Err(format!(
+                "--keyframe: unknown/non-animatable field '{field}' (use the names \
+                 listed in --help; emitter indices must exist)"
+            ));
+        }
+    }
+    for spec in &cli.path_keys {
+        let (emitter, frame, position) = parse_path_key_spec(spec)?;
+        let Some(e) = par.emitters.get_mut(emitter) else {
+            return Err(format!(
+                "--path-key: emitter {emitter} does not exist (preset has {})",
+                par.emitters.len()
+            ));
+        };
+        e.path.push(params::PathKey { frame, position });
+    }
     if cli.transparent {
         par.transparent_background = true;
     }
@@ -1835,7 +1968,11 @@ fn run_headless(cli: Cli) -> Result<(), String> {
         );
         let t0 = Instant::now();
         for _ in 0..cli.warmup {
-            engine.step(&par, dt);
+            // Keyframe tracks are evaluated for the frame being produced
+            // (issue #12); warmup is a normal forward run, but loop
+            // resets stay off until the export loop starts.
+            let eval = par.evaluated_at(engine.sim_frame.wrapping_add(1) as f32);
+            engine.step(&eval, dt);
         }
         eprintln!(
             "warmup done in {:.1}s (sim t={:.2}s)",
@@ -1852,10 +1989,11 @@ fn run_headless(cli: Cli) -> Result<(), String> {
         if let Some(snap) = &snapshot_path {
             let fmt = cli.out_format.unwrap_or_default();
             let snap_path = snap.with_extension(fmt.extension());
+            let eval = par.evaluated_at(engine.sim_frame as f32);
             if fmt == ui::ExportFormat::Exr {
                 // Linear HDR half-float path (issue #17).
                 let half =
-                    capture_exr_frame(&mut engine, &par, &camera, width, height, steps_override)?;
+                    capture_exr_frame(&mut engine, &eval, &camera, width, height, steps_override)?;
                 exr::write_exr(&snap_path, &half, width, height)?;
             } else {
                 let mut encoder =
@@ -1866,7 +2004,7 @@ fn run_headless(cli: Cli) -> Result<(), String> {
                         });
                 engine.encode_volume(
                     &mut encoder,
-                    &par,
+                    &eval,
                     &camera,
                     &view,
                     (width, height),
@@ -1884,7 +2022,7 @@ fn run_headless(cli: Cli) -> Result<(), String> {
             eprintln!("snapshot saved: {}", snap_path.display());
             if let Some(vdb_out) = &vdb_path {
                 let path = vdb_frame_path(vdb_out, 0, 1);
-                write_vdb_from_engine(&engine, &path, &par)?;
+                write_vdb_from_engine(&engine, &path, &eval)?;
                 eprintln!("vdb saved: {}", path.display());
             }
             continue;
@@ -1922,10 +2060,13 @@ fn run_headless(cli: Cli) -> Result<(), String> {
                 None
             };
         for f in 0..cli.frames {
+            // Render/capture the state after `sim_frame` steps using
+            // tracks evaluated at that same frame (issue #12).
+            let eval = par.evaluated_at(engine.sim_frame as f32);
             if let Some(vdb_out) = &vdb_path {
                 // VDB mode: export fields per frame (no raster render needed).
                 let path = vdb_frame_path(vdb_out, f, cli.frames);
-                write_vdb_from_engine(&engine, &path, &par)?;
+                write_vdb_from_engine(&engine, &path, &eval)?;
                 if f % 20 == 0 || f + 1 == cli.frames {
                     eprintln!(
                         "vdb frame {}/{} -> {} ({:.1}s elapsed)",
@@ -1935,16 +2076,14 @@ fn run_headless(cli: Cli) -> Result<(), String> {
                         t0.elapsed().as_secs_f32()
                     );
                 }
-                engine.step(&par, dt);
-                if par.loop_frames > 0 && (f + 1) % par.loop_frames == 0 {
-                    engine.reset();
-                }
+                let step_params = par.evaluated_at(engine.sim_frame.wrapping_add(1) as f32);
+                engine.step_looped(&step_params, dt);
                 continue;
             }
             if out_fmt == ui::ExportFormat::Exr {
                 // Linear HDR half-float capture (issue #17).
                 let half =
-                    capture_exr_frame(&mut engine, &par, &camera, width, height, steps_override)?;
+                    capture_exr_frame(&mut engine, &eval, &camera, width, height, steps_override)?;
                 if let Some(packer) = flip_packer16.as_mut() {
                     packer.push_frame(&half)?;
                 } else {
@@ -1960,7 +2099,7 @@ fn run_headless(cli: Cli) -> Result<(), String> {
                         });
                 engine.encode_volume(
                     &mut encoder,
-                    &par,
+                    &eval,
                     &camera,
                     &view,
                     (width, height),
@@ -1988,10 +2127,8 @@ fn run_headless(cli: Cli) -> Result<(), String> {
                     t0.elapsed().as_secs_f32()
                 );
             }
-            engine.step(&par, dt);
-            if par.loop_frames > 0 && (f + 1) % par.loop_frames == 0 {
-                engine.reset();
-            }
+            let step_params = par.evaluated_at(engine.sim_frame.wrapping_add(1) as f32);
+            engine.step_looped(&step_params, dt);
         }
         if let Some(packer) = flip_packer {
             let (total_w, total_h) = (packer.total_w(), packer.total_h());
@@ -2381,9 +2518,10 @@ impl Runtime {
             let dir = params::user_exports_dir();
             let _ = std::fs::create_dir_all(&dir);
             let path = dir.join(format!("snapshot_{}.exr", stamp()));
+            let eval = self.app.params.evaluated_at(self.engine.sim_frame as f32);
             match capture_exr_frame(
                 &mut self.engine,
-                &self.app.params,
+                &eval,
                 &self.camera,
                 w,
                 h,
@@ -2419,15 +2557,13 @@ impl Runtime {
         }
     }
 
-    /// Step the sim once, then hard-reset if the repeat-loop bound
-    /// was reached (issue #11). Never during sequence export — a
-    /// mid-export pop would corrupt the linear capture.
+    /// Step the sim once with the current loop policy (issue #11).
+    /// Repeat hard-resets at the bound; seamless crossfades into the
+    /// saved loop-start state, which is safe during sequence export.
     fn step_and_maybe_loop(&mut self, frame_dt: f32) {
-        self.engine.step(&self.app.params, frame_dt);
-        let lf = self.app.params.loop_frames;
-        if self.export_remaining == 0 && lf > 0 && self.engine.sim_frame >= lf as u64 {
-            self.engine.reset();
-        }
+        let frame = self.engine.sim_frame.wrapping_add(1);
+        let eval = self.app.params.evaluated_at(frame as f32);
+        self.engine.step_looped(&eval, frame_dt);
     }
 
     fn redraw(&mut self) {
@@ -2700,7 +2836,8 @@ impl Runtime {
             let dir = params::user_exports_dir();
             let _ = std::fs::create_dir_all(&dir);
             let path = dir.join(format!("volumetric_{}.vdb", stamp()));
-            match write_vdb_from_engine(&self.engine, &path, &self.app.params) {
+            let eval = self.app.params.evaluated_at(self.engine.sim_frame as f32);
+            match write_vdb_from_engine(&self.engine, &path, &eval) {
                 Ok(()) => {
                     self.app.status = format!("OpenVDB exported: {}", path.display());
                 }
@@ -2768,7 +2905,7 @@ impl Runtime {
         if let Some((tex, w, h)) = &self.offscreen {
             let (w, h) = (*w, *h);
             let tex_view = tex.create_view(&wgpu::TextureViewDescriptor::default());
-            let mut vp_params = self.app.params.clone();
+            let mut vp_params = self.app.params.evaluated_at(self.engine.sim_frame as f32);
             if backplate_on {
                 vp_params.transparent_background = true;
             }
@@ -2894,9 +3031,10 @@ impl Runtime {
             let path = self
                 .export_dir
                 .join(format!("frame_{:04}.exr", self.export_counter));
+            let eval = self.app.params.evaluated_at(self.engine.sim_frame as f32);
             let saved = capture_exr_frame(
                 &mut self.engine,
-                &self.app.params,
+                &eval,
                 &self.camera,
                 w,
                 h,
@@ -3043,50 +3181,10 @@ impl Runtime {
         }
     }
 
-    /// Wheel/pinch zoom.  With "Zoom to mouse cursor" (Blender default in
-    /// recent versions) the orbit target shifts towards the world point
-    /// under the cursor so that point stays under the cursor while zooming.
+    /// Wheel/pinch zoom, always centred on the current orbit target
+    /// (Blender default). The old zoom-to-cursor checkbox was removed
+    /// in issue #34: its toggle never actually changed the behaviour.
     fn wheel_zoom(&mut self, factor: f32) {
-        if !self.app.zoom_to_cursor {
-            self.camera.zoom(factor);
-            return;
-        }
-        let ppp = self.window.scale_factor() as f32;
-        let vr = self.app.viewport_rect;
-        let (vx, vy) = (vr.min.x * ppp, vr.min.y * ppp);
-        let (vw, vh) = ((vr.width() * ppp).max(1.0), (vr.height() * ppp).max(1.0));
-        let (cx, cy) = self.app.cursor_phys;
-        let ndc = [(cx - vx) / vw * 2.0 - 1.0, 1.0 - (cy - vy) / vh * 2.0];
-        let (fwd, right, up) = self.camera.basis();
-        let eye = self.camera.eye();
-        let tan_half = (self.app.params.camera_fov_deg * 0.5).to_radians().tan();
-        let aspect = vw / vh;
-        let mut rd = [
-            fwd[0] + right[0] * ndc[0] * tan_half * aspect + up[0] * ndc[1] * tan_half,
-            fwd[1] + right[1] * ndc[0] * tan_half * aspect + up[1] * ndc[1] * tan_half,
-            fwd[2] + right[2] * ndc[0] * tan_half * aspect + up[2] * ndc[1] * tan_half,
-        ];
-        let rl = (rd[0] * rd[0] + rd[1] * rd[1] + rd[2] * rd[2])
-            .sqrt()
-            .max(1e-9);
-        for v in &mut rd {
-            *v /= rl;
-        }
-        // Intersect the cursor ray with the target's horizontal plane.
-        let ty = self.camera.goal.target[1];
-        if rd[1].abs() > 1e-4 {
-            let t = (ty - eye[1]) / rd[1];
-            if t > 0.0 {
-                let mut p = [eye[0] + rd[0] * t, ty, eye[2] + rd[2] * t];
-                // Keep the pivot near the domain so zooming at the floor
-                // far away can't fling the target across the scene.
-                let d = self.app.params.domain();
-                p[0] = p[0].clamp(-d, 2.0 * d);
-                p[2] = p[2].clamp(-d, 2.0 * d);
-                self.camera.zoom_toward_point(p, factor);
-                return;
-            }
-        }
         self.camera.zoom(factor);
     }
 
@@ -3413,7 +3511,8 @@ fn main() {
 mod tests {
     use super::{
         Cli, adaptive_scale_floor, apply_set_overrides, build_variations, camera_from_cli,
-        composite_backplate, encode_tga, load_camera_file, swizzle_velocity, variation_path,
+        composite_backplate, encode_tga, load_camera_file, parse_keyframe_spec,
+        parse_path_key_spec, swizzle_velocity, variation_path,
     };
     use crate::camera::{Camera, CameraFile};
     use crate::params::Params;
@@ -3453,6 +3552,43 @@ mod tests {
         let mut p = Params::default();
         apply_set_overrides(&mut p, &["loop_frames=90".to_string()]).expect("loop override");
         assert_eq!(p.loop_frames, 90);
+    }
+
+    #[test]
+    fn set_override_applies_loop_mode_and_blend() {
+        let mut p = Params::default();
+        apply_set_overrides(
+            &mut p,
+            &[
+                "loop_mode=\"seamless\"".to_string(),
+                "loop_blend_frames=6".to_string(),
+            ],
+        )
+        .expect("loop mode override");
+        assert_eq!(p.loop_mode, crate::params::LoopMode::Seamless);
+        assert_eq!(p.loop_blend_frames, 6);
+    }
+
+    #[test]
+    fn keyframe_and_path_specs_parse_and_reject_bad_input() {
+        assert_eq!(
+            parse_keyframe_spec("flame_intensity@30=4.5").unwrap(),
+            ("flame_intensity".to_string(), 30, 4.5)
+        );
+        assert_eq!(
+            parse_keyframe_spec("wind.x@0=-2").unwrap(),
+            ("wind.x".to_string(), 0, -2.0)
+        );
+        assert!(parse_keyframe_spec("flame_intensity=4").is_err());
+        assert!(parse_keyframe_spec("flame_intensity@x=4").is_err());
+        assert!(parse_keyframe_spec("flame_intensity@1=NaN").is_err());
+
+        let (e, f, p) = parse_path_key_spec("0@12=1.5,-2,3").unwrap();
+        assert_eq!((e, f), (0, 12));
+        assert_eq!(p, [1.5, -2.0, 3.0]);
+        assert!(parse_path_key_spec("0@1=1,2").is_err());
+        assert!(parse_path_key_spec("0@1=1,2,x").is_err());
+        assert!(parse_path_key_spec("nope@1=1,2,3").is_err());
     }
 
     #[test]

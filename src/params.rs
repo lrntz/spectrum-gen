@@ -23,6 +23,96 @@ pub const MAX_FORCES: usize = 8;
 pub const MAX_COLLIDERS: usize = 4;
 /// Maximum point lights the render shaders accept (issue #15 phase 2).
 pub const MAX_POINT_LIGHTS: usize = 4;
+/// Maximum path keys per emitter (issue #8).
+pub const MAX_PATH_KEYS: usize = 64;
+/// Maximum keyframe tracks per preset (issue #12).
+pub const MAX_TRACKS: usize = 64;
+/// Maximum keys per keyframe track (issue #12).
+pub const MAX_TRACK_KEYS: usize = 256;
+
+/// Playback loop behaviour when `Params.loop_frames > 0` (issue #11).
+/// `Repeat` is the legacy hard reset; `Seamless` crossfades the last
+/// `loop_blend_frames` frames into the saved loop-start state so the
+/// last -> first frame transition is continuous.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LoopMode {
+    #[default]
+    Repeat,
+    Seamless,
+}
+
+impl LoopMode {
+    pub const ALL: [LoopMode; 2] = [LoopMode::Repeat, LoopMode::Seamless];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            LoopMode::Repeat => "Repeat (hard restart)",
+            LoopMode::Seamless => "Seamless (crossfade)",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        match text.trim().to_lowercase().as_str() {
+            "repeat" => Some(LoopMode::Repeat),
+            "seamless" => Some(LoopMode::Seamless),
+            _ => None,
+        }
+    }
+}
+
+/// One key in an emitter animation path (issue #8): the emitter centre
+/// is `position` at timeline frame `frame`. Positions are absolute
+/// world units (same convention as `Emitter.position`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PathKey {
+    pub frame: u32,
+    pub position: [f32; 3],
+}
+
+/// Interpolation for a keyframe segment (issue #12). The mode on the
+/// **left** key controls the segment to the next key. `Constant` holds
+/// until the next key; `Smooth` is a smoothstep ease.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum KeyInterp {
+    #[default]
+    Linear,
+    Constant,
+    Smooth,
+}
+
+impl KeyInterp {
+    pub const ALL: [KeyInterp; 3] = [KeyInterp::Linear, KeyInterp::Constant, KeyInterp::Smooth];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            KeyInterp::Linear => "Linear",
+            KeyInterp::Constant => "Constant",
+            KeyInterp::Smooth => "Smooth",
+        }
+    }
+}
+
+/// A single scalar keyframe (issue #12).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Keyframe {
+    pub frame: u32,
+    pub value: f32,
+    #[serde(default)]
+    pub interp: KeyInterp,
+}
+
+/// Per-field scalar animation track (issue #12). `field` uses stable
+/// names (`flame_intensity`, `wind.x`, `emitter0.rate`, ...); see
+/// `Params::animatable_fields()`. Unknown fields are ignored on
+/// evaluation so newer presets still load in older builds.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ParamTrack {
+    pub field: String,
+    #[serde(default)]
+    pub keys: Vec<Keyframe>,
+}
 
 fn default_point_color() -> [f32; 3] {
     [1.0, 0.75, 0.45]
@@ -360,6 +450,20 @@ pub struct Emitter {
     pub temp: f32,
     /// Tangential swirl velocity added at the emitter.
     pub swirl: f32,
+    /// Optional animated centre path (issue #8). Empty = use
+    /// `position` exactly as before. Keys are sorted by frame in
+    /// `Params::clamp()`; the emitter follows a Catmull-Rom curve and
+    /// injects its path velocity scaled by `path_inherit_velocity`.
+    #[serde(default)]
+    pub path: Vec<PathKey>,
+    /// How much of the path velocity (world units/s) is injected into
+    /// the flow inside the emitter volume (0 = ignore motion, 1 = full).
+    #[serde(default = "default_path_inherit")]
+    pub path_inherit_velocity: f32,
+}
+
+fn default_path_inherit() -> f32 {
+    1.0
 }
 
 fn default_emitter_height() -> f32 {
@@ -379,6 +483,8 @@ impl Default for Emitter {
             smoke: 1.1,
             temp: 1.0,
             swirl: 0.6,
+            path: Vec::new(),
+            path_inherit_velocity: default_path_inherit(),
         }
     }
 }
@@ -404,8 +510,104 @@ impl Emitter {
             smoke,
             temp,
             swirl,
+            path: Vec::new(),
+            path_inherit_velocity: default_path_inherit(),
         }
     }
+
+    /// Position + velocity (world units/s) on the emitter's animation
+    /// path at timeline `frame`. Returns `None` for a static emitter
+    /// (empty path), so callers keep the legacy packing path exactly.
+    /// Keys must be sorted (guaranteed by `Params::clamp()` and the
+    /// path editor).
+    pub fn sample_path(&self, frame: f32, fps: f32) -> Option<([f32; 3], [f32; 3])> {
+        if self.path.is_empty() {
+            return None;
+        }
+        let fps = if fps.is_finite() && fps > 0.0 {
+            fps
+        } else {
+            60.0
+        };
+        if self.path.len() == 1 {
+            return Some((self.path[0].position, [0.0; 3]));
+        }
+        let first = &self.path[0];
+        let last = &self.path[self.path.len() - 1];
+        if frame <= first.frame as f32 {
+            return Some((first.position, [0.0; 3]));
+        }
+        if frame >= last.frame as f32 {
+            return Some((last.position, [0.0; 3]));
+        }
+        // Find the segment [a, b] containing `frame`.
+        let mut seg = 0usize;
+        for i in 0..self.path.len() - 1 {
+            if frame >= self.path[i].frame as f32 && frame < self.path[i + 1].frame as f32 {
+                seg = i;
+                break;
+            }
+        }
+        let a = &self.path[seg];
+        let b = &self.path[seg + 1];
+        let span = (b.frame as f32 - a.frame as f32).max(1.0);
+        let t = ((frame - a.frame as f32) / span).clamp(0.0, 1.0);
+        let p1 = a.position;
+        let p2 = b.position;
+        let p0 = if seg == 0 {
+            [
+                2.0 * p1[0] - p2[0],
+                2.0 * p1[1] - p2[1],
+                2.0 * p1[2] - p2[2],
+            ]
+        } else {
+            self.path[seg - 1].position
+        };
+        let p3 = if seg + 2 < self.path.len() {
+            self.path[seg + 2].position
+        } else {
+            [
+                2.0 * p2[0] - p1[0],
+                2.0 * p2[1] - p1[1],
+                2.0 * p2[2] - p1[2],
+            ]
+        };
+        let (pos, deriv) = catmull_rom(p0, p1, p2, p3, t);
+        // derivative is per normalised segment t; convert to world/s.
+        let scale = fps / span;
+        let vel = [deriv[0] * scale, deriv[1] * scale, deriv[2] * scale];
+        Some((pos, vel))
+    }
+}
+
+/// Catmull-Rom position and analytic derivative at `t` in 0..=1.
+fn catmull_rom(
+    p0: [f32; 3],
+    p1: [f32; 3],
+    p2: [f32; 3],
+    p3: [f32; 3],
+    t: f32,
+) -> ([f32; 3], [f32; 3]) {
+    let t2 = t * t;
+    let t3 = t2 * t;
+    let mut pos = [0.0f32; 3];
+    let mut der = [0.0f32; 3];
+    for i in 0..3 {
+        let a = p0[i];
+        let b = p1[i];
+        let c = p2[i];
+        let d = p3[i];
+        pos[i] = 0.5
+            * (2.0 * b
+                + (-a + c) * t
+                + (2.0 * a - 5.0 * b + 4.0 * c - d) * t2
+                + (-a + 3.0 * b - 3.0 * c + d) * t3);
+        der[i] = 0.5
+            * ((-a + c)
+                + 2.0 * (2.0 * a - 5.0 * b + 4.0 * c - d) * t
+                + 3.0 * (-a + 3.0 * b - 3.0 * c + d) * t2);
+    }
+    (pos, der)
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -435,6 +637,16 @@ pub struct Params {
     /// a clean restart (issue #11); seamless crossfade is deferred.
     #[serde(default)]
     pub loop_frames: u32,
+    /// Loop behaviour (issue #11). Default `Repeat` reproduces the
+    /// previous hard-reset behaviour for old presets.
+    #[serde(default)]
+    pub loop_mode: LoopMode,
+    /// Seamless mode only: number of frames before the loop end over
+    /// which the current fields are crossfaded into the saved
+    /// loop-start state (0 = snap at the seam). Clamped to the loop
+    /// length; default 12.
+    #[serde(default = "default_loop_blend_frames")]
+    pub loop_blend_frames: u32,
     /// Buoyant acceleration of hot gas (world units/s² at temp = 1).
     pub buoyancy: f32,
     /// Vorticity confinement strength (keeps small eddies alive).
@@ -579,6 +791,9 @@ pub struct Params {
     /// alpha = 1). Empty = packing off. At most 4 entries.
     #[serde(default)]
     pub pass_pack: Vec<String>,
+    // ---- keyframed parameters (issue #12; empty = static values) ----
+    #[serde(default)]
+    pub tracks: Vec<ParamTrack>,
 }
 
 /// Selectable render pass names (issue #16), beauty first.
@@ -643,6 +858,10 @@ fn default_fps() -> f32 {
     60.0
 }
 
+fn default_loop_blend_frames() -> u32 {
+    12
+}
+
 fn default_domain_size() -> f32 {
     DOMAIN_SIZE
 }
@@ -682,6 +901,8 @@ impl Default for Params {
             time_scale: 1.0,
             fps: default_fps(),
             loop_frames: 0,
+            loop_mode: LoopMode::Repeat,
+            loop_blend_frames: default_loop_blend_frames(),
             buoyancy: 5.5,
             vorticity: 1.5,
             drag: 0.30,
@@ -735,6 +956,7 @@ impl Default for Params {
             vdb_threshold: 0.0,
             render_pass: default_render_pass(),
             pass_pack: Vec::new(),
+            tracks: Vec::new(),
         }
     }
 }
@@ -756,6 +978,7 @@ impl Params {
         }
         self.fps = self.fps.clamp(12.0, 240.0);
         self.loop_frames = self.loop_frames.min(3600);
+        self.loop_blend_frames = self.loop_blend_frames.min(120);
         self.buoyancy = self.buoyancy.clamp(0.0, 16.0);
         self.vorticity = self.vorticity.clamp(0.0, 6.0);
         self.drag = self.drag.clamp(0.0, 1.0);
@@ -817,7 +1040,50 @@ impl Params {
             e.smoke = e.smoke.clamp(0.0, 12.0);
             e.temp = e.temp.clamp(0.0, 2.0);
             e.swirl = e.swirl.clamp(0.0, 8.0);
+            e.path_inherit_velocity = e.path_inherit_velocity.clamp(0.0, 4.0);
+            e.path.retain(|k| k.position.iter().all(|p| p.is_finite()));
+            for k in &mut e.path {
+                for p in &mut k.position {
+                    *p = p.clamp(-1.0, self.domain_size + 1.0);
+                }
+                k.position[1] = k.position[1].clamp(0.0, self.domain_size);
+            }
+            e.path.truncate(MAX_PATH_KEYS);
+            e.path.sort_by_key(|k| k.frame);
+            // Duplicate frames: keep the *last* key (the path editor
+            // replaces in-place; hand-edited JSON may duplicate).
+            let mut dedup: Vec<PathKey> = Vec::with_capacity(e.path.len());
+            for k in e.path.drain(..) {
+                if let Some(last) = dedup.last_mut()
+                    && last.frame == k.frame
+                {
+                    *last = k;
+                    continue;
+                }
+                dedup.push(k);
+            }
+            e.path = dedup;
         }
+        self.tracks.truncate(MAX_TRACKS);
+        for t in &mut self.tracks {
+            t.field = t.field.trim().to_string();
+            t.keys.retain(|k| k.value.is_finite());
+            t.keys.truncate(MAX_TRACK_KEYS);
+            t.keys.sort_by_key(|k| k.frame);
+            let mut dedup: Vec<Keyframe> = Vec::with_capacity(t.keys.len());
+            for k in t.keys.drain(..) {
+                if let Some(last) = dedup.last_mut()
+                    && last.frame == k.frame
+                {
+                    *last = k;
+                    continue;
+                }
+                dedup.push(k);
+            }
+            t.keys = dedup;
+        }
+        self.tracks
+            .retain(|t| !t.field.is_empty() && !t.keys.is_empty());
         self.forces.truncate(MAX_FORCES);
         for f in &mut self.forces {
             for p in &mut f.position {
@@ -882,6 +1148,263 @@ impl Params {
         self.pass_pack
             .retain(|c| PASS_CHANNELS.contains(&c.as_str()));
         self.pass_pack.truncate(4);
+    }
+
+    /// Scalar fields that can be animated with keyframe tracks
+    /// (issue #12). Emitter fields are appended per emitter by
+    /// `animatable_fields()`.
+    pub const ANIMATABLE_GLOBAL_FIELDS: [&'static str; 23] = [
+        "buoyancy",
+        "vorticity",
+        "drag",
+        "turbulence",
+        "turbulence_scale",
+        "turbulence_speed",
+        "smoke_dissipation",
+        "fuel_dissipation",
+        "temp_cooling",
+        "burn_rate",
+        "heat_release",
+        "smoke_yield",
+        "flame_intensity",
+        "flame_bias",
+        "flame_threshold",
+        "smoke_density",
+        "smoke_flame_light",
+        "ambient_light",
+        "sun_light",
+        "exposure",
+        "wind.x",
+        "wind.y",
+        "wind.z",
+    ];
+
+    /// Emitter properties addressable as `emitter<N>.<prop>`.
+    pub const ANIMATABLE_EMITTER_FIELDS: [&'static str; 7] =
+        ["rate", "fuel", "smoke", "temp", "swirl", "radius", "height"];
+
+    /// All field names valid for the current emitter count, in UI
+    /// order (globals first).
+    pub fn animatable_fields(&self) -> Vec<String> {
+        let mut out: Vec<String> = Self::ANIMATABLE_GLOBAL_FIELDS
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        for i in 0..self.emitters.len() {
+            for prop in Self::ANIMATABLE_EMITTER_FIELDS {
+                out.push(format!("emitter{i}.{prop}"));
+            }
+        }
+        out
+    }
+
+    /// Split `emitter<N>.<prop>` into its parts.
+    fn parse_emitter_field(field: &str) -> Option<(usize, &str)> {
+        let rest = field.strip_prefix("emitter")?;
+        let (idx, prop) = rest.split_once('.')?;
+        let idx = idx.parse::<usize>().ok()?;
+        if !Self::ANIMATABLE_EMITTER_FIELDS.contains(&prop) {
+            return None;
+        }
+        Some((idx, prop))
+    }
+
+    /// True when `field` is an animatable name (emitter indices must
+    /// exist in the current emitter list).
+    pub fn is_animatable_field(&self, field: &str) -> bool {
+        if Self::ANIMATABLE_GLOBAL_FIELDS.contains(&field) {
+            return true;
+        }
+        match Self::parse_emitter_field(field) {
+            Some((idx, _)) => idx < self.emitters.len(),
+            None => false,
+        }
+    }
+
+    /// Current (base, un-keyframed) value of an animatable field.
+    pub fn field_value(&self, field: &str) -> Option<f32> {
+        let v = match field {
+            "buoyancy" => self.buoyancy,
+            "vorticity" => self.vorticity,
+            "drag" => self.drag,
+            "turbulence" => self.turbulence,
+            "turbulence_scale" => self.turbulence_scale,
+            "turbulence_speed" => self.turbulence_speed,
+            "smoke_dissipation" => self.smoke_dissipation,
+            "fuel_dissipation" => self.fuel_dissipation,
+            "temp_cooling" => self.temp_cooling,
+            "burn_rate" => self.burn_rate,
+            "heat_release" => self.heat_release,
+            "smoke_yield" => self.smoke_yield,
+            "flame_intensity" => self.flame_intensity,
+            "flame_bias" => self.flame_bias,
+            "flame_threshold" => self.flame_threshold,
+            "smoke_density" => self.smoke_density,
+            "smoke_flame_light" => self.smoke_flame_light,
+            "ambient_light" => self.ambient_light,
+            "sun_light" => self.sun_light,
+            "exposure" => self.exposure,
+            "wind.x" => self.wind[0],
+            "wind.y" => self.wind[1],
+            "wind.z" => self.wind[2],
+            other => {
+                let (idx, prop) = Self::parse_emitter_field(other)?;
+                let e = self.emitters.get(idx)?;
+                match prop {
+                    "rate" => e.rate,
+                    "fuel" => e.fuel,
+                    "smoke" => e.smoke,
+                    "temp" => e.temp,
+                    "swirl" => e.swirl,
+                    "radius" => e.radius,
+                    "height" => e.height,
+                    _ => return None,
+                }
+            }
+        };
+        Some(v)
+    }
+
+    /// Write an animatable field (used by track evaluation). Returns
+    /// false for unknown fields or out-of-range emitter indices.
+    fn set_field_value(&mut self, field: &str, value: f32) -> bool {
+        match field {
+            "buoyancy" => self.buoyancy = value,
+            "vorticity" => self.vorticity = value,
+            "drag" => self.drag = value,
+            "turbulence" => self.turbulence = value,
+            "turbulence_scale" => self.turbulence_scale = value,
+            "turbulence_speed" => self.turbulence_speed = value,
+            "smoke_dissipation" => self.smoke_dissipation = value,
+            "fuel_dissipation" => self.fuel_dissipation = value,
+            "temp_cooling" => self.temp_cooling = value,
+            "burn_rate" => self.burn_rate = value,
+            "heat_release" => self.heat_release = value,
+            "smoke_yield" => self.smoke_yield = value,
+            "flame_intensity" => self.flame_intensity = value,
+            "flame_bias" => self.flame_bias = value,
+            "flame_threshold" => self.flame_threshold = value,
+            "smoke_density" => self.smoke_density = value,
+            "smoke_flame_light" => self.smoke_flame_light = value,
+            "ambient_light" => self.ambient_light = value,
+            "sun_light" => self.sun_light = value,
+            "exposure" => self.exposure = value,
+            "wind.x" => self.wind[0] = value,
+            "wind.y" => self.wind[1] = value,
+            "wind.z" => self.wind[2] = value,
+            other => {
+                let Some((idx, prop)) = Self::parse_emitter_field(other) else {
+                    return false;
+                };
+                let Some(e) = self.emitters.get_mut(idx) else {
+                    return false;
+                };
+                match prop {
+                    "rate" => e.rate = value,
+                    "fuel" => e.fuel = value,
+                    "smoke" => e.smoke = value,
+                    "temp" => e.temp = value,
+                    "swirl" => e.swirl = value,
+                    "radius" => e.radius = value,
+                    "height" => e.height = value,
+                    _ => return false,
+                }
+            }
+        }
+        true
+    }
+
+    /// Add/replace a keyframe at `frame` for `field` (issue #12).
+    /// Returns false when the field is not animatable.
+    pub fn add_key(&mut self, field: &str, frame: u32, value: f32) -> bool {
+        if !self.is_animatable_field(field) || !value.is_finite() {
+            return false;
+        }
+        let pos = self.tracks.iter().position(|t| t.field == field);
+        if let Some(pos) = pos {
+            let track = &mut self.tracks[pos];
+            track.keys.retain(|k| k.frame != frame);
+            track.keys.push(Keyframe {
+                frame,
+                value,
+                interp: KeyInterp::Linear,
+            });
+            track.keys.sort_by_key(|k| k.frame);
+        } else {
+            if self.tracks.len() >= MAX_TRACKS {
+                return false;
+            }
+            self.tracks.push(ParamTrack {
+                field: field.to_string(),
+                keys: vec![Keyframe {
+                    frame,
+                    value,
+                    interp: KeyInterp::Linear,
+                }],
+            });
+        }
+        true
+    }
+
+    /// Evaluate a sorted key list at `frame` (endpoints hold).
+    fn eval_track(keys: &[Keyframe], frame: f32) -> Option<f32> {
+        let first = keys.first()?;
+        let last = keys.last()?;
+        if frame <= first.frame as f32 {
+            return Some(first.value);
+        }
+        if frame >= last.frame as f32 {
+            return Some(last.value);
+        }
+        for i in 0..keys.len() - 1 {
+            let a = &keys[i];
+            let b = &keys[i + 1];
+            if frame >= a.frame as f32 && frame < b.frame as f32 {
+                let span = (b.frame as f32 - a.frame as f32).max(1.0);
+                let mut t = ((frame - a.frame as f32) / span).clamp(0.0, 1.0);
+                if a.interp == KeyInterp::Smooth {
+                    t = t * t * (3.0 - 2.0 * t);
+                }
+                return Some(match a.interp {
+                    KeyInterp::Constant => a.value,
+                    KeyInterp::Linear | KeyInterp::Smooth => a.value + (b.value - a.value) * t,
+                });
+            }
+        }
+        Some(last.value)
+    }
+
+    /// Apply all tracks to the base values in-place at `frame`.
+    /// Values are clamped afterwards, so a keyed value cannot escape
+    /// the same ranges as the GUI sliders.
+    pub fn apply_tracks(&mut self, frame: f32) {
+        if self.tracks.is_empty() || !frame.is_finite() {
+            return;
+        }
+        let values: Vec<(String, f32)> = self
+            .tracks
+            .iter()
+            .filter_map(|t| {
+                let v = Self::eval_track(&t.keys, frame)?;
+                v.is_finite().then(|| (t.field.clone(), v))
+            })
+            .collect();
+        for (field, value) in values {
+            self.set_field_value(&field, value);
+        }
+    }
+
+    /// Clone with keyframe tracks evaluated at `frame` (issue #12).
+    /// Empty tracks return a plain clone, so static scenes are
+    /// bit-identical to previous releases.
+    pub fn evaluated_at(&self, frame: f32) -> Params {
+        if self.tracks.is_empty() {
+            return self.clone();
+        }
+        let mut p = self.clone();
+        p.apply_tracks(frame);
+        p.clamp();
+        p
     }
 
     /// Numeric id of the selected render pass for the render uniform
@@ -2138,5 +2661,179 @@ mod tests {
         }
         p.clamp();
         assert_eq!(p.emitters.len(), MAX_EMITTERS);
+    }
+
+    #[test]
+    fn path_sampling_endpoints_and_velocity() {
+        let mut e = Emitter::default();
+        assert!(e.sample_path(0.0, 60.0).is_none(), "static emitter");
+        e.path = vec![
+            PathKey {
+                frame: 0,
+                position: [1.0, 0.2, 1.0],
+            },
+            PathKey {
+                frame: 10,
+                position: [5.0, 0.2, 1.0],
+            },
+        ];
+        let (p0, v0) = e.sample_path(0.0, 60.0).unwrap();
+        assert_eq!(p0, [1.0, 0.2, 1.0]);
+        assert_eq!(v0, [0.0; 3], "position holds before the first key");
+        let (pm, vm) = e.sample_path(5.0, 60.0).unwrap();
+        assert!((pm[0] - 3.0).abs() < 1e-5, "midpoint of a linear path");
+        // 4 world units over 10 frames at 60 fps = 24 world/s.
+        assert!((vm[0] - 24.0).abs() < 1e-4, "got vel {:?}", vm);
+        let (p1, v1) = e.sample_path(20.0, 60.0).unwrap();
+        assert_eq!(p1, [5.0, 0.2, 1.0]);
+        assert_eq!(v1, [0.0; 3], "position holds after the last key");
+    }
+
+    #[test]
+    fn path_clamp_sorts_dedups_and_keeps_last_key() {
+        let mut p = Params::default();
+        p.emitters[0].path = vec![
+            PathKey {
+                frame: 20,
+                position: [2.0, 1.0, 2.0],
+            },
+            PathKey {
+                frame: 10,
+                position: [1.0, 1.0, 1.0],
+            },
+            PathKey {
+                frame: 20,
+                position: [3.0, 1.0, 3.0],
+            },
+        ];
+        p.clamp();
+        let keys = &p.emitters[0].path;
+        assert_eq!(keys.len(), 2);
+        assert_eq!(keys[0].frame, 10);
+        assert_eq!(keys[1].frame, 20);
+        assert_eq!(keys[1].position, [3.0, 1.0, 3.0]);
+    }
+
+    #[test]
+    fn keyframe_tracks_evaluate_and_leave_base_untouched() {
+        let mut p = Params::default();
+        p.flame_intensity = 2.0;
+        p.tracks.push(ParamTrack {
+            field: "flame_intensity".to_string(),
+            keys: vec![
+                Keyframe {
+                    frame: 0,
+                    value: 1.0,
+                    interp: KeyInterp::Linear,
+                },
+                Keyframe {
+                    frame: 10,
+                    value: 5.0,
+                    interp: KeyInterp::Linear,
+                },
+            ],
+        });
+        assert!((p.evaluated_at(-5.0).flame_intensity - 1.0).abs() < 1e-6);
+        assert!((p.evaluated_at(0.0).flame_intensity - 1.0).abs() < 1e-6);
+        assert!((p.evaluated_at(5.0).flame_intensity - 3.0).abs() < 1e-6);
+        assert!((p.evaluated_at(10.0).flame_intensity - 5.0).abs() < 1e-6);
+        assert!((p.evaluated_at(50.0).flame_intensity - 5.0).abs() < 1e-6);
+        assert!(
+            (p.flame_intensity - 2.0).abs() < 1e-6,
+            "base params stay authored"
+        );
+
+        p.tracks[0].keys[0].interp = KeyInterp::Constant;
+        assert!((p.evaluated_at(9.0).flame_intensity - 1.0).abs() < 1e-6);
+
+        p.tracks[0].keys[0].interp = KeyInterp::Smooth;
+        let smooth = p.evaluated_at(2.5).flame_intensity;
+        assert!(
+            smooth > 1.0 && smooth < 2.0,
+            "smoothstep is below linear at t=0.25 (got {smooth})"
+        );
+    }
+
+    #[test]
+    fn add_key_replaces_same_frame_and_validates_field() {
+        let mut p = Params::default();
+        assert!(p.add_key("flame_intensity", 10, 5.0));
+        assert!(p.add_key("flame_intensity", 0, 1.0));
+        assert!(p.add_key("flame_intensity", 10, 7.0));
+        let track = p
+            .tracks
+            .iter()
+            .find(|t| t.field == "flame_intensity")
+            .unwrap();
+        assert_eq!(track.keys.len(), 2);
+        assert_eq!(track.keys[0].frame, 0);
+        assert_eq!(track.keys[1].frame, 10);
+        assert!((track.keys[1].value - 7.0).abs() < 1e-6);
+        assert!(p.add_key("emitter0.rate", 3, 2.0));
+        assert!(p.add_key("emitter0.fuel", 3, 2.0));
+        assert!(!p.add_key("emitter9.rate", 3, 2.0));
+        assert!(!p.add_key("grid_res", 3, 32.0));
+        assert!(!p.add_key("flame_intensity", 3, f32::NAN));
+    }
+
+    #[test]
+    fn evaluated_without_tracks_is_a_plain_clone() {
+        let mut p = Params::default();
+        p.tracks.clear();
+        let e = p.evaluated_at(123.0);
+        assert_eq!(p.to_json(), e.to_json());
+    }
+
+    #[test]
+    fn legacy_json_without_animation_fields_loads() {
+        let p = Params::default();
+        let mut value = serde_json::to_value(&p).unwrap();
+        let obj = value.as_object_mut().unwrap();
+        obj.remove("loop_mode");
+        obj.remove("loop_blend_frames");
+        obj.remove("tracks");
+        let emitter = obj["emitters"][0].as_object_mut().unwrap();
+        emitter.remove("path");
+        emitter.remove("path_inherit_velocity");
+        let back: Params = serde_json::from_value(value).unwrap();
+        assert_eq!(back.loop_mode, LoopMode::Repeat);
+        assert_eq!(back.loop_blend_frames, 12);
+        assert!(back.tracks.is_empty());
+        assert!(back.emitters[0].path.is_empty());
+        assert!((back.emitters[0].path_inherit_velocity - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn path_tracks_and_loop_mode_json_roundtrip() {
+        let mut p = Params::default();
+        p.loop_frames = 48;
+        p.loop_mode = LoopMode::Seamless;
+        p.loop_blend_frames = 6;
+        p.emitters[0].path = vec![PathKey {
+            frame: 0,
+            position: [1.0, 0.2, 1.0],
+        }];
+        p.add_key("emitter0.rate", 0, 0.0);
+        p.add_key("emitter0.rate", 24, 3.0);
+        let text = p.to_json();
+        let back = Params::from_json(&text).unwrap();
+        assert_eq!(back.loop_mode, LoopMode::Seamless);
+        assert_eq!(back.loop_blend_frames, 6);
+        assert_eq!(back.emitters[0].path.len(), 1);
+        assert_eq!(back.emitters[0].path[0].position, [1.0, 0.2, 1.0]);
+        assert_eq!(back.tracks.len(), 1);
+        assert_eq!(back.tracks[0].keys.len(), 2);
+        assert!((back.evaluated_at(12.0).emitters[0].rate - 1.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn loop_mode_parses_and_clamps() {
+        assert_eq!(LoopMode::parse("REPEAT"), Some(LoopMode::Repeat));
+        assert_eq!(LoopMode::parse("seamless"), Some(LoopMode::Seamless));
+        assert_eq!(LoopMode::parse("nope"), None);
+        let mut p = Params::default();
+        p.loop_blend_frames = 9999;
+        p.clamp();
+        assert_eq!(p.loop_blend_frames, 120);
     }
 }

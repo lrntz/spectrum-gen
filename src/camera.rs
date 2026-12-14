@@ -153,17 +153,6 @@ impl CameraRig {
         }
     }
 
-    /// Blender-style zoom centred on a world point under the cursor:
-    /// move the orbit target towards that point when zooming in (and
-    /// away when zooming out) so the point stays roughly under the cursor.
-    pub fn zoom_toward_point(&mut self, point: [f32; 3], factor: f32) {
-        let k = if factor < 1.0 { 0.35 } else { -0.20 };
-        for i in 0..3 {
-            self.goal.target[i] += (point[i] - self.goal.target[i]) * k;
-        }
-        self.zoom(factor);
-    }
-
     pub fn eye(&self) -> [f32; 3] {
         eye_of(&self.current)
     }

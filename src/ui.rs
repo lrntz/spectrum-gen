@@ -6,9 +6,9 @@
 //! export) are returned in `UiActions`.
 
 use crate::params::{
-    ColliderKind, DOMAIN_MAX, DOMAIN_MIN, EmitterShape, ForceKind, MAX_COLLIDERS, MAX_EMITTERS,
-    MAX_FORCES, MAX_POINT_LIGHTS, Params, Preset, category_label, filter_preset_indices,
-    user_exports_dir,
+    ColliderKind, DOMAIN_MAX, DOMAIN_MIN, EmitterShape, ForceKind, KeyInterp, LoopMode,
+    MAX_COLLIDERS, MAX_EMITTERS, MAX_FORCES, MAX_POINT_LIGHTS, Params, PathKey, Preset,
+    category_label, filter_preset_indices, user_exports_dir,
 };
 use egui::{Align, Color32, CornerRadius, Layout, RichText, ScrollArea, Slider, Vec2};
 
@@ -197,8 +197,8 @@ pub struct AppState {
     pub flip_shown_frame: Option<u32>,
     pub want_frame_camera: bool,
     pub want_save: Option<String>,
-    /// Blender-style wheel zoom keeps the cursor point under the cursor.
-    pub zoom_to_cursor: bool,
+    /// Field selected in the Animation keyframe panel (UI-only).
+    pub anim_field: String,
     // view gizmo interaction state
     pub gizmo_active: bool,
     pub gizmo_moved: f32,
@@ -305,7 +305,7 @@ impl AppState {
             want_export_vdb: false,
             want_frame_camera: false,
             want_save: None,
-            zoom_to_cursor: false,
+            anim_field: "flame_intensity".to_string(),
             gizmo_active: false,
             gizmo_moved: 0.0,
             gizmo_press: None,
@@ -335,6 +335,8 @@ impl AppState {
                 self.params.exposure,
                 self.params.fps,
                 self.params.loop_frames,
+                self.params.loop_mode,
+                self.params.loop_blend_frames,
                 self.params.show_object_outlines,
                 self.params.render_pass.clone(),
                 self.params.pass_pack.clone(),
@@ -350,9 +352,11 @@ impl AppState {
             self.params.exposure = prefs.7;
             self.params.fps = prefs.8;
             self.params.loop_frames = prefs.9;
-            self.params.show_object_outlines = prefs.10;
-            self.params.render_pass = prefs.11;
-            self.params.pass_pack = prefs.12;
+            self.params.loop_mode = prefs.10;
+            self.params.loop_blend_frames = prefs.11;
+            self.params.show_object_outlines = prefs.12;
+            self.params.render_pass = prefs.13;
+            self.params.pass_pack = prefs.14;
             self.seed_input = self.params.seed.to_string();
             self.active_preset = p.name.clone();
             self.pending_reset = true;
@@ -431,6 +435,38 @@ fn slider_f32(ui: &mut egui::Ui, label: &str, value: &mut f32, range: (f32, f32)
             .text("")
             .clamping(egui::SliderClamping::Always);
         ui.add(s);
+    });
+}
+
+/// Like `slider_f32`, plus a `K` button that queues a keyframe at
+/// `frame` for `field` (issue #12). The caller applies the queued
+/// keys after the mutable emitter borrow ends.
+#[allow(clippy::too_many_arguments)] // UI helper mirrors slider_f32 + key metadata
+fn slider_f32_keyed(
+    ui: &mut egui::Ui,
+    label: &str,
+    value: &mut f32,
+    range: (f32, f32),
+    suffix: &str,
+    field: &str,
+    frame: u32,
+    pending: &mut Vec<(String, f32)>,
+) {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(label).color(TEXT_MAIN).size(12.5));
+        let s = Slider::new(value, range.0..=range.1)
+            .show_value(true)
+            .suffix(suffix)
+            .text("")
+            .clamping(egui::SliderClamping::Always);
+        ui.add(s);
+        if ui
+            .small_button(RichText::new("K").size(10.5))
+            .on_hover_text(format!("Add keyframe for {field} at frame {frame}"))
+            .clicked()
+        {
+            pending.push((field.to_string(), *value));
+        }
     });
 }
 
@@ -790,7 +826,7 @@ fn sane_radius(r: f32) -> bool {
 /// actually applied. Disabled objects are skipped (the point-light
 /// compaction precedent); a disabled object cannot be edited by
 /// dragging its outline anyway.
-fn build_object_outlines(params: &Params) -> (Vec<OutlineSeg>, Vec<OutlineLabel>) {
+fn build_object_outlines(params: &Params, frame: u32) -> (Vec<OutlineSeg>, Vec<OutlineLabel>) {
     let mut segs = Vec::new();
     let mut labels = Vec::new();
     let domain = params.domain();
@@ -808,10 +844,15 @@ fn build_object_outlines(params: &Params) -> (Vec<OutlineSeg>, Vec<OutlineLabel>
 
     // ---- emitters ----
     for (i, e) in params.emitters.iter().enumerate() {
-        if !e.enabled || !vfinite(e.position) || !sane_radius(e.radius) {
+        // Issue #8: the wireframe follows the animated path.
+        let emitter_pos = e
+            .sample_path(frame as f32, params.fps)
+            .map(|(p, _)| p)
+            .unwrap_or(e.position);
+        if !e.enabled || !vfinite(emitter_pos) || !sane_radius(e.radius) {
             continue;
         }
-        let c = e.position;
+        let c = emitter_pos;
         let r = e.radius;
         let hh = (e.height * 0.5).max(h * 1.5);
         match e.shape {
@@ -1227,6 +1268,7 @@ fn object_outlines_overlay(
     viewport: egui::Rect,
     state: &AppState,
     camera: &crate::camera::CameraRig,
+    frame: u32,
 ) {
     if viewport.width() <= 1.0 || viewport.height() <= 1.0 {
         return;
@@ -1242,7 +1284,7 @@ fn object_outlines_overlay(
         ortho: camera.ortho,
         dist: camera.current.dist,
     };
-    let (segs, labels) = build_object_outlines(&state.params);
+    let (segs, labels) = build_object_outlines(&state.params, frame);
     let painter = ui.painter_at(viewport);
     for s in &segs {
         if let Some((pa, pb)) = view.project_segment(s.a, s.b, viewport) {
@@ -1532,7 +1574,7 @@ pub fn draw(
                         if ui
                             .checkbox(
                                 &mut loop_on,
-                                RichText::new("Loop playback (hard reset at bound)")
+                                RichText::new("Loop playback")
                                     .color(TEXT_MAIN)
                                     .size(12.5),
                             )
@@ -1548,6 +1590,42 @@ pub fn draw(
                                 (1, 600),
                                 " fr",
                             );
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("Loop mode")
+                                        .color(TEXT_MAIN)
+                                        .size(12.5),
+                                );
+                                egui::ComboBox::from_id_salt("loop_mode")
+                                    .selected_text(state.params.loop_mode.label())
+                                    .show_ui(ui, |ui| {
+                                        for m in LoopMode::ALL {
+                                            ui.selectable_value(
+                                                &mut state.params.loop_mode,
+                                                m,
+                                                m.label(),
+                                            );
+                                        }
+                                    });
+                            });
+                            if state.params.loop_mode == LoopMode::Seamless {
+                                slider_u32(
+                                    ui,
+                                    "Blend frames",
+                                    &mut state.params.loop_blend_frames,
+                                    (1, 120),
+                                    " fr",
+                                );
+                                ui.label(
+                                    RichText::new(
+                                        "Crossfades the loop end into the saved \
+                                         start state (fields + clocks); frame 0 \
+                                         repeats exactly after the first cycle.",
+                                    )
+                                    .color(TEXT_MUTED)
+                                    .size(11.0),
+                                );
+                            }
                         }
                     }
                     ui.label(
@@ -1837,6 +1915,11 @@ pub fn draw(
                         }
                     });
 
+                    // Keyframe `K` buttons queue here and are applied
+                    // after the section closures release their borrows.
+                    let mut pending_keys: Vec<(String, f32)> = Vec::new();
+                    let cur_frame = perf.sim_frame.min(u32::MAX as u64) as u32;
+
                     egui::CollapsingHeader::new(
                         RichText::new("Simulation").strong().color(TEXT_MAIN),
                     )
@@ -1989,6 +2072,178 @@ pub fn draw(
                         );
                     });
 
+                    egui::CollapsingHeader::new(
+                        RichText::new(format!("Animation ({})", state.params.tracks.len()))
+                            .strong()
+                            .color(TEXT_MAIN),
+                    )
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(
+                                "Keyframe any scalar parameter. Values are evaluated \
+                                 per frame from sim_frame; empty tracks keep the static \
+                                 slider value. K buttons on Rate and Flame intensity add \
+                                 a key at the current frame.",
+                            )
+                            .color(TEXT_MUTED)
+                            .size(11.0),
+                        );
+                        let fields = state.params.animatable_fields();
+                        if !fields.iter().any(|f| f == &state.anim_field) {
+                            state.anim_field = fields
+                                .first()
+                                .cloned()
+                                .unwrap_or_else(|| "flame_intensity".to_string());
+                        }
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("Field")
+                                    .color(TEXT_MAIN)
+                                    .size(12.5),
+                            );
+                            egui::ComboBox::from_id_salt("anim_field")
+                                .selected_text(state.anim_field.clone())
+                                .show_ui(ui, |ui| {
+                                    for f in &fields {
+                                        ui.selectable_value(
+                                            &mut state.anim_field,
+                                            f.clone(),
+                                            f,
+                                        );
+                                    }
+                                });
+                            if ui
+                                .button(format!("Add key @ {cur_frame}"))
+                                .on_hover_text(
+                                    "Adds/replaces a linear key with the current base value",
+                                )
+                                .clicked()
+                                && let Some(v) = state.params.field_value(&state.anim_field)
+                            {
+                                state.params.add_key(&state.anim_field, cur_frame, v);
+                            }
+                        });
+                        let eval = state.params.evaluated_at(cur_frame as f32);
+                        if let Some(v) = eval.field_value(&state.anim_field) {
+                            ui.label(
+                                RichText::new(format!(
+                                    "At frame {cur_frame}: {:.4}",
+                                    v
+                                ))
+                                .color(ACCENT)
+                                .size(11.5),
+                            );
+                        }
+
+                        let mut remove_track: Option<usize> = None;
+                        let mut any_changed = false;
+                        for ti in 0..state.params.tracks.len() {
+                            let field = state.params.tracks[ti].field.clone();
+                            let base = state.params.field_value(&field);
+                            let mut changed = false;
+                            ui.group(|ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(&field)
+                                            .strong()
+                                            .color(TEXT_MAIN)
+                                            .size(12.0),
+                                    );
+                                    if let Some(b) = base {
+                                        ui.label(
+                                            RichText::new(format!("static {b:.3}"))
+                                                .color(TEXT_MUTED)
+                                                .size(11.0),
+                                        );
+                                    }
+                                    if ui
+                                        .small_button("Key")
+                                        .on_hover_text(format!(
+                                            "Add/replace key at frame {cur_frame}"
+                                        ))
+                                        .clicked()
+                                        && let Some(b) = base
+                                    {
+                                        pending_keys.push((field.clone(), b));
+                                    }
+                                    if ui.small_button("Remove track").clicked() {
+                                        remove_track = Some(ti);
+                                    }
+                                });
+                                let track = &mut state.params.tracks[ti];
+                                let mut remove_key: Option<usize> = None;
+                                for ki in 0..track.keys.len() {
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new("Frame")
+                                                .color(TEXT_MUTED)
+                                                .size(11.0),
+                                        );
+                                        changed |= ui
+                                            .add(
+                                                egui::DragValue::new(
+                                                    &mut track.keys[ki].frame,
+                                                )
+                                                .range(0..=99999)
+                                                .speed(1.0),
+                                            )
+                                            .changed();
+                                        ui.label(
+                                            RichText::new("Value")
+                                                .color(TEXT_MUTED)
+                                                .size(11.0),
+                                        );
+                                        changed |= ui
+                                            .add(
+                                                egui::DragValue::new(
+                                                    &mut track.keys[ki].value,
+                                                )
+                                                .speed(0.01),
+                                            )
+                                            .changed();
+                                        changed |= egui::ComboBox::from_id_salt((
+                                            "key_interp", ti, ki,
+                                        ))
+                                        .selected_text(track.keys[ki].interp.label())
+                                        .show_ui(ui, |ui| {
+                                            let mut ch = false;
+                                            for m in KeyInterp::ALL {
+                                                ch |= ui
+                                                    .selectable_value(
+                                                        &mut track.keys[ki].interp,
+                                                        m,
+                                                        m.label(),
+                                                    )
+                                                    .changed();
+                                            }
+                                            ch
+                                        })
+                                        .inner
+                                        .unwrap_or(false);
+                                        if ui.small_button("x").clicked() {
+                                            remove_key = Some(ki);
+                                        }
+                                    });
+                                }
+                                if let Some(ki) = remove_key {
+                                    track.keys.remove(ki);
+                                    changed = true;
+                                }
+                            });
+                            if changed {
+                                any_changed = true;
+                            }
+                        }
+                        if let Some(ti) = remove_track {
+                            state.params.tracks.remove(ti);
+                            any_changed = true;
+                        }
+                        if any_changed || !pending_keys.is_empty() {
+                            state.params.clamp();
+                        }
+                    });
+
                     egui::CollapsingHeader::new(RichText::new("Fire").strong().color(TEXT_MAIN))
                         .default_open(true)
                         .show(ui, |ui| {
@@ -2016,12 +2271,15 @@ pub fn draw(
                                     color_row(ui, lab, &mut state.params.custom_fire_colors[i]);
                                 }
                             }
-                            slider_f32(
+                            slider_f32_keyed(
                                 ui,
                                 "Flame intensity",
                                 &mut state.params.flame_intensity,
                                 (0.0, 8.0),
                                 "",
+                                "flame_intensity",
+                                cur_frame,
+                                &mut pending_keys,
                             );
                             slider_f32(
                                 ui,
@@ -2300,12 +2558,6 @@ pub fn draw(
                                     );
                                 }
                             }
-                            ui.checkbox(
-                                &mut state.zoom_to_cursor,
-                                RichText::new("Zoom to mouse cursor (Blender)")
-                                    .color(TEXT_MAIN)
-                                    .size(12.5),
-                            );
                             color_row(ui, "Background", &mut state.params.background);
                             ui.checkbox(
                                 &mut state.params.transparent_background,
@@ -2339,6 +2591,7 @@ pub fn draw(
                     // object sections below; captured after the
                     // Simulation section processed this frame's slider.
                     let domain = state.params.domain();
+                    let fps = state.params.fps;
 
                     // Emitters (need &mut access to the vec; borrow carefully)
                     let mut remove_idx: Option<usize> = None;
@@ -2410,11 +2663,104 @@ pub fn draw(
                                 );
                                 slider_f32(ui, "Base height Y", &mut e.position[1], (0.0, 2.0), "");
                                 slider_f32(ui, "Radius", &mut e.radius, (0.05, 3.5), "");
-                                slider_f32(ui, "Rate", &mut e.rate, (0.0, 5.0), "×");
+                                slider_f32_keyed(
+                                    ui,
+                                    "Rate",
+                                    &mut e.rate,
+                                    (0.0, 5.0),
+                                    "×",
+                                    &format!("emitter{i}.rate"),
+                                    cur_frame,
+                                    &mut pending_keys,
+                                );
                                 slider_f32(ui, "Fuel", &mut e.fuel, (0.0, 12.0), "");
                                 slider_f32(ui, "Smoke", &mut e.smoke, (0.0, 12.0), "");
                                 slider_f32(ui, "Temperature", &mut e.temp, (0.0, 1.5), "");
                                 slider_f32(ui, "Swirl", &mut e.swirl, (0.0, 8.0), "");
+
+                                // Issue #8: keyed animation path. A path
+                                // overrides Position X/Z/Y above; the
+                                // inherited velocity is injected into the flow.
+                                ui.collapsing(
+                                    format!("Animation path ({} keys)", e.path.len()),
+                                    |ui| {
+                                        ui.label(
+                                            RichText::new(
+                                                "Non-empty path overrides the static \
+                                                 Position sliders. Catmull-Rom between \
+                                                 keys; path velocity is injected by \
+                                                 the inherit factor.",
+                                            )
+                                            .color(TEXT_MUTED)
+                                            .size(11.0),
+                                        );
+                                        let mut remove_key: Option<usize> = None;
+                                        for (ki, k) in e.path.iter_mut().enumerate() {
+                                            ui.horizontal(|ui| {
+                                                ui.label(
+                                                    RichText::new("F")
+                                                        .color(TEXT_MUTED)
+                                                        .size(11.0),
+                                                );
+                                                ui.add(
+                                                    egui::DragValue::new(&mut k.frame)
+                                                        .range(0..=99999)
+                                                        .speed(1.0),
+                                                );
+                                                for (ai, axis) in
+                                                    ["X", "Y", "Z"].iter().enumerate()
+                                                {
+                                                    ui.label(
+                                                        RichText::new(*axis)
+                                                            .color(TEXT_MUTED)
+                                                            .size(11.0),
+                                                    );
+                                                    ui.add(
+                                                        egui::DragValue::new(
+                                                            &mut k.position[ai],
+                                                        )
+                                                        .speed(0.02)
+                                                        .range(-1.0..=domain + 1.0),
+                                                    );
+                                                }
+                                                if ui.small_button("x").clicked() {
+                                                    remove_key = Some(ki);
+                                                }
+                                            });
+                                        }
+                                        if let Some(ki) = remove_key {
+                                            e.path.remove(ki);
+                                        }
+                                        ui.horizontal(|ui| {
+                                            if ui
+                                                .button(format!("Add key @ {cur_frame}"))
+                                                .clicked()
+                                            {
+                                                let pos = e
+                                                    .sample_path(cur_frame as f32, fps)
+                                                    .map(|(p, _)| p)
+                                                    .unwrap_or(e.position);
+                                                e.path.push(PathKey {
+                                                    frame: cur_frame,
+                                                    position: pos,
+                                                });
+                                            }
+                                            if !e.path.is_empty()
+                                                && ui.button("Clear path").clicked()
+                                            {
+                                                e.path.clear();
+                                            }
+                                        });
+                                        slider_f32(
+                                            ui,
+                                            "Inherit velocity",
+                                            &mut e.path_inherit_velocity,
+                                            (0.0, 4.0),
+                                            "A-",
+                                        );
+                                        e.path.sort_by_key(|k| k.frame);
+                                    },
+                                );
                             });
                             changed = true;
                         }
@@ -2721,6 +3067,15 @@ pub fn draw(
                     {
                         state.params.point_lights.remove(i);
                     }
+
+                    // Apply K-button requests after all emitter/Fire
+                    // borrows have ended (issue #12).
+                    if !pending_keys.is_empty() {
+                        for (field, value) in pending_keys.drain(..) {
+                            state.params.add_key(&field, cur_frame, value);
+                        }
+                        state.params.clamp();
+                    }
                 });
         });
 
@@ -2858,7 +3213,13 @@ pub fn draw(
             // Object/domain outlines (issue #31): egui paints over
             // the volume, so they stay visible through the smoke.
             if state.params.show_object_outlines {
-                object_outlines_overlay(ui, rect, state, camera);
+                object_outlines_overlay(
+                    ui,
+                    rect,
+                    state,
+                    camera,
+                    perf.sim_frame.min(u32::MAX as u64) as u32,
+                );
             }
         });
 
@@ -2913,6 +3274,8 @@ mod tests {
         cur.exposure = 2.5;
         cur.fps = 24.0;
         cur.loop_frames = 90;
+        cur.loop_mode = LoopMode::Seamless;
+        cur.loop_blend_frames = 5;
         cur.show_object_outlines = false;
         cur.domain_size = 12.0;
         // Preset: opposite prefs + different scene content.
@@ -2945,6 +3308,8 @@ mod tests {
         assert!((state.params.exposure - 2.5).abs() < 1e-6);
         assert!((state.params.fps - 24.0).abs() < 1e-6);
         assert_eq!(state.params.loop_frames, 90);
+        assert_eq!(state.params.loop_mode, LoopMode::Seamless);
+        assert_eq!(state.params.loop_blend_frames, 5);
         assert!(
             !state.params.show_object_outlines,
             "outlines pref preserved"
@@ -3050,7 +3415,7 @@ mod tests {
         p.emitters.clear();
         p.domain_size = 12.0;
         // Empty scene: just the 12 domain-box edges, no labels.
-        let (segs, labels) = super::build_object_outlines(&p);
+        let (segs, labels) = super::build_object_outlines(&p, 0);
         assert_eq!(segs.len(), 12);
         assert!(labels.is_empty());
 
@@ -3079,7 +3444,7 @@ mod tests {
         };
         p.colliders = vec![plane];
         p.point_lights = vec![PointLight::new([9.0, 6.0, 3.0], [1.0, 0.8, 0.5], 2.0, 5.0)];
-        let (segs, labels) = super::build_object_outlines(&p);
+        let (segs, labels) = super::build_object_outlines(&p, 0);
         let texts: Vec<&str> = labels.iter().map(|l| l.text.as_str()).collect();
         assert_eq!(texts, vec!["E1", "F1", "F2", "C1", "L1"]);
         assert!(segs.len() > 40, "geometry for every kind: {}", segs.len());
@@ -3101,7 +3466,7 @@ mod tests {
         for l in &mut p.point_lights {
             l.enabled = false;
         }
-        let (segs, labels) = super::build_object_outlines(&p);
+        let (segs, labels) = super::build_object_outlines(&p, 0);
         assert_eq!(segs.len(), 12);
         assert!(labels.is_empty());
     }

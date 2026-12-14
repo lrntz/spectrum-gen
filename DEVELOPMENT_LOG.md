@@ -5,6 +5,83 @@ Newest first. Each entry: what changed, why, and how it was verified.
 
 ---
 
+## 2026-12-14 — v0.11.0 (on main, release pending owner review): timeline authoring — path emitters, keyframes, seamless looping
+
+Batch from #8, #11, #12 and the #34 bug. All defaults (including
+all 8 shipped preset files) render byte-identically to v0.10.0:
+the packaged v0.10.0 exe and the new release build produced the same
+SHA256 for every preset snapshot (warmup 300, 640×360, same GPU).
+
+- **#8 path emitters**: `Emitter.path` is a serde-defaulted list of
+  `{frame, position}` keys (max 64) plus `path_inherit_velocity`
+  (default 1). `Emitter::sample_path` evaluates Catmull-Rom position
+  and its analytic derivative; key endpoints hold, duplicate frames
+  keep the last key, and positions clamp with the rest of `Params`.
+  The engine packs the sampled position into the existing emitter
+  row and puts `(path_velocity.xyz, inherit)` in the previously spare
+  4th row — no `SimUniform` layout change. `sources.wgsl` drags gas
+  toward the moving emitter velocity (`pathVel * inherit * fall * dt
+  * 4`). GUI: per-emitter “Animation path” editor (frame/XYZ drag
+  values, add-at-current-frame, clear, inherit slider), and viewport
+  outlines follow the sampled path. Headless: repeatable
+  `--path-key E@FRAME=X,Y,Z`. Verified: Campfire with
+  `0@300=2,0.2,2 0@312=6,0.2,6 0@324=2,0.2,6`, warmup 330 produced
+  a visibly curved smoke trail (snapshot mean abs diff 1.999 vs the
+  stock plume); static emitters still hash-identical (spare row zero).
+- **#12 keyframe tracks**: `Params.tracks` (`ParamTrack {field, keys}`,
+  `Keyframe {frame,value,interp}`; serde-defaulted empty). Stable
+  field names cover 23 global scalars (`flame_intensity`, `buoyancy`,
+  `wind.x`, …) and `emitterN.rate/fuel/smoke/temp/swirl/radius/height`.
+  Linear / Constant / Smooth (smoothstep) segments, endpoints hold,
+  keys sort + dedupe (last wins), caps 64 tracks × 256 keys.
+  `Params::evaluated_at(frame)` clones + applies tracks + clamps, so
+  the authored params stay untouched; empty tracks return a plain
+  clone. GUI: Animation panel (field picker, add-at-frame, per-track
+  key editor, interpolation dropdown, remove) plus `K` buttons on
+  emitter Rate and Flame intensity. Headless: repeatable
+  `--keyframe FIELD@FRAME=VALUE`. Verified: emitter rate 0→2→0 on
+  Campfire changed field stats as expected (smoke nonzero 189 at
+  frame 30 vs 911 at frame 36; topY 0.19 vs 0.44), pulsing sequence
+  differs from the static run; GUI screenshots show Animation (1)
+  and a stored key.
+- **#11 seamless looping**: `Params.loop_mode` (`repeat` default,
+  `seamless`) + `loop_blend_frames` (default 12). Engine lazily
+  allocates velocity/scalar/pressure snapshot textures (no extra
+  VRAM when unused) and a dedicated `blend.wgsl` pass with its own
+  bind-group layout; stock sim bind groups/passes are untouched.
+  At cycle start the state is captured; the last N frames crossfade
+  with `textureLoad` `mix(current, snapshot, t)` into the other
+  ping-pong slots; at the boundary the snapshot is copied back
+  exactly and `sim_time`/`sim_frame`/`frame_index` are restored
+  (frame 0 jitter repeats). Config changes (length/mode/blend)
+  re-arm from the current state; `Repeat` keeps the legacy hard
+  reset. GUI: loop mode dropdown + blend slider; headless
+  `--loop-mode` / `--loop-blend`. Verified with 24-frame Campfire
+  runs (`--loop-frames 12 --loop-blend 6`): seamless frame 12 hash
+  is identical to frame 0, frame 11 vs 12 mean abs diff 0.013,
+  frame 11 == frame 23 (periodic); Repeat boundary diff 1.242 and
+  frame 12 ≠ frame 0. No per-frame allocation; snapshot textures are
+  fixed at grid size.
+- **#34 removed the zoom-to-cursor checkbox** (it never changed
+  behaviour): UI field/checkbox, wheel-ray code and the unused
+  `CameraRig::zoom_toward_point` helper are gone; wheel/pinch always
+  zoom on the orbit target, README updated.
+- **CLI/UI plumbing**: `--loop-mode`, `--loop-blend`, `--keyframe`,
+  `--path-key` documented in `--help`; `--set loop_mode=...` works;
+  preset-switch preservation tuple now includes loop mode/blend.
+  Presets regenerated with `--dump-preset all` (new fields
+  explicit; no scene changes). Version 0.11.0; tag withheld pending
+  owner review.
+
+**Verified**: `cargo test` 99/99 (87 baseline + 12 new), `cargo fmt
+--all -- --check` clean, `cargo clippy --all-targets --all-features
+-- -D warnings` clean, `cargo build --release`. All-8 snapshot
+SHA256 gate against the packaged v0.10.0 exe passed. Headless QA
+commands covered keyframes, paths, repeat/seamless loops and field
+stats; GUI launched and screenshots reviewed for loop controls,
+seamless helper text, Animation panel key insertion, K buttons and
+the per-emitter path editor.
+
 ## 2026-12-14 — v0.10.0 (on main, release pending owner review): render passes + EXR, VDB options, preset thumbnails, wedging, backplate
 
 Batch from #20 (phase 1), #16 (phases 1+2), #17, #26 (phase 2),

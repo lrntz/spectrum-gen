@@ -84,10 +84,20 @@ changes the result instantly, with no baking.
   trade against frame-rate, floored at a 1280×720 effective render so
   quality is consistent across monitors), resolution scaling, grid
   resolutions 48³–128³.
+- **Timeline authoring** — keyframe any scalar parameter (linear /
+  constant / smooth keys, with `K` buttons on emitter Rate and Flame
+  intensity), animate emitters along Catmull-Rom paths with inherited
+  path velocity, and choose Repeat (clean hard restart) or Seamless
+  (GPU field crossfade into the saved loop start) looping. Tracks,
+  paths and loop settings live in preset JSON; headless parity via
+  `--keyframe FIELD@FRAME=VALUE`, `--path-key E@FRAME=X,Y,Z`,
+  `--loop-mode` and `--loop-blend`.
 - **Authoring primitives in Params** — camera FOV, sun direction,
-  noise seed, scene FPS and repeat-loop length are first-class preset
-  fields (GUI + `--fov` / `--seed` / `--fps` / `--loop-frames` /
-  `--set` parity); defaults reproduce earlier releases bit-for-bit.
+  noise seed, scene FPS, loop length/mode and animation tracks are
+  first-class preset fields (GUI + `--fov` / `--seed` / `--fps` /
+  `--loop-frames` / `--loop-mode` / `--loop-blend` / `--keyframe` /
+  `--path-key` / `--set` parity); defaults reproduce earlier releases
+  bit-for-bit.
 - **Cross-platform** — one `wgpu` backend reaches Vulkan/Metal/DX12:
   Windows, macOS (incl. Apple Silicon) and Linux on NVIDIA, AMD and
   Intel GPUs.
@@ -142,6 +152,10 @@ cargo build --release
 spectrum --headless --preset "Volcano Vent" --frames 120 \
          --width 1920 --height 1080 --out renders/volcano
 spectrum --headless --preset campfire.json --snapshot still.png --warmup 300
+spectrum --headless --preset campfire.json --frames 120 --fps 30 \
+         --keyframe flame_intensity@0=1 --keyframe flame_intensity@60=5 \
+         --path-key 0@0=4,0.2,4 --path-key 0@60=2,0.2,6 \
+         --loop-frames 60 --loop-mode seamless --out renders/timeline
 spectrum --help
 ```
 
@@ -152,7 +166,7 @@ spectrum --help
 | Middle-drag | Orbit camera |
 | Shift+Middle-drag | Pan (scene moves with the drag) |
 | Ctrl+Middle-drag | Dolly zoom |
-| Mouse wheel | Zoom (center; optional zoom-to-cursor) |
+| Mouse wheel | Zoom (center) |
 | Trackpad two-finger drag | Orbit (Shift = pan) |
 | Trackpad pinch | Zoom |
 | Numpad 1/3/7/9, 2/4/6/8, 5 | Views / orbit / ortho toggle |

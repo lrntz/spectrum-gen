@@ -3,7 +3,9 @@
 Status: v1 MVP spec for implementation. Stack: Rust + `egui` (immediate mode) + `wgpu`.
 Scope: interactive flame/smoke editor + PNG snapshot/sequence export. Headless CLI
 (`spectrum --preset <file.json> --frames N --fps F --out <dir>`) loads the same preset
-JSON (§3) with no UI. No timeline/keyframes, no node graph, no mesh import in v1.
+JSON (§3) with no UI. Timeline authoring (keyframe tracks, emitter
+paths, repeat/seamless looping) shipped in v0.11.0; no node graph or
+mesh import in v1.
 
 Conventions: world units = metres, Y-up, domain = fixed 4 m cube centred on origin
 (floor at `y = -2`). All JSON field names are `snake_case`. UI defaults in §2 are the

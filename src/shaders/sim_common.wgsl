@@ -25,7 +25,7 @@ struct SimU {
     decay: vec4<f32>,
     // burn rate, heat release, smoke yield, padding
     burn: vec4<f32>,
-    // 4 emitters x 4 vec4 rows: [pos.xyz, radius] [fuel, smoke, temp, rate] [swirl, enabled, shape code, height] [spare]
+    // 4 emitters x 4 vec4 rows: [pos.xyz, radius] [fuel, smoke, temp, rate] [swirl, enabled, shape code, height] [pathVel.xyz, inherit]
     emitters: array<vec4<f32>, 16>,
     // 8 force objects x 3 vec4 rows (issue #9):
     //   [pos.xyz, radius] [strength, kind code, enabled, axial_half_len] [axis.xyz (normalized), spare]

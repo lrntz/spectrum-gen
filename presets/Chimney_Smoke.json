@@ -16,6 +16,8 @@
     "time_scale": 1.0,
     "fps": 60.0,
     "loop_frames": 0,
+    "loop_mode": "repeat",
+    "loop_blend_frames": 12,
     "buoyancy": 5.5,
     "vorticity": 1.5,
     "drag": 0.3,
@@ -112,7 +114,9 @@
         "fuel": 0.0,
         "smoke": 3.0,
         "temp": 0.9,
-        "swirl": 0.25
+        "swirl": 0.25,
+        "path": [],
+        "path_inherit_velocity": 1.0
       }
     ],
     "forces": [],
@@ -123,6 +127,7 @@
     "vdb_unit_scale": 1.0,
     "vdb_threshold": 0.0,
     "render_pass": "beauty",
-    "pass_pack": []
+    "pass_pack": [],
+    "tracks": []
   }
 }

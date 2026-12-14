@@ -16,6 +16,8 @@
     "time_scale": 1.0,
     "fps": 60.0,
     "loop_frames": 0,
+    "loop_mode": "repeat",
+    "loop_blend_frames": 12,
     "buoyancy": 5.5,
     "vorticity": 2.0,
     "drag": 0.3,
@@ -112,7 +114,9 @@
         "fuel": 2.6,
         "smoke": 1.0,
         "temp": 1.0,
-        "swirl": 2.2
+        "swirl": 2.2,
+        "path": [],
+        "path_inherit_velocity": 1.0
       },
       {
         "enabled": true,
@@ -128,7 +132,9 @@
         "fuel": 2.6,
         "smoke": 1.0,
         "temp": 1.0,
-        "swirl": 2.2
+        "swirl": 2.2,
+        "path": [],
+        "path_inherit_velocity": 1.0
       }
     ],
     "forces": [],
@@ -139,6 +145,7 @@
     "vdb_unit_scale": 1.0,
     "vdb_threshold": 0.0,
     "render_pass": "beauty",
-    "pass_pack": []
+    "pass_pack": [],
+    "tracks": []
   }
 }

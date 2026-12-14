@@ -22,6 +22,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let enabled = u.emitters[base + 2].y;
         let shape = u.emitters[base + 2].z;
         let eHeight = max(u.emitters[base + 2].w, 0.001);
+        // Issue #8: spare row = animated path velocity (world/s) and
+        // the inherit factor. Zero for static emitters.
+        let pathVel = u.emitters[base + 3].xyz;
+        let inherit = max(u.emitters[base + 3].w, 0.0);
         if (enabled < 0.5 || rate <= 0.0) { continue; }
 
         let rel = wp - ePos;
@@ -61,6 +65,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         s.y += fuel * inject * 2.2;
         s.z += tempIn * inject * 2.8;
 
+        // Issue #8: drag the injected gas towards the moving emitter's
+        // velocity so a path leaves a coherent trail instead of a
+        // series of stationary puffs.
+        vel += pathVel * inherit * fall * dti * 4.0;
         // Tangential swirl + gentle initial up-draught.
         let relXZ = vec3<f32>(rel.x, 0.0, rel.z);
         let rLen = max(length(relXZ), 1e-4);

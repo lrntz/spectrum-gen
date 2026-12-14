@@ -7,7 +7,9 @@
 > Current status, proof, and perf numbers live only in `DEVELOPMENT_LOG.md`.
 > All items below are `[planned]` until ticked by a verified log entry.
 
-- **Status:** [in-progress] - v0.1.0 baseline shipped 2026-12-11 (M0-M2 done, M3-M5 partial, M6 in progress); proof in `DEVELOPMENT_LOG.md`
+- **Status:** [in-progress] - v0.11.0 on main (M0-M2 done, M3-M5
+  partial with timeline authoring, M6 in progress; release pending owner
+  review); proof in `DEVELOPMENT_LOG.md`
 - **Started:** 2026-12-11
 - **Stack (target):** Rust · wgpu (Vulkan/Metal/DX12) · winit + egui · WGSL compute
 - **Audience:** future agents/models and human contributors. Read this first,
@@ -203,7 +205,7 @@ verified (command/output/perf). `[ ]` = planned, `[~]` = in progress.
 - [ ] Domain-box + solid-debug view toggles; jitter/early-exit anti-banding
 - Exit: fire looks like fire (not a gray box) with live param tweaks.
 
-### M3 - Presets, emitters, playback [partial: 8 presets, emitter shapes, forces + colliders, scene FPS + repeat loop (v0.5.0–v0.6.0); seamless loop pending]
+### M3 - Presets, emitters, playback [partial: 8 presets, emitter shapes, forces + colliders, scene FPS + repeat loop (v0.5.0–v0.6.0); seamless loop + keyframes + emitter paths (v0.11.0); loop-start offset/scrubbing pending]
 
 - [ ] ≥3 shipped presets (torch/campfire, smoke plume, explosion puff)
       as JSON; preset picker in UI; "save my preset" writes JSON
@@ -255,11 +257,13 @@ verified (command/output/perf). `[ ]` = planned, `[~]` = in progress.
 - [ ] Alembic flipbook/particles + sprite-sheet variants for engines
 - [ ] GPU particles (sparks/embers/debris) emitted from/tracked by the sim
 - [ ] Mesh import (glTF first — no FBX SDK dependency) as emitter/collider;
-      spline/path emitters; richer domain shapes (cylinder, custom SDF)
+      path emitters shipped v0.11.0 (#8); richer domain shapes (cylinder,
+      custom SDF) open
 - [ ] Multi-emitter graph / node editor (only atop a proven single-sim
       `Params` model; nodes compile *to* `Params`, not replace it)
-- [ ] Sim caching for scrubbing, retiming curves, keyframed parameters,
-      randomization/variation batch export
+- [ ] Sim caching for scrubbing, retiming curves; keyframed parameters
+      shipped v0.11.0 (#12); randomization/variation batch export shipped
+      v0.10.0 (#13)
 - [ ] Sparse/NanoVDB-style sim or renderer (the EmberGen-2.0 leap) — big;
       requires its own decision-log entry before any code
 - [ ] Community preset marketplace = preset JSON index/repo conventions,
@@ -336,7 +340,7 @@ differs. Never paste a command here that nobody has executed.
 | egui viewport integration | Resizing/DPI, egui-wgpu texture lifetime, and render-pass ordering bugs present as flicker/black viewport | M0 exit explicitly covers resize storms; viewport texture recreated on resize, never per-frame |
 | VRAM at 128³ | Ping-pong fields × several planes ≈ GBs before renderer allocations | Budget math in log at M1; quality profiles cap grid by adapter memory |
 | Semi-Lagrangian diffusion | Plumes get mushy/look laminar at low res without vorticity+noise tuned together | Curl terms from day one (M1), not bolted on; visual check vs preset targets |
-| Looping quality | Naive restart loop pops; seamless loops need blend/crossfade budget | M3 loop = restart first; claim "seamless" only after measured blend |
+| Looping quality | Naive restart loop pops; seamless loops need blend/crossfade budget | Seamless mode shipped v0.11.0 (GPU snapshot + crossfade; measured seam mean abs diff 0.013, boundary frame hash-identical to frame 0); Repeat remains default |
 | Export readback stalls | GPU→CPU readback per frame can dominate headless time | Batch/async readback if M4 profiling shows it; log export fps separately from sim fps |
 
 ---
