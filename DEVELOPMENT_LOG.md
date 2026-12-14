@@ -5,6 +5,92 @@ Newest first. Each entry: what changed, why, and how it was verified.
 
 ---
 
+## 2026-12-14 — v0.10.0 (on main, release pending owner review): render passes + EXR, VDB options, preset thumbnails, wedging, backplate
+
+Batch from #20 (phase 1), #16 (phases 1+2), #17, #26 (phase 2),
+#13 (phase 2), #19 (phase 3), plus the #27 evaluation doc. All
+defaults byte-identical to v0.9.0: all-8-preset snapshot SHA256
+gate (warmup 300 @640×360, same GPU) passes after every feature
+commit below, and the default VDB payloads are byte-identical to
+a pristine v0.9.0 build outside the file UUID. `cargo test`
+87/87 (75 baseline + 12 new), fmt/clippy clean.
+
+- **#20 phase 1 VDB export options**: serde-defaulted `vdb_axis`
+  (`blender_zup`|`yup`), `vdb_velocity`, `vdb_unit_scale`,
+  `vdb_threshold` in Params (GUI Export section + headless
+  `--vdb-axis/-velocity/-unit-scale/-threshold` + `--set` parity).
+  Writer gained signed/threshold-aware sanitize (negatives were
+  only survivable on signed grids — velocity components) and an
+  identity-rotation Y-up AffineMap; velocity exports as three
+  signed scalar grids swizzled into file-axis components
+  (`(vx,-vz,vy)` Blender / identity Y-up, unit-tested). Verified:
+  default file byte-identical to v0.9.0 (UUID aside); Blender 5.0
+  headless loads Blender/Y-up/cm variants (cm file reports 0.08
+  bounds — unit scale reaches the transform). Phase 2 (import)
+  remains open under #20.
+- **#16 render passes + packing**: `render_pass` (beauty default)
+  and `pass_pack` channel sources in Params. The raymarcher
+  accumulates absorbed-fraction-weighted distance/temperature
+  and per-channel optical depths in the same march, guarded by
+  `wantPass` so beauty is untouched. Scalar passes are raw 0..1
+  pre-tonemap; emissive is flame-only radiance through the beauty
+  exposure/ACES path. Packed RGBA matches standalone passes
+  byte-for-byte (Blender-verified max diff 0.0); smoke-only
+  Chimney flame_mask is identically black; depth is 0 outside the
+  silhouette. GUI pass + 4 channel combos (preserved across
+  preset switches per #29), headless `--pass/--pack` strictly
+  validated (bad value exits 2). Switch cost unmeasurable
+  (30f @720p headless: beauty 1.2s vs depth/emissive 1.1s).
+- **#17 EXR (D-004 decision: hand-rolled, no crate)**: new
+  `src/exr.rs` writes uncompressed scanline half-float EXR
+  (precedent `src/vdb.rs`); GPU half bits pass straight through
+  from the new `Rgba16Float` encode path (`encode_volume_exr`,
+  linear HDR: exposure only, no vignette/ACES/bounds; pipeline
+  format restored to LDR after each encode). Passes/packing ride
+  the same path. Headless snapshot/sequence/flipbook-sheet EXR
+  plus GUI snapshot/sequence (GUI flipbook+EXR rejected with a
+  status hint — inspector previews u8 sheets). External
+  validation caught a reversed magic constant pre-release
+  (bytes now asserted literally in tests); Blender 5.0 loads all
+  variants, flame core peaks R=2.75 at exposure 3 (PNG clips),
+  channel order verified (argmax pixel warm R>G>B).
+- **#26 phase 2 thumbnails + pack index**: `--dump-thumbs DIR`
+  renders deterministic 320×180 PNGs for all built-ins (fixed
+  warmup/camera; byte-identical on regeneration, verified) and
+  writes `index.json` next to DIR (name/category/tags/file/thumb;
+  shipped manifest drift-guarded by unit test). Preset rows show
+  thumbs lazily with text fallback. Preset JSONs regenerated.
+  Closes #26 (phase 1 shipped in v0.7.0).
+- **#13 phase 2 wedging**: `--vary field=min,max` (validated
+  numeric fields, repeatable) + `--variations N`; deterministic
+  xorshift64* sampling seeded by base seed + index; each
+  variation renders to its `varNN` folder (`$(variation)` token
+  or append fallbacks for `--out/--snapshot/--vdb-out`) with a
+  `preset.json` sidecar written BEFORE rendering. Rerunning a
+  sidecar reproduces its frames byte-for-byte — which required
+  `Engine::reset()` to also zero `frame_index` (it seeds raymarch
+  jitter; loop restarts now render identical passes too:
+  frame_30≡frame_60). GUI seed UI pre-existed; ranges stay
+  CLI-side per the issue's "(and later ranges)". Closes #13.
+- **#19 phase 3 backplate**: plate image (AppState path pref +
+  Render-panel toggle; `SPECTRUM_BACKPLATE` env preloads for QA)
+  composited under the transparent volume — GPU `blit_plate`
+  pass in the viewport (letterbox-contain, edge-clamped), CPU
+  linear-space composite for GUI captures and headless
+  `--backplate` LDR exports (EXR ignores it, documented). A
+  shader validation error (`var` vs `var<uniform>`) was caught
+  by the GUI smoke launch and fixed pre-commit. Verified:
+  composite unit tests, headless composite image, GUI
+  screenshot (plate under live Campfire plume, status line).
+  Closes #19.
+- **#27 evaluation doc** (`docs/ALEMBIC_EVAL.md`): Alembic and USD
+  both deferred with concrete revisit triggers (particles #22
+  landed + a mature Rust writer; demonstrated USD workflow need
+  + stable Rust USD). No code, no new deps.
+
+Version bumped to 0.10.0; tag withheld pending owner review of
+the `builds/` package.
+
 ## 2026-12-13 — v0.9.0 follow-up fix (pre-release): subtractive colliders are pass-through absorbers
 
 Owner feedback on the first #33 cut: a subtractive collider still

@@ -22,7 +22,10 @@ changes the result instantly, with no baking.
   ACES tonemapping.
 - **8 built-in presets** — Campfire, Bunsen Burner, Torch, Bonfire,
   Chimney Smoke, Volcano Vent, Gas Flare, Twin Jets, all shipped as
-  JSON in `presets/` with tags/categories and searchable in the UI;
+  JSON in `presets/` with tags/categories, searchable in the UI and
+  shown with thumbnails (`presets/thumbs/`, regenerated headlessly
+  with `--dump-thumbs presets/thumbs`; `presets/index.json` is the
+  pack manifest);
   your view/export preferences (floor, transparency, quality, FOV…)
   survive switching between them. Save your own as JSON in `presets/`
   (loaded automatically at startup).
@@ -46,8 +49,26 @@ changes the result instantly, with no baking.
   flipbooks (with an in-app flipbook preview) from the UI, or fully
   scripted headless renders from the CLI (great for pipelines/CI). Camera poses save to
   JSON files (GUI buttons or headless `--camera`) for reproducible framing.
+  A backplate reference image can be letterboxed under the volume in
+  the viewport and composited into LDR exports (Render panel or
+  headless `--backplate`).
+- **Render passes & channel packing** — beauty, depth, smoke/flame
+  masks, emissive and temperature passes selectable in the UI or
+  with `--pass`, plus RGBA channel packing (e.g.
+  depth/flame/smoke/alpha in one texture, `--pack`) for game-engine
+  workflows. Scalar passes are raw 0..1 values, no tonemap.
+- **EXR export** — linear HDR half-float OpenEXR (pre-tonemap,
+  hand-written writer, no extra dependencies) for snapshots,
+  sequences and flipbook sheets (`--format exr`), GUI included.
+- **Variation wedging** — headless `--vary field=min,max
+  --variations N` renders a seeded batch of parameter variations,
+  each with a `preset.json` sidecar that reproduces it exactly.
 - **OpenVDB export** — `.vdb` with density (smoke + flame), smoke,
-  fuel, flame and temperature (Kelvin/1000, fuel-gated) grids.
+  fuel, flame and temperature (Kelvin/1000, fuel-gated) grids, plus
+  optional signed velocity_x/y/z grids. Axis preset (Blender Z-up
+  default or Y-up), length-unit scale (m/cm) and a near-empty
+  threshold are tunable in the UI/CLI (`--vdb-axis/-velocity/
+  -unit-scale/-threshold`).
   Blender: assign the included `presets/spectrum-fire.blend`
   material (Principled Volume blackbody) to see flames — a bare
   drag-drop has no material in Blender, so fire colours are

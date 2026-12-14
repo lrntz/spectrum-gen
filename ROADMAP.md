@@ -213,7 +213,7 @@ verified (command/output/perf). `[ ]` = planned, `[~]` = in progress.
       seamless blend later); frame counter + FPS/sim-ms readout
 - Exit: a preset reproduces its look from JSON alone after restart.
 
-### M4 - Export: PNG sequence + flipbook + headless CLI [done: PNG sequence + flipbook + headless + GUI flipbook/inspector-lite (v0.7.0); TGA in v0.6.0]
+### M4 - Export: PNG sequence + flipbook + headless CLI [done: PNG sequence + flipbook + headless + GUI flipbook/inspector-lite (v0.7.0); TGA in v0.6.0; JPEG/WebP/GIF in v0.8.0; EXR linear HDR + render passes/channel packing in v0.10.0]
 
 - [ ] Offscreen render at chosen res/frames; PNG sequence writer (via
       `image` crate), deterministic frame naming, alpha preserved
