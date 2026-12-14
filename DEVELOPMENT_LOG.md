@@ -5,6 +5,15 @@ Newest first. Each entry: what changed, why, and how it was verified.
 
 ---
 
+## 2026-12-14 — v0.11.3 batch reverted at owner request
+
+The explosions + per-face boundary batch (`d0abe78`, v0.11.3
+pending) was reverted wholesale (`3671cf0`) after owner
+testing: "Revert to last build version! This sucked ass".
+Tree is back to the shipped v0.11.2 state (`cd0f63f` code +
+`6f2c623` docs); no v0.11.3 tag was ever pushed. The batch
+remains in git history (`d0abe78`) if it is ever wanted back.
+
 ## 2026-12-14 — v0.11.2 (shipped 2026-12-14): properties panel reverted to pre-expansion keyframing
 
 Owner report: the properties panel was still broken after the
