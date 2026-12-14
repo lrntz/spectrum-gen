@@ -45,6 +45,14 @@ default and static scenes are unchanged.
   (grid/domain/seed/loop/export) get no button. The Animation panel
   keeps the full scrollable field list plus direct key editing; the old
   special-case Rate/Flame K helper is gone.
+- **Inspector overlap fix**: the wider inspector content exposed an
+  egui panel-layout edge case where the central rect could extend
+  ~21 px under the inspector, letting the top-right view gizmo paint
+  over the flipbook/Simulation text. `AppState.inspector_rect` now
+  stores the inspector's actual content rect each frame and the central
+  viewport clamps its right edge 8 px inside it; gizmo, outlines and the
+  volume blit stay clear. Verified with full-window screenshots before
+  (gizmo overlapped the inspector) and after (clear gap, no clipping).
 - **Verified**: `cargo test` 101/101 (2 new tests cover the expanded
   target set and label→field mapping); fmt/clippy clean. Unit-level
   evaluation checks wind/background/fire-colour/show_floor/

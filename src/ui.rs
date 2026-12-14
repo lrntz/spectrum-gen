@@ -150,6 +150,10 @@ pub struct AppState {
     pub pending_reset: bool,
     /// Logical-pixel rect of the central viewport (from last egui frame).
     pub viewport_rect: egui::Rect,
+    /// Content rect of the right inspector this frame. The central
+    /// viewport is clamped to its left edge so overlays (view gizmo)
+    /// can never paint over the inspector.
+    pub inspector_rect: egui::Rect,
     pub frame_times: Vec<f32>,
     pub status: String,
     pub sequence_frames: u32,
@@ -280,6 +284,7 @@ impl AppState {
             playing: true,
             pending_reset: false,
             viewport_rect: egui::Rect::from_min_size(egui::pos2(0.0, 0.0), Vec2::new(800.0, 500.0)),
+            inspector_rect: egui::Rect::NOTHING,
             frame_times: Vec::with_capacity(180),
             status: "Ready".to_string(),
             sequence_frames: 120,
@@ -1919,6 +1924,7 @@ pub fn draw(
                 .inner_margin(egui::Margin::symmetric(12, 10)),
         )
         .show(ui, |ui| {
+            state.inspector_rect = ui.max_rect();
             ScrollArea::vertical()
                 .id_salt("right_scroll")
                 .show(ui, |ui| {
@@ -3313,7 +3319,15 @@ pub fn draw(
         // underneath egui; an opaque fill here would cover it.
         .frame(egui::Frame::new().fill(Color32::TRANSPARENT))
         .show(ui, |ui| {
-            let rect = ui.max_rect();
+            // egui can let the resizable inspector grow slightly past
+            // its allocated slot; clamp the viewport to the inspector's
+            // actual content edge so the gizmo/volume never overlap it.
+            let mut rect = ui.max_rect();
+            if state.inspector_rect.min.x > rect.min.x + 1.0
+                && state.inspector_rect.min.x < rect.max.x
+            {
+                rect.max.x = (state.inspector_rect.min.x - 8.0).max(rect.min.x + 1.0);
+            }
             state.viewport_rect = rect;
             // Camera buttons (top left) + Blender-style view gizmo (top right).
             if ui
