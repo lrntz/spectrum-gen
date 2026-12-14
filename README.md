@@ -92,6 +92,14 @@ changes the result instantly, with no baking.
   paths and loop settings live in preset JSON; headless parity via
   `--keyframe FIELD@FRAME=VALUE`, `--path-key E@FRAME=X,Y,Z`,
   `--loop-mode` and `--loop-blend`.
+- **VDB round-trip & snapshot cache** — import Spectrum-written VDBs
+  back into the simulation (`--import-vdb`, GUI Import VDB) to resume
+  from smoke/fuel/temperature/velocity fields; record per-frame field
+  snapshots while exporting (`--cache-out` / GUI "Record while
+  exporting sequence"), export cached frame ranges without
+  re-simulating (`--cache-in --cache-frame/--cache-range`), and resume
+  stepping from any cached frame (`--cache-resume`). Caches are capped
+  by a configurable MB limit and verified on load.
 - **Authoring primitives in Params** — camera FOV, sun direction,
   noise seed, scene FPS, loop length/mode and animation tracks are
   first-class preset fields (GUI + `--fov` / `--seed` / `--fps` /

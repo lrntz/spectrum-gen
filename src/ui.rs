@@ -193,6 +193,18 @@ pub struct AppState {
     pub want_export: bool,
     pub want_export_flipbook: bool,
     pub want_export_vdb: bool,
+    /// VDB import (issue #20 phase 2): path + one-shot action flag.
+    pub want_import_vdb: bool,
+    pub vdb_import_path: String,
+    /// Snapshot cache controls (issue #23 phase 1): editor prefs, not
+    /// Params fields (machine-local paths/cap, like `camera_path`).
+    pub cache_record: bool,
+    pub cache_dir: String,
+    pub cache_max_mb: f32,
+    pub cache_scrub: u32,
+    pub cache_count: u32,
+    pub cache_info: String,
+    pub want_cache_load: bool,
     // Flipbook inspector state (issue #21)
     pub flip_sheet: Option<FlipbookSheet>,
     pub flip_frame: u32,
@@ -319,6 +331,18 @@ impl AppState {
             flip_texture: None,
             flip_shown_frame: None,
             want_export_vdb: false,
+            want_import_vdb: false,
+            vdb_import_path: user_exports_dir()
+                .join("volumetric.vdb")
+                .display()
+                .to_string(),
+            cache_record: false,
+            cache_dir: user_exports_dir().join("cache").display().to_string(),
+            cache_max_mb: crate::cache::DEFAULT_CACHE_MAX_MB,
+            cache_scrub: 0,
+            cache_count: 0,
+            cache_info: String::new(),
+            want_cache_load: false,
             want_frame_camera: false,
             want_save: None,
             anim_field: "flame_intensity".to_string(),
@@ -1902,6 +1926,87 @@ pub fn draw(
                             .color(TEXT_MUTED)
                             .size(11.0),
                     );
+                    // VDB import (issue #20 phase 2): one compact row.
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut state.vdb_import_path)
+                                .desired_width(122.0)
+                                .hint_text("file.vdb"),
+                        );
+                        if ui
+                            .button("Import VDB")
+                            .on_hover_text(
+                                "Restore smoke/fuel/temperature (+velocity) from a Spectrum VDB into the live sim; resets time.",
+                            )
+                            .clicked()
+                        {
+                            state.want_import_vdb = true;
+                        }
+                    });
+                    // Snapshot cache (issue #23 phase 1): collapsed by default.
+                    egui::CollapsingHeader::new(
+                        RichText::new("Cache").color(TEXT_MUTED).size(11.0).strong(),
+                    )
+                    .id_salt("cache_controls")
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        ui.checkbox(
+                            &mut state.cache_record,
+                            RichText::new("Record while exporting sequence").size(12.0),
+                        );
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Dir").color(TEXT_MAIN).size(12.5));
+                            ui.add(
+                                egui::TextEdit::singleline(&mut state.cache_dir)
+                                    .desired_width(132.0),
+                            );
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Max MB").color(TEXT_MAIN).size(12.5));
+                            ui.add(
+                                egui::DragValue::new(&mut state.cache_max_mb)
+                                    .range(16.0..=8192.0)
+                                    .speed(8.0),
+                            );
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Frame").color(TEXT_MAIN).size(12.5));
+                            let max_frame = state.cache_count.saturating_sub(1);
+                            ui.add(
+                                egui::DragValue::new(&mut state.cache_scrub)
+                                    .range(0..=max_frame)
+                                    .speed(0.2),
+                            );
+                            if ui.button("Load").clicked() {
+                                state.want_cache_load = true;
+                            }
+                            if ui.button("Scan").clicked() {
+                                match crate::cache::load_manifest(std::path::Path::new(
+                                    &state.cache_dir,
+                                )) {
+                                    Ok(m) => {
+                                        state.cache_count = m.frames.len() as u32;
+                                        state.cache_info = format!(
+                                            "{} frames · {:.1} MB (cap {:.0} MB)",
+                                            m.frames.len(),
+                                            m.total_bytes as f32 / (1024.0 * 1024.0),
+                                            m.max_bytes as f32 / (1024.0 * 1024.0)
+                                        );
+                                    }
+                                    Err(e) => state.cache_info = e,
+                                }
+                            }
+                        });
+                        ui.label(
+                            RichText::new(if state.cache_info.is_empty() {
+                                "Scan to list cached frames.".to_string()
+                            } else {
+                                state.cache_info.clone()
+                            })
+                            .color(TEXT_MUTED)
+                            .size(11.0),
+                        );
+                    });
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
                         ui.add(

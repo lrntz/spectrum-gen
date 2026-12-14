@@ -7,6 +7,7 @@
 //!
 //! See `--help`.
 
+mod cache;
 mod camera;
 mod engine;
 mod exr;
@@ -67,6 +68,14 @@ struct Cli {
     vdb_velocity: bool,
     vdb_unit_scale: Option<f32>,
     vdb_threshold: Option<f32>,
+    import_vdb: Option<PathBuf>,
+    import_frame: u32,
+    cache_out: Option<PathBuf>,
+    cache_in: Option<PathBuf>,
+    cache_frame: Option<u32>,
+    cache_range: Option<(u32, u32)>,
+    cache_resume: Option<u32>,
+    cache_max_mb: Option<f32>,
     pass: Option<String>,
     pack: Option<Vec<String>>,
     backplate: Option<PathBuf>,
@@ -113,6 +122,14 @@ impl Default for Cli {
             vdb_velocity: false,
             vdb_unit_scale: None,
             vdb_threshold: None,
+            import_vdb: None,
+            import_frame: 0,
+            cache_out: None,
+            cache_in: None,
+            cache_frame: None,
+            cache_range: None,
+            cache_resume: None,
+            cache_max_mb: None,
             pass: None,
             pack: None,
             backplate: None,
@@ -206,6 +223,24 @@ OPTIONS:
                                    0.01 = centimetres; default 1)
   --vdb-threshold <F>              VDB near-empty threshold 0..1 (values
                                    below are written as 0; default 0)
+  --import-vdb <FILE.vdb>          Import a Spectrum-written VDB into the
+                                   sim fields before warmup (smoke/fuel/
+                                   temperature + velocity_x/y/z if present;
+                                   use --warmup 0 to resume from it)
+  --import-frame <N>               Timeline frame recorded with the imported
+                                   VDB (default 0; sim_time = N * frame_dt)
+  --cache-out <DIR>                Record per-frame field snapshots while
+                                   rendering/exporting (manifest.json +
+                                   frame_%04d.spcsnap per output frame)
+  --cache-in <DIR>                 Read snapshots from a cache directory
+  --cache-frame <N>                With --cache-in: render cached frame N
+                                   only (no simulation; scrub)
+  --cache-range <A-B>              With --cache-in: render cached frames A..B
+                                   inclusive into --out (no simulation)
+  --cache-resume <N>               With --cache-in: restore cached frame N
+                                   and continue stepping from it
+  --cache-max-mb <F>               Disk cap for --cache-out recordings (MiB;
+                                   default 512; recording stops at the cap)
   --pass <NAME>                    Render pass: beauty (default), depth,
                                    smoke_mask, flame_mask, emissive or
                                    temperature (scalar passes are raw
@@ -437,6 +472,55 @@ fn parse_cli() -> Result<Cli, String> {
                     next_val(&args, &mut i, a)?
                         .parse()
                         .map_err(|_| "bad --vdb-threshold".to_string())?,
+                )
+            }
+            "--import-vdb" => cli.import_vdb = Some(PathBuf::from(next_val(&args, &mut i, a)?)),
+            "--import-frame" => {
+                cli.import_frame = next_val(&args, &mut i, a)?
+                    .parse()
+                    .map_err(|_| "bad --import-frame".to_string())?
+            }
+            "--cache-out" => cli.cache_out = Some(PathBuf::from(next_val(&args, &mut i, a)?)),
+            "--cache-in" => cli.cache_in = Some(PathBuf::from(next_val(&args, &mut i, a)?)),
+            "--cache-frame" => {
+                cli.cache_frame = Some(
+                    next_val(&args, &mut i, a)?
+                        .parse()
+                        .map_err(|_| "bad --cache-frame".to_string())?,
+                )
+            }
+            "--cache-range" => {
+                let v = next_val(&args, &mut i, a)?;
+                let (a_s, b_s) = v
+                    .split_once('-')
+                    .ok_or_else(|| format!("bad --cache-range '{v}' (expected A-B, e.g. 30-40)"))?;
+                let a: u32 = a_s
+                    .trim()
+                    .parse()
+                    .map_err(|_| format!("bad --cache-range '{v}' (expected A-B)"))?;
+                let b: u32 = b_s
+                    .trim()
+                    .parse()
+                    .map_err(|_| format!("bad --cache-range '{v}' (expected A-B)"))?;
+                if a > b {
+                    return Err(format!(
+                        "bad --cache-range '{v}': start frame {a} is after end frame {b}"
+                    ));
+                }
+                cli.cache_range = Some((a, b));
+            }
+            "--cache-resume" => {
+                cli.cache_resume = Some(
+                    next_val(&args, &mut i, a)?
+                        .parse()
+                        .map_err(|_| "bad --cache-resume".to_string())?,
+                )
+            }
+            "--cache-max-mb" => {
+                cli.cache_max_mb = Some(
+                    next_val(&args, &mut i, a)?
+                        .parse()
+                        .map_err(|_| "bad --cache-max-mb".to_string())?,
                 )
             }
             other => {
@@ -1463,6 +1547,180 @@ fn swizzle_velocity(vx: f32, vy: f32, vz: f32, y_up: bool) -> (f32, f32, f32) {
     if y_up { (vx, vy, vz) } else { (vx, -vz, vy) }
 }
 
+/// Inverse of `swizzle_velocity` (issue #20 phase 2): file-axis velocity
+/// components back to sim-space y-up.
+fn unswizzle_velocity(fx: f32, fy: f32, fz: f32, y_up: bool) -> (f32, f32, f32) {
+    if y_up { (fx, fy, fz) } else { (fx, fz, -fy) }
+}
+
+/// Build a GPU-ready raw half-float snapshot from parsed VDB grids
+/// (issue #20 phase 2). Requires the `smoke`, `fuel` and `temperature`
+/// grids; uses `velocity_x/y/z` when present (zero velocity otherwise).
+/// The exported `temperature` grid is fuel-gated and scaled, so it is
+/// un-scaled back here where the gate is non-zero (cold cells with
+/// zero fuel lose their residual sub-unity temperature — documented
+/// approximation; the binary snapshot cache is the exact path).
+/// `vorticity` mirrors sources.wgsl's |curl| gate for the stored w
+/// channel; pressure starts at zero (warm start re-converges).
+fn frame_snapshot_from_vdb(
+    file: &vdb::VdbFile,
+    grid_res: u32,
+    sim_frame: u64,
+    sim_time: f32,
+    domain_size: f32,
+    vorticity: f32,
+) -> Result<cache::FrameSnapshot, String> {
+    let g = grid_res as usize;
+    let n = g * g * g;
+    let find = |name: &str| -> Result<&vdb::GridData, String> {
+        let grid = file
+            .grids
+            .iter()
+            .find(|gr| gr.name == name)
+            .ok_or_else(|| {
+                format!("VDB is missing required grid '{name}' (expected a Spectrum VDB export)")
+            })?;
+        if grid.dims != (grid_res, grid_res, grid_res) {
+            return Err(format!(
+                "VDB grid '{}' is {}x{}x{} but the simulation grid is {grid_res}³ (export and import with the same grid resolution)",
+                name, grid.dims.0, grid.dims.1, grid.dims.2
+            ));
+        }
+        Ok(grid)
+    };
+    let smoke = find("smoke")?;
+    let fuel = find("fuel")?;
+    let temperature = find("temperature")?;
+    let vel_grids = ["velocity_x", "velocity_y", "velocity_z"];
+    let has_vel = vel_grids
+        .iter()
+        .all(|nm| file.grids.iter().any(|gr| gr.name == *nm));
+    let vel = if has_vel {
+        Some([
+            find("velocity_x")?,
+            find("velocity_y")?,
+            find("velocity_z")?,
+        ])
+    } else {
+        None
+    };
+    let mut scalars = Vec::with_capacity(n * 3);
+    for i in 0..n {
+        let s = smoke.values[i].max(0.0);
+        let f = fuel.values[i].max(0.0);
+        let gate = (f * 1.3).clamp(0.0, 1.0);
+        let t = if gate > 1e-6 {
+            (temperature.values[i] / (gate * 1.2)).clamp(0.0, 2.0)
+        } else {
+            0.0
+        };
+        scalars.push(engine::encode_f16(s));
+        scalars.push(engine::encode_f16(f));
+        scalars.push(engine::encode_f16(t));
+    }
+    let mut vx = vec![0.0f32; n];
+    let mut vy = vec![0.0f32; n];
+    let mut vz = vec![0.0f32; n];
+    if let Some([gx, gy, gz]) = vel {
+        for i in 0..n {
+            let (x, y, z) = unswizzle_velocity(gx.values[i], gy.values[i], gz.values[i], file.y_up);
+            vx[i] = x;
+            vy[i] = y;
+            vz[i] = z;
+        }
+    }
+    let mut velocity = Vec::with_capacity(n * 4);
+    let h = domain_size / grid_res as f32;
+    let inv2h = 1.0 / (2.0 * h);
+    let edge = grid_res as i32 - 1;
+    let cell_idx = |x: i32, y: i32, z: i32| -> usize {
+        let cx = x.clamp(0, edge) as usize;
+        let cy = y.clamp(0, edge) as usize;
+        let cz = z.clamp(0, edge) as usize;
+        cx + g * (cy + g * cz)
+    };
+    for z in 0..g {
+        for y in 0..g {
+            for x in 0..g {
+                let i = x + g * (y + g * z);
+                velocity.push(engine::encode_f16(vx[i]));
+                velocity.push(engine::encode_f16(vy[i]));
+                velocity.push(engine::encode_f16(vz[i]));
+                let mut vort = 0.0f32;
+                if vorticity > 0.001 && vel.is_some() {
+                    // Same central-difference curl as sources.wgsl
+                    // (only the magnitude is stored in vel.w).
+                    let (xi, yi, zi) = (x as i32, y as i32, z as i32);
+                    let xp = cell_idx(xi + 1, yi, zi);
+                    let xm = cell_idx(xi - 1, yi, zi);
+                    let yp = cell_idx(xi, yi + 1, zi);
+                    let ym = cell_idx(xi, yi - 1, zi);
+                    let zp = cell_idx(xi, yi, zi + 1);
+                    let zm = cell_idx(xi, yi, zi - 1);
+                    let cx = ((vy[zp] - vy[zm]) - (vz[yp] - vz[ym])) * inv2h;
+                    let cy = ((vz[xp] - vz[xm]) - (vx[zp] - vx[zm])) * inv2h;
+                    let cz = ((vx[yp] - vx[ym]) - (vy[xp] - vy[xm])) * inv2h;
+                    vort = (cx * cx + cy * cy + cz * cz).sqrt();
+                }
+                velocity.push(engine::encode_f16(vort));
+            }
+        }
+    }
+    Ok(cache::FrameSnapshot {
+        grid_res,
+        sim_frame,
+        sim_time,
+        frame_index: 0,
+        velocity,
+        scalars,
+        pressure: vec![engine::encode_f16(0.0); n],
+    })
+}
+
+/// Render the current engine state to a single image file (LDR through
+/// the offscreen target + readback, or EXR through the linear HDR path).
+#[allow(clippy::too_many_arguments)]
+fn render_frame_to_file(
+    engine: &mut Engine,
+    offscreen: &wgpu::Texture,
+    view: &wgpu::TextureView,
+    eval: &Params,
+    camera: &CameraRig,
+    width: u32,
+    height: u32,
+    steps_override: Option<u32>,
+    plate: &Option<(Vec<u8>, u32, u32)>,
+    fmt: ui::ExportFormat,
+    path: &Path,
+) -> Result<(), String> {
+    if fmt == ui::ExportFormat::Exr {
+        let half = capture_exr_frame(engine, eval, camera, width, height, steps_override)?;
+        exr::write_exr(path, &half, width, height)?;
+        return Ok(());
+    }
+    let mut encoder = engine
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("headless render"),
+        });
+    engine.encode_volume(
+        &mut encoder,
+        eval,
+        camera,
+        view,
+        (width, height),
+        steps_override,
+    );
+    engine.queue.submit([encoder.finish()]);
+    let mut rgba = engine
+        .readback_rgba(offscreen, width, height)
+        .ok_or("readback failed")?;
+    if let Some((plate_rgba, pw, ph)) = plate {
+        composite_backplate(&mut rgba, width, height, plate_rgba, *pw, *ph);
+    }
+    save_frame(path, &rgba, width, height, fmt)
+}
+
 /// Export the current simulation fields as an OpenVDB file.
 /// Grids: `density` = smoke + flame density (so flames show by default
 /// in Blender/Houdini viewers), `smoke`, `fuel`, `flame` (for Volume
@@ -1793,6 +2051,30 @@ fn variation_path(path: &Path, index: usize, multi: bool) -> PathBuf {
 }
 
 fn run_headless(cli: Cli) -> Result<(), String> {
+    // Cache/import option validation (issues #20/#23): clean early errors.
+    if (cli.cache_frame.is_some() || cli.cache_range.is_some() || cli.cache_resume.is_some())
+        && cli.cache_in.is_none()
+    {
+        return Err("--cache-frame/--cache-range/--cache-resume require --cache-in <DIR>".into());
+    }
+    if cli.cache_frame.is_some() && cli.cache_range.is_some() {
+        return Err("use either --cache-frame or --cache-range, not both".into());
+    }
+    if cli.cache_resume.is_some() && (cli.cache_frame.is_some() || cli.cache_range.is_some()) {
+        return Err("--cache-resume cannot be combined with --cache-frame/--cache-range".into());
+    }
+    if cli.cache_in.is_some() && cli.import_vdb.is_some() {
+        return Err("--cache-in cannot be combined with --import-vdb".into());
+    }
+    if cli.cache_in.is_some()
+        && (cli.cache_frame.is_some() || cli.cache_range.is_some())
+        && (cli.flipbook || cli.vdb_out.is_some())
+    {
+        return Err(
+            "cached-frame export (--cache-frame/--cache-range) supports raster --out/--snapshot only (no --flipbook/--vdb-out)"
+                .into(),
+        );
+    }
     let merged = params::all_presets();
     let (mut par, preset_name) = load_preset_params(cli.preset.as_deref(), &merged);
     if let Some(g) = cli.grid {
@@ -1963,6 +2245,164 @@ fn run_headless(cli: Cli) -> Result<(), String> {
         let camera = camera_from_cli(&cli, cam_file.as_ref(), par.domain());
         let dt = par.frame_dt().max(1e-4);
 
+        // Issue #20 phase 2: restore sim fields from a Spectrum VDB.
+        if let Some(vdb_in) = &cli.import_vdb {
+            let file = vdb::read_vdb(vdb_in)?;
+            let sim_frame = cli.import_frame as u64;
+            let sim_time = sim_frame as f32 * dt;
+            let snap = frame_snapshot_from_vdb(
+                &file,
+                par.grid_res,
+                sim_frame,
+                sim_time,
+                par.domain(),
+                par.vorticity,
+            )?;
+            if !file.grids.iter().any(|gr| gr.name == "velocity_x") {
+                eprintln!(
+                    "warning: VDB has no velocity_x/y/z grids; importing with zero velocity (export with --vdb-velocity to include them)"
+                );
+            }
+            engine.restore_frame_snapshot(&snap)?;
+            eprintln!(
+                "vdb imported: {} grids from {} into {}³ (frame {} t={:.2}s, cell {:.4})",
+                file.grids.len(),
+                vdb_in.display(),
+                par.grid_res,
+                snap.sim_frame,
+                snap.sim_time,
+                file.cell
+            );
+        }
+
+        // Issue #23 phase 1: cached-frame scrub/export (no simulation).
+        if let Some(cache_dir) = &cli.cache_in
+            && (cli.cache_frame.is_some() || cli.cache_range.is_some())
+        {
+            let manifest = cache::load_manifest(cache_dir)?;
+            if engine.grid_res != manifest.grid_res {
+                engine.alloc_grid(manifest.grid_res);
+            }
+            let indices: Vec<u32> = match (cli.cache_frame, cli.cache_range) {
+                (Some(n), _) => vec![n],
+                (_, Some((a, b))) => (a..=b).collect(),
+                _ => unreachable!(),
+            };
+            if snapshot_path.is_some() && indices.len() != 1 {
+                return Err(
+                    "--snapshot needs a single cached frame; use --cache-frame <N> (or --out for a range)"
+                        .into(),
+                );
+            }
+            let fmt = cli.out_format.unwrap_or_default();
+            for idx in indices {
+                let snap = cache::load_snapshot_frame(cache_dir, &manifest, idx)?;
+                engine.restore_frame_snapshot(&snap)?;
+                let eval = par.evaluated_at(engine.sim_frame as f32);
+                if let Some(snap_out) = &snapshot_path {
+                    let sp = snap_out.with_extension(fmt.extension());
+                    render_frame_to_file(
+                        &mut engine,
+                        &offscreen,
+                        &view,
+                        &eval,
+                        &camera,
+                        width,
+                        height,
+                        steps_override,
+                        &plate,
+                        fmt,
+                        &sp,
+                    )?;
+                    eprintln!(
+                        "snapshot saved: {} (cache frame {idx}, sim_frame {} t={:.2}s)",
+                        sp.display(),
+                        engine.sim_frame,
+                        engine.sim_time
+                    );
+                } else {
+                    let path = out_dir.join(format!("frame_{idx:04}.{}", fmt.extension()));
+                    render_frame_to_file(
+                        &mut engine,
+                        &offscreen,
+                        &view,
+                        &eval,
+                        &camera,
+                        width,
+                        height,
+                        steps_override,
+                        &plate,
+                        fmt,
+                        &path,
+                    )?;
+                    eprintln!(
+                        "cache frame {idx} -> {} (sim_frame {} t={:.2}s)",
+                        path.display(),
+                        engine.sim_frame,
+                        engine.sim_time
+                    );
+                }
+            }
+            continue;
+        }
+
+        // Issue #23 phase 1: resume stepping from a cached frame.
+        if let (Some(cache_dir), Some(resume_idx)) = (&cli.cache_in, cli.cache_resume) {
+            let manifest = cache::load_manifest(cache_dir)?;
+            if engine.grid_res != manifest.grid_res {
+                engine.alloc_grid(manifest.grid_res);
+            }
+            let snap = cache::load_snapshot_frame(cache_dir, &manifest, resume_idx)?;
+            engine.restore_frame_snapshot(&snap)?;
+            eprintln!(
+                "resumed from cache frame {resume_idx} (sim_frame {} t={:.2}s)",
+                engine.sim_frame, engine.sim_time
+            );
+            let (sm, fu, te, ve, nz, cy, ty, vy) = engine.field_stats(par.domain());
+            eprintln!(
+                "fields restored: smoke max {sm:.3} fuel max {fu:.3} temp max {te:.3} |vel| max {ve:.2} vy max {vy:.2} nonzero {nz} smoke centroidY {cy:.2} topY {ty:.2}"
+            );
+        }
+
+        // Issue #23 phase 1: optional snapshot recording.
+        let mut recorder: Option<cache::CacheRecorder> = match &cli.cache_out {
+            Some(dir) => {
+                let dir = variation_path(dir, vi, multi);
+                let max_mb = cli.cache_max_mb.unwrap_or(cache::DEFAULT_CACHE_MAX_MB);
+                Some(cache::CacheRecorder::create(
+                    &dir,
+                    par.grid_res,
+                    par.fps,
+                    dt,
+                    par.seed,
+                    par.domain(),
+                    max_mb,
+                )?)
+            }
+            None => None,
+        };
+        let record_cache_frame = |recorder: &mut Option<cache::CacheRecorder>,
+                                  index: u32,
+                                  engine: &Engine| {
+            if let Some(rec) = recorder.as_mut()
+                && !rec.stopped
+            {
+                match rec.record(engine, index, None) {
+                    Ok(true) => {}
+                    Ok(false) => eprintln!(
+                        "warning: cache cap {:.0} MB reached; recording stopped at frame {index}",
+                        rec.cap_mb()
+                    ),
+                    Err(e) => {
+                        eprintln!(
+                            "warning: cache record failed at frame {index}: {e}; recording stopped"
+                        );
+                        rec.stopped = true;
+                    }
+                }
+            }
+        };
+
         eprintln!(
             "preset '{preset_name}' grid {} warmup {} frames {} -> {}",
             par.grid_res,
@@ -1994,6 +2434,7 @@ fn run_headless(cli: Cli) -> Result<(), String> {
             let fmt = cli.out_format.unwrap_or_default();
             let snap_path = snap.with_extension(fmt.extension());
             let eval = par.evaluated_at(engine.sim_frame as f32);
+            record_cache_frame(&mut recorder, 0, &engine);
             if fmt == ui::ExportFormat::Exr {
                 // Linear HDR half-float path (issue #17).
                 let half =
@@ -2028,6 +2469,22 @@ fn run_headless(cli: Cli) -> Result<(), String> {
                 let path = vdb_frame_path(vdb_out, 0, 1);
                 write_vdb_from_engine(&engine, &path, &eval)?;
                 eprintln!("vdb saved: {}", path.display());
+            }
+            if let Some(rec) = recorder.take() {
+                let dir_disp = rec.dir.display().to_string();
+                let cap = rec.cap_mb();
+                let truncated = rec.manifest.truncated;
+                let m = rec.finish()?;
+                eprintln!(
+                    "cache: {} frames, {:.1} MB / cap {:.0} MB -> {}",
+                    m.frames.len(),
+                    m.total_bytes as f32 / (1024.0 * 1024.0),
+                    cap,
+                    dir_disp
+                );
+                if truncated {
+                    eprintln!("warning: cache recording stopped at the cap (--cache-max-mb)");
+                }
             }
             continue;
         }
@@ -2064,6 +2521,9 @@ fn run_headless(cli: Cli) -> Result<(), String> {
                 None
             };
         for f in 0..cli.frames {
+            // Record the pre-render state of this output frame (issue #23):
+            // restores reproduce both the render and continuation exactly.
+            record_cache_frame(&mut recorder, f, &engine);
             // Render/capture the state after `sim_frame` steps using
             // tracks evaluated at that same frame (issue #12).
             let eval = par.evaluated_at(engine.sim_frame as f32);
@@ -2154,6 +2614,22 @@ fn run_headless(cli: Cli) -> Result<(), String> {
                 total_h
             );
         }
+        if let Some(rec) = recorder.take() {
+            let dir_disp = rec.dir.display().to_string();
+            let cap = rec.cap_mb();
+            let truncated = rec.manifest.truncated;
+            let m = rec.finish()?;
+            eprintln!(
+                "cache: {} frames, {:.1} MB / cap {:.0} MB -> {}",
+                m.frames.len(),
+                m.total_bytes as f32 / (1024.0 * 1024.0),
+                cap,
+                dir_disp
+            );
+            if truncated {
+                eprintln!("warning: cache recording stopped at the cap (--cache-max-mb)");
+            }
+        }
         eprintln!(
             "sequence done: {} frames in {:.1}s",
             cli.frames,
@@ -2230,6 +2706,8 @@ struct Runtime {
     export_remaining: u32,
     export_dir: PathBuf,
     export_counter: u32,
+    /// Optional snapshot-cache recorder for the active GUI export (issue #23).
+    cache_recorder: Option<cache::CacheRecorder>,
     modifiers: ModifiersState,
     cam_debug: bool,
     perf_debug: bool,
@@ -2365,6 +2843,7 @@ impl Runtime {
             export_remaining: 0,
             export_dir: params::user_exports_dir().join("sequence"),
             export_counter: 0,
+            cache_recorder: None,
             modifiers: ModifiersState::default(),
             cam_debug: std::env::var_os("SPECTRUM_DEBUG_CAMERA").is_some(),
             perf_debug: std::env::var_os("SPECTRUM_DEBUG_PERF").is_some(),
@@ -2813,6 +3292,32 @@ impl Runtime {
                 };
                 self.export_preset = self.app.active_preset.clone();
                 self.flip_packer = None;
+                // Issue #23 phase 1: optional snapshot-cache recording.
+                let cache_rec = if self.app.cache_record {
+                    let dir = PathBuf::from(self.app.cache_dir.clone());
+                    match cache::CacheRecorder::create(
+                        &dir,
+                        self.engine.grid_res,
+                        self.export_fps,
+                        self.app.params.frame_dt().max(1e-4),
+                        self.app.params.seed,
+                        self.app.params.domain(),
+                        self.app.cache_max_mb,
+                    ) {
+                        Ok(rec) => {
+                            self.app.cache_count = 0;
+                            self.app.cache_info = format!("recording -> {}", dir.display());
+                            Some(rec)
+                        }
+                        Err(e) => {
+                            eprintln!("cache recording disabled: {e}");
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+                self.cache_recorder = cache_rec;
                 // Restore the slider scale for the export (issue #28):
                 // offline rendering has no fps to trade, so frames must not
                 // inherit whatever the adaptor had decayed to.
@@ -2848,6 +3353,94 @@ impl Runtime {
                 Err(e) => {
                     self.app.status = format!("VDB export failed: {e}");
                 }
+            }
+        }
+        // Issue #20 phase 2: GUI VDB import (restores fields, resets clocks).
+        if self.app.want_import_vdb {
+            self.app.want_import_vdb = false;
+            let path = PathBuf::from(self.app.vdb_import_path.clone());
+            match vdb::read_vdb(&path) {
+                Ok(file) => {
+                    let g = file
+                        .grids
+                        .first()
+                        .map(|gr| gr.dims.0)
+                        .unwrap_or(self.engine.grid_res);
+                    let same_dims = file.grids.iter().all(|gr| gr.dims == (g, g, g));
+                    if !same_dims {
+                        self.app.status =
+                            "VDB import failed: grids in file have differing dimensions".into();
+                    } else {
+                        if self.engine.grid_res != g {
+                            self.engine.alloc_grid(g);
+                            self.app.params.grid_res = g;
+                        }
+                        match frame_snapshot_from_vdb(
+                            &file,
+                            g,
+                            0,
+                            0.0,
+                            self.app.params.domain(),
+                            self.app.params.vorticity,
+                        ) {
+                            Ok(snap) => match self.engine.restore_frame_snapshot(&snap) {
+                                Ok(()) => {
+                                    let vel_note =
+                                        if file.grids.iter().any(|gr| gr.name == "velocity_x") {
+                                            ""
+                                        } else {
+                                            " (no velocity grids — zero velocity)"
+                                        };
+                                    self.app.status = format!(
+                                        "VDB imported: {} grids ({g}³{vel_note}), sim reset: {}",
+                                        file.grids.len(),
+                                        path.display()
+                                    );
+                                }
+                                Err(e) => self.app.status = format!("VDB import failed: {e}"),
+                            },
+                            Err(e) => self.app.status = format!("VDB import failed: {e}"),
+                        }
+                    }
+                }
+                Err(e) => self.app.status = format!("VDB import failed: {e}"),
+            }
+        }
+        // Issue #23 phase 1: GUI cache scrub-load.
+        if self.app.want_cache_load {
+            self.app.want_cache_load = false;
+            let dir = PathBuf::from(self.app.cache_dir.clone());
+            let idx = self.app.cache_scrub;
+            match cache::load_manifest(&dir) {
+                Ok(manifest) => {
+                    self.app.cache_count = manifest.frames.len() as u32;
+                    self.app.cache_info = format!(
+                        "{} frames · {:.1} MB (cap {:.0} MB)",
+                        manifest.frames.len(),
+                        manifest.total_bytes as f32 / (1024.0 * 1024.0),
+                        manifest.max_bytes as f32 / (1024.0 * 1024.0)
+                    );
+                    match cache::load_snapshot_frame(&dir, &manifest, idx) {
+                        Ok(snap) => {
+                            if self.engine.grid_res != snap.grid_res {
+                                self.engine.alloc_grid(snap.grid_res);
+                                self.app.params.grid_res = snap.grid_res;
+                            }
+                            match self.engine.restore_frame_snapshot(&snap) {
+                                Ok(()) => {
+                                    self.app.playing = false;
+                                    self.app.status = format!(
+                                        "Cache frame {idx} loaded (sim_frame {} t={:.2}s)",
+                                        snap.sim_frame, snap.sim_time
+                                    );
+                                }
+                                Err(e) => self.app.status = format!("Cache load failed: {e}"),
+                            }
+                        }
+                        Err(e) => self.app.status = format!("Cache load failed: {e}"),
+                    }
+                }
+                Err(e) => self.app.status = format!("Cache load failed: {e}"),
             }
         }
 
@@ -3023,6 +3616,61 @@ impl Runtime {
         self.window.request_redraw();
     }
 
+    /// Record the frame just saved by the GUI export into the snapshot
+    /// cache (issue #23). Capture uses the jitter index the render
+    /// consumed (`engine.frame_index` is already incremented by it).
+    fn record_export_frame_to_cache(&mut self) {
+        let Some(rec) = self.cache_recorder.as_mut() else {
+            return;
+        };
+        if rec.stopped {
+            return;
+        }
+        let idx = self.export_counter;
+        let fi = self.engine.frame_index.wrapping_sub(1);
+        match rec.record(&self.engine, idx, Some(fi)) {
+            Ok(true) => {}
+            Ok(false) => {
+                self.app.cache_info = format!(
+                    "recording stopped at cap {:.0} MB (frame {idx})",
+                    rec.cap_mb()
+                );
+            }
+            Err(e) => {
+                eprintln!("cache record failed at frame {idx}: {e}; recording stopped");
+                rec.stopped = true;
+            }
+        }
+    }
+
+    /// Finish the active GUI cache recording (if any), updating the
+    /// panel info and appending the cache summary to `base_status`.
+    fn finish_cache_recording(&mut self, base_status: String) -> String {
+        let Some(rec) = self.cache_recorder.take() else {
+            return base_status;
+        };
+        let dir_disp = rec.dir.display().to_string();
+        let cap = rec.cap_mb();
+        let truncated = rec.manifest.truncated;
+        match rec.finish() {
+            Ok(m) => {
+                let info = format!(
+                    "{} frames · {:.1} MB (cap {:.0} MB)",
+                    m.frames.len(),
+                    m.total_bytes as f32 / (1024.0 * 1024.0),
+                    cap
+                );
+                self.app.cache_count = m.frames.len() as u32;
+                self.app.cache_info = info.clone();
+                format!(
+                    "{base_status} · cache: {info} -> {dir_disp}{}",
+                    if truncated { " (cap reached)" } else { "" }
+                )
+            }
+            Err(e) => format!("{base_status} · cache manifest error: {e}"),
+        }
+    }
+
     fn capture_sequence_frame(&mut self) {
         if self.export_remaining == 0 {
             return;
@@ -3050,17 +3698,21 @@ impl Runtime {
             .and_then(|half| exr::write_exr(&path, &half, w, h));
             match saved {
                 Ok(()) => {
+                    self.record_export_frame_to_cache();
                     self.export_counter += 1;
                     self.export_remaining -= 1;
-                    self.app.status = if self.export_remaining == 0 {
-                        format!("Sequence exported to {}", self.export_dir.display())
+                    if self.export_remaining == 0 {
+                        let base = format!("Sequence exported to {}", self.export_dir.display());
+                        self.app.status = self.finish_cache_recording(base);
                     } else {
-                        format!("Exporting… {} frames left", self.export_remaining)
-                    };
+                        self.app.status =
+                            format!("Exporting… {} frames left", self.export_remaining);
+                    }
                 }
                 Err(e) => {
                     self.export_remaining = 0;
-                    self.app.status = format!("EXR export failed: {e}");
+                    let base = format!("EXR export failed: {e}");
+                    self.app.status = self.finish_cache_recording(base);
                 }
             }
             self.last_instant = Instant::now();
@@ -3092,7 +3744,8 @@ impl Runtime {
                         Err(e) => {
                             self.export_remaining = 0;
                             self.export_is_flipbook = false;
-                            self.app.status = format!("Flipbook export failed: {e}");
+                            let base = format!("Flipbook export failed: {e}");
+                            self.app.status = self.finish_cache_recording(base);
                             self.last_instant = Instant::now();
                             return;
                         }
@@ -3114,6 +3767,7 @@ impl Runtime {
                 }
             };
             if saved_ok {
+                self.record_export_frame_to_cache();
                 self.export_counter += 1;
                 self.export_remaining -= 1;
                 if self.export_remaining == 0 {
@@ -3123,6 +3777,8 @@ impl Runtime {
                         self.app.status =
                             format!("Sequence exported to {}", self.export_dir.display());
                     }
+                    let base = self.app.status.clone();
+                    self.app.status = self.finish_cache_recording(base);
                 } else if self.export_is_flipbook {
                     self.app.status =
                         format!("Exporting flipbook… {} frames left", self.export_remaining);
@@ -3133,14 +3789,15 @@ impl Runtime {
                 self.export_remaining = 0;
                 self.export_is_flipbook = false;
                 self.flip_packer = None;
-                self.app.status = if self.export_is_flipbook {
+                let base = if self.export_is_flipbook {
                     match &flip_ok {
                         Some(Err(e)) => format!("Flipbook export failed: {e}"),
                         _ => "Flipbook export failed (write error)".into(),
                     }
                 } else {
-                    "Export failed (write error)".into()
+                    "Export failed (write error)".to_string()
                 };
+                self.app.status = self.finish_cache_recording(base);
             }
         }
         // The blocking readback stall must not leak into the next frame's dt.

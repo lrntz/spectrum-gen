@@ -7,6 +7,7 @@
 //!   scalars   x = smoke density, y = fuel, z = temperature
 //!   pressure  x = pressure (Jacobi warm-start persists across steps)
 
+use crate::cache::FrameSnapshot;
 use crate::camera::CameraRig;
 use crate::params::{LoopMode, MAX_COLLIDERS, MAX_EMITTERS, MAX_FORCES, MAX_POINT_LIGHTS, Params};
 use std::borrow::Cow;
@@ -2226,6 +2227,202 @@ impl Engine {
         Some((mx, my, mz, mv, nonzero, centroid_y, top_y))
     }
 
+    /// Copy one 3D field texture back and strip row padding: dense
+    /// x-fastest list of 4 raw half-float bits per texel (issue #23).
+    fn readback_field_halves(&self, texture: &wgpu::Texture) -> Option<Vec<u16>> {
+        let g = self.grid_res as usize;
+        let raw_row = (g * 8) as u32;
+        let bpr = align_up(raw_row, 256);
+        let size = bpr as u64 * (g * g) as u64;
+        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("field halves readback"),
+            size,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("field halves readback"),
+            });
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture,
+                mip_level: 0,
+                origin: Default::default(),
+                aspect: Default::default(),
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(bpr),
+                    rows_per_image: Some(g as u32),
+                },
+            },
+            wgpu::Extent3d {
+                width: g as u32,
+                height: g as u32,
+                depth_or_array_layers: g as u32,
+            },
+        );
+        self.queue.submit([encoder.finish()]);
+        let (tx, rx) = mpsc::channel();
+        buffer.slice(..).map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        loop {
+            self.device.poll(wgpu::PollType::Poll).ok();
+            match rx.try_recv() {
+                Ok(Ok(())) => break,
+                Ok(Err(_)) => return None,
+                Err(mpsc::TryRecvError::Empty) => {
+                    self.device.poll(wgpu::PollType::wait_indefinitely()).ok();
+                }
+                Err(mpsc::TryRecvError::Disconnected) => return None,
+            }
+        }
+        let slice = buffer.slice(..);
+        let mapped = slice.get_mapped_range().ok()?;
+        let mut out = Vec::with_capacity(g * g * g * 4);
+        for z in 0..g {
+            for y in 0..g {
+                let row_start = (z * g + y) * bpr as usize;
+                for x in 0..g {
+                    let o = row_start + x * 8;
+                    for c in 0..4 {
+                        out.push(u16::from_le_bytes([
+                            mapped[o + c * 2],
+                            mapped[o + c * 2 + 1],
+                        ]));
+                    }
+                }
+            }
+        }
+        drop(mapped);
+        buffer.unmap();
+        Some(out)
+    }
+
+    /// Capture the full simulation state (velocity + scalars + pressure
+    /// fields as raw half-float bits, plus clocks) for the snapshot cache
+    /// (issue #23).  `frame_index` is the render-jitter phase stored with
+    /// the snapshot; headless captures happen before the frame's render
+    /// (`self.frame_index` is the value the render will use).
+    pub fn capture_frame_snapshot(&self) -> Option<FrameSnapshot> {
+        let g = self.grid_res;
+        let vel = self.readback_field_halves(&self.vel[self.cur_vel])?;
+        let scal = self.readback_field_halves(&self.scal[self.cur_scal])?;
+        let press = self.readback_field_halves(&self.press[self.cur_press])?;
+        let n = (g as usize).pow(3);
+        let mut scalars = Vec::with_capacity(n * 3);
+        for i in 0..n {
+            scalars.push(scal[i * 4]);
+            scalars.push(scal[i * 4 + 1]);
+            scalars.push(scal[i * 4 + 2]);
+        }
+        let mut pressure = Vec::with_capacity(n);
+        for i in 0..n {
+            pressure.push(press[i * 4]);
+        }
+        Some(FrameSnapshot {
+            grid_res: g,
+            sim_frame: self.sim_frame,
+            sim_time: self.sim_time,
+            frame_index: self.frame_index,
+            velocity: vel,
+            scalars,
+            pressure,
+        })
+    }
+
+    /// Restore a captured snapshot into the live fields (issue #23):
+    /// clears both ping-pong slots, uploads the raw half-float texels
+    /// into slot 0, and restores the clocks/jitter phase. Loop state is
+    /// reset (mid-cycle seamless snapshot state is not cached). Pressure
+    /// is restored too, so stepping/resumed renders match an
+    /// uninterrupted run bit-for-bit.
+    pub fn restore_frame_snapshot(&mut self, snap: &FrameSnapshot) -> Result<(), String> {
+        let g = self.grid_res as usize;
+        if snap.grid_res as usize != g {
+            return Err(format!(
+                "snapshot grid {}³ does not match current grid {}³",
+                snap.grid_res, self.grid_res
+            ));
+        }
+        let n = g * g * g;
+        if snap.velocity.len() != n * 4 || snap.scalars.len() != n * 3 || snap.pressure.len() != n {
+            return Err(format!(
+                "snapshot field lengths do not match grid {g}³ (vel {} scal {} press {})",
+                snap.velocity.len(),
+                snap.scalars.len(),
+                snap.pressure.len()
+            ));
+        }
+        if !snap.sim_time.is_finite() {
+            return Err("snapshot sim_time is not finite".into());
+        }
+        // Clear both slots + bookkeeping (loop state, clocks, jitter).
+        self.reset();
+        let bpr = align_up((g * 8) as u32, 256) as usize;
+        let mut vel_buf = vec![0u8; bpr * g * g];
+        let mut scal_buf = vec![0u8; bpr * g * g];
+        let mut press_buf = vec![0u8; bpr * g * g];
+        for z in 0..g {
+            for y in 0..g {
+                let dst_row = (z * g + y) * bpr;
+                for x in 0..g {
+                    let i = z * g * g + y * g + x;
+                    let o = dst_row + x * 8;
+                    for c in 0..4 {
+                        let v = snap.velocity[i * 4 + c].to_le_bytes();
+                        vel_buf[o + c * 2] = v[0];
+                        vel_buf[o + c * 2 + 1] = v[1];
+                    }
+                    for c in 0..3 {
+                        let v = snap.scalars[i * 3 + c].to_le_bytes();
+                        scal_buf[o + c * 2] = v[0];
+                        scal_buf[o + c * 2 + 1] = v[1];
+                    }
+                    let v = snap.pressure[i].to_le_bytes();
+                    press_buf[o] = v[0];
+                    press_buf[o + 1] = v[1];
+                }
+            }
+        }
+        let upload = |tex: &wgpu::Texture, data: &[u8]| {
+            self.queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: tex,
+                    mip_level: 0,
+                    origin: Default::default(),
+                    aspect: Default::default(),
+                },
+                data,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(bpr as u32),
+                    rows_per_image: Some(g as u32),
+                },
+                wgpu::Extent3d {
+                    width: g as u32,
+                    height: g as u32,
+                    depth_or_array_layers: g as u32,
+                },
+            );
+        };
+        upload(&self.vel[0], &vel_buf);
+        upload(&self.scal[0], &scal_buf);
+        upload(&self.press[0], &press_buf);
+        self.cur_vel = 0;
+        self.cur_scal = 0;
+        self.cur_press = 0;
+        self.sim_frame = snap.sim_frame;
+        self.sim_time = snap.sim_time;
+        self.frame_index = snap.frame_index;
+        Ok(())
+    }
+
     /// Read back the current scalar fields (smoke, fuel, temperature),
     /// each a dense `grid_res³` array with index `x + nx*(y + ny*z)`.
     /// Used by the OpenVDB exporter.
@@ -2642,7 +2839,7 @@ fn align_up(v: u32, align: u32) -> u32 {
     v.div_ceil(align) * align
 }
 
-fn decode_f16(bits: u16) -> f32 {
+pub(crate) fn decode_f16(bits: u16) -> f32 {
     let sign = (bits >> 15) & 1;
     let exp = (bits >> 10) & 0x1f;
     let frac = (bits & 0x3ff) as f32;
@@ -2654,6 +2851,58 @@ fn decode_f16(bits: u16) -> f32 {
         (1.0 + frac / 1024.0) * 2f32.powi(exp as i32 - 15)
     };
     if sign == 1 { -mag } else { mag }
+}
+
+/// Encode an f32 as IEEE-754 binary16 (round-to-nearest-even), keeping
+/// sign, inf and quiet-NaN. Used when importing f32 values into the
+/// half-float GPU fields (issue #20 phase 2).
+pub(crate) fn encode_f16(v: f32) -> u16 {
+    let bits = v.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xff) as i32;
+    let mant = bits & 0x007f_ffff;
+    if exp == 0xff {
+        if mant == 0 {
+            return sign | 0x7c00;
+        }
+        return sign | 0x7e00 | ((mant >> 13) as u16 & 0x03ff);
+    }
+    let unbiased = exp - 127;
+    if unbiased > 15 {
+        return sign | 0x7c00;
+    }
+    if unbiased < -24 {
+        return sign;
+    }
+    if unbiased >= -14 {
+        let mut m = mant >> 13;
+        let rem = mant & 0x1fff;
+        if rem > 0x1000 || (rem == 0x1000 && (m & 1) == 1) {
+            m += 1;
+            if m == 0x400 {
+                let e = unbiased + 15 + 1;
+                if e >= 31 {
+                    return sign | 0x7c00;
+                }
+                return sign | ((e as u16) << 10);
+            }
+        }
+        return sign | (((unbiased + 15) as u16) << 10) | m as u16;
+    }
+    // Subnormal: value = 2^(unbiased) * (1 + mant/2^23).
+    let shift = (-unbiased - 14) as u32; // 1..=10
+    let full = (1u32 << 23) | mant;
+    let total_shift = shift + 13; // 14..=23
+    let mut q = full >> total_shift;
+    let rem = full & ((1u32 << total_shift) - 1);
+    let half = 1u32 << (total_shift - 1);
+    if rem > half || (rem == half && (q & 1) == 1) {
+        q += 1;
+    }
+    if q >= 0x400 {
+        return sign | 0x0400; // rounded up to the smallest normal
+    }
+    sign | q as u16
 }
 
 /// (Re)generate the noise texture contents for `seed` and upload them
@@ -2832,6 +3081,40 @@ mod tests {
         // Degenerate inputs keep the requested count.
         assert_eq!(super::effective_substeps(0.0, 3), 3);
         assert_eq!(super::effective_substeps(-1.0, 0), 1);
+    }
+
+    #[test]
+    fn f16_encode_decode_roundtrip_and_edges() {
+        // Every representable half bit pattern (finite ones) must
+        // decode -> encode back to the identical bit pattern: this is
+        // what makes VDB f32 -> GPU f16 import exact for existing
+        // half values.
+        for bits in 0u16..=0xffff {
+            let exp = (bits >> 10) & 0x1f;
+            if exp == 31 {
+                continue; // inf/nan handled separately
+            }
+            let v = super::decode_f16(bits);
+            if v == 0.0 {
+                // -0.0 must stay -0.0
+                assert_eq!(super::encode_f16(v), bits & 0x8000, "zero {bits:#x}");
+                continue;
+            }
+            assert_eq!(super::encode_f16(v), bits, "bits {bits:#x} value {v}");
+        }
+        // Rounding: 1.00048828125 (halfway between 1 and 1+2^-10)
+        // rounds to even -> 1.0; slightly above rounds up.
+        assert_eq!(super::encode_f16(1.0), 0x3c00);
+        assert_eq!(super::encode_f16(1.0 + 2f32.powi(-11)), 0x3c00);
+        assert_eq!(super::encode_f16(1.0 + 2f32.powi(-11) * 1.5), 0x3c01);
+        // Overflow -> inf, NaN -> quiet NaN, negatives keep sign.
+        assert_eq!(super::encode_f16(70000.0), 0x7c00);
+        assert_eq!(super::encode_f16(-70000.0), 0xfc00);
+        assert!(super::encode_f16(f32::NAN) & 0x7c00 == 0x7c00);
+        assert_eq!(super::encode_f16(-2.0), 0xc000);
+        // Subnormals.
+        assert_eq!(super::encode_f16(2f32.powi(-24)), 0x0001);
+        assert_eq!(super::encode_f16(-2f32.powi(-15)), 0x8200);
     }
 
     /// The WGSL `SimU` struct must mirror this layout; `forces` was

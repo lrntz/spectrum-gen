@@ -5,6 +5,65 @@ Newest first. Each entry: what changed, why, and how it was verified.
 
 ---
 
+## 2026-12-14 — v0.11.3 (pending owner review): VDB import/resume (#20 phase 2) + snapshot cache/scrub (#23 phase 1)
+
+Data-plane batch from open GitHub issues, after the explosions
+batch was reverted. No simulation/render shader changes: field
+formats and physics are untouched, so all defaults are
+byte-identical.
+
+- **VDB import/resume (#20 phase 2)**: new reader in `src/vdb.rs`
+  for Spectrum's own uncompressed dense FloatGrid layout
+  (`read_vdb` / `parse_vdb`): parses header, metadata, dense
+  leaf buffers (inlined per grid, ends at `endPos`), detects
+  Blender Z-up vs Y-up AffineMap and cell size, recovers
+  dims/names/signed flag, rejects corrupt/truncated/compressed
+  files with clean messages. `frame_snapshot_from_vdb` builds a
+  GPU-ready snapshot: `smoke`/`fuel` raw, `temperature`
+  un-scaled from the export's fuel gate, `velocity_x/y/z`
+  un-swizzled per axis preset plus recomputed |curl| in vel.w
+  (matches sources.wgsl), zero pressure. CLI `--import-vdb
+  <FILE>` + `--import-frame <N>` (sim_time = N × frame_dt;
+  use `--warmup 0` to resume); GUI row in the left Export panel
+  ("Import VDB" restores fields, resets time, auto-adapts grid).
+  Verified headlessly on Campfire 64³: export at frame 60 →
+  import → snapshot **byte-identical** to the uninterrupted
+  frame (both Blender and Y-up presets); one continued step
+  tracks the uninterrupted run closely (smoke max 2.871 vs
+  2.871, centroid/topY identical; small temp/pressure
+  approximation expected from VDB's lossy temperature grid and
+  no pressure).
+- **Snapshot cache / scrubbing / resume (#23 phase 1)**: new
+  `src/cache.rs` with a raw-half-float `FrameSnapshot`
+  (`SPCSNAP1`, header + velocity 4ch + scalars 3ch + pressure
+  1ch, x-fastest; bit-exact save/load) and a directory cache
+  (`manifest.json` + `frame_%04d.spcsnap`, per-frame sim_frame/
+  sim_time/frame_index/bytes/stats; round-trip stats verified on
+  load; corrupt/truncated/missing files rejected cleanly).
+  Engine gained `capture_frame_snapshot` (4-channel half readback
+  + pressure) and `restore_frame_snapshot` (clears both
+  ping-pong slots, uploads raw halves into slot 0, restores
+  clocks + jitter phase). CLI: `--cache-out <DIR>` records every
+  output frame while rendering/exporting (cap via
+  `--cache-max-mb`, default 512, manifest marks truncation),
+  `--cache-in <DIR> --cache-frame <N>` / `--cache-range A-B`
+  render cached frames without simulation, `--cache-resume <N>`
+  continues stepping from a cached frame. GUI: collapsed
+  "Cache" section in the left Export panel (record-while-
+  exporting toggle, dir, max MB, scanned frame count/size,
+  scrub frame + Load, Scan). Verified on Campfire 64³ 12-frame
+  run: scrub range 4–7 **pixel-identical** to baseline frames;
+  resume from cached frame 5 → next 5 frames **pixel-identical**
+  to baseline frames 5–9; cap truncation stops cleanly at the
+  limit (16 MB cap → 3 frames); missing/corrupt cache errors
+  exit 1 with actionable messages.
+- **Verified**: `cargo test` 108/108 (new VDB reader round-trip/
+  error tests, snapshot encode/decode/corrupt tests, stats
+  test, manifest/recorder/cap tests, f16 encode/decode exhaustive
+  round-trip); fmt/clippy clean; all 8 shipped preset snapshots
+  byte-identical before/after. Package staged in `builds/` for
+  owner test; no tag/release yet. Version 0.11.2 → 0.11.3.
+
 ## 2026-12-14 — v0.11.3 batch reverted at owner request
 
 The explosions + per-face boundary batch (`d0abe78`, v0.11.3
