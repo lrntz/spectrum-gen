@@ -2932,6 +2932,9 @@ mod tests {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("presets");
         let text = std::fs::read_to_string(root.join("index.json"))
             .expect("presets/index.json — regenerate with --dump-thumbs presets/thumbs");
+        // Windows checkouts (core.autocrlf) convert the file to CRLF;
+        // the generator emits LF. Compare content modulo line endings.
+        let text = text.replace("\r\n", "\n");
         let index: serde_json::Value = serde_json::from_str(&text).expect("index parses");
         assert_eq!(index["format"], "spectrum-preset-pack");
         assert_eq!(index["version"], 1);
