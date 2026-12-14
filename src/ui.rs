@@ -442,28 +442,14 @@ fn pass_label(name: &str) -> &'static str {
     }
 }
 
-// ---- automatic keyframe buttons (issue #12 expansion) ----
+// ---- keyframe buttons (issue #12) ----
 //
-// Every animatable slider/colour gets a `K` button without touching
-// each call site. The current object scope (`emitter2`, `force0`, ...)
-// is stored in egui data by the inspector loops; the label -> field
-// map below turns the visible label into the stable track name. Clicks
-// are queued and applied once at the end of `draw`.
+// Only Flame intensity and emitter Rate carry inline `K` buttons
+// (the original layout); all other properties are keyframed from
+// the Animation panel. Clicks are queued and applied once at the
+// end of `draw`, after the mutable object borrows have ended.
 
-const ANIM_CONTEXT_ID: &str = "spectrum.anim.context";
 const ANIM_PENDING_ID: &str = "spectrum.anim.pending";
-
-fn set_anim_context(ui: &egui::Ui, context: &str) {
-    ui.ctx().data_mut(|d| {
-        d.insert_temp(egui::Id::unique(ANIM_CONTEXT_ID), context.to_string());
-    });
-}
-
-fn anim_context(ui: &egui::Ui) -> String {
-    ui.ctx()
-        .data(|d| d.get_temp::<String>(egui::Id::unique(ANIM_CONTEXT_ID)))
-        .unwrap_or_default()
-}
 
 fn queue_anim_key(ui: &egui::Ui, field: String, value: f32) {
     ui.ctx().data_mut(|d| {
@@ -478,93 +464,36 @@ fn take_anim_keys(ui: &egui::Ui) -> Vec<(String, f32)> {
         .unwrap_or_default()
 }
 
-/// Visible label -> stable field suffix/global name. Returns None for
-/// non-animatable controls (grid/domain/seed/loop/export settings).
-fn anim_prop_for_label(label: &str) -> Option<&'static str> {
-    Some(match label {
-        "Substeps / frame" => "substeps",
-        "Pressure iterations" => "pressure_iters",
-        "Buoyancy" => "buoyancy",
-        "Vorticity" => "vorticity",
-        "Drag" => "drag",
-        "Turbulence" => "turbulence",
-        "Turbulence scale" => "turbulence_scale",
-        "Turbulence speed" => "turbulence_speed",
-        "Wind X" => "wind.x",
-        "Wind Y" => "wind.y",
-        "Wind Z" => "wind.z",
-        "Smoke dissip." => "smoke_dissipation",
-        "Fuel dissipation" => "fuel_dissipation",
-        "Temp. cooling" => "temp_cooling",
-        "Flame intensity" => "flame_intensity",
-        "Flame bias" => "flame_bias",
-        "Flame threshold" => "flame_threshold",
-        "Burn rate" => "burn_rate",
-        "Heat release" => "heat_release",
-        "Smoke yield" => "smoke_yield",
-        "Smoke density" => "smoke_density",
-        "Flame lights smoke" => "smoke_flame_light",
-        "Ambient light" => "ambient_light",
-        "Sun light" => "sun_light",
-        "Sun dir X" => "sun_direction.x",
-        "Sun dir Y" => "sun_direction.y",
-        "Sun dir Z" => "sun_direction.z",
-        "Self-shadow" => "smoke_shadow",
-        "Detail erosion" => "detail",
-        "Detail scale" => "detail_scale",
-        "Exposure" => "exposure",
-        "Camera FOV" => "camera_fov_deg",
-        // Object scopes (emitter/force/collider/light)
-        "Position X" => "position.x",
-        "Position Y" | "Base height Y" => "position.y",
-        "Position Z" => "position.z",
-        "Radius" => "radius",
-        "Height" => "height",
-        "Rate" => "rate",
-        "Fuel" => "fuel",
-        "Smoke" => "smoke",
-        "Temperature" => "temp",
-        "Swirl" => "swirl",
-        "Inherit velocity" => "path_inherit_velocity",
-        "Strength" => "strength",
-        "Direction X" | "Axis X" => "axis.x",
-        "Direction Y" | "Axis Y" => "axis.y",
-        "Direction Z" | "Axis Z" => "axis.z",
-        "Half-length (segment = 2x)" | "Axial half-length (0 = infinite)" => "axial_half_len",
-        "Size X" => "size.x",
-        "Size Y" => "size.y",
-        "Size Z" => "size.z",
-        "Normal X" => "normal.x",
-        "Normal Y" => "normal.y",
-        "Normal Z" => "normal.z",
-        "Friction" => "friction",
-        "Intensity" => "intensity",
-        "Range" => "range",
-        _ => return None,
-    })
-}
-
-fn anim_field_for(ui: &egui::Ui, label: &str) -> Option<String> {
-    let prop = anim_prop_for_label(label)?;
-    let ctx = anim_context(ui);
-    Some(if ctx.is_empty() {
-        prop.to_string()
-    } else {
-        format!("{ctx}.{prop}")
-    })
-}
-
-fn key_button(ui: &mut egui::Ui, field: &str, value: f32) {
-    let frame = ui
-        .ctx()
-        .data(|d| d.get_temp::<u32>(egui::Id::unique("spectrum.anim.frame")))
-        .unwrap_or(0);
-    let resp = ui
-        .add(egui::Button::new(RichText::new("K").size(10.5)).min_size(Vec2::new(22.0, 18.0)))
-        .on_hover_text(format!("Add keyframe for {field} at frame {frame}"));
-    if resp.clicked() {
-        queue_anim_key(ui, field.to_string(), value);
-    }
+/// Like `slider_f32`, plus a `K` button that queues a keyframe at
+/// the current frame for `field` (issue #12).
+fn slider_f32_keyed(
+    ui: &mut egui::Ui,
+    label: &str,
+    value: &mut f32,
+    range: (f32, f32),
+    suffix: &str,
+    field: &str,
+) {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(label).color(TEXT_MAIN).size(12.5));
+        let s = Slider::new(value, range.0..=range.1)
+            .show_value(true)
+            .suffix(suffix)
+            .text("")
+            .clamping(egui::SliderClamping::Always);
+        ui.add(s);
+        let frame = ui
+            .ctx()
+            .data(|d| d.get_temp::<u32>(egui::Id::unique("spectrum.anim.frame")))
+            .unwrap_or(0);
+        if ui
+            .small_button(RichText::new("K").size(10.5))
+            .on_hover_text(format!("Add keyframe for {field} at frame {frame}"))
+            .clicked()
+        {
+            queue_anim_key(ui, field.to_string(), *value);
+        }
+    });
 }
 
 fn slider_f32(ui: &mut egui::Ui, label: &str, value: &mut f32, range: (f32, f32), suffix: &str) {
@@ -576,9 +505,6 @@ fn slider_f32(ui: &mut egui::Ui, label: &str, value: &mut f32, range: (f32, f32)
             .text("")
             .clamping(egui::SliderClamping::Always);
         ui.add(s);
-        if let Some(field) = anim_field_for(ui, label) {
-            key_button(ui, &field, *value);
-        }
     });
 }
 
@@ -591,9 +517,6 @@ fn slider_u32(ui: &mut egui::Ui, label: &str, value: &mut u32, range: (u32, u32)
             .text("")
             .clamping(egui::SliderClamping::Always);
         ui.add(s);
-        if let Some(field) = anim_field_for(ui, label) {
-            key_button(ui, &field, *value as f32);
-        }
     });
 }
 
@@ -610,31 +533,6 @@ fn color_row(ui: &mut egui::Ui, label: &str, value: &mut [f32; 3]) {
                 value[0] = rgb[0] as f32 / 255.0;
                 value[1] = rgb[1] as f32 / 255.0;
                 value[2] = rgb[2] as f32 / 255.0;
-            }
-            let ctx = anim_context(ui);
-            let base = match label {
-                "Background" => Some("background".to_string()),
-                "Smoke colour" => Some("smoke_color".to_string()),
-                "Colour" => (!ctx.is_empty()).then(|| format!("{ctx}.color")),
-                "Coolest" => Some("custom_fire_colors.0".to_string()),
-                "Cool" => Some("custom_fire_colors.1".to_string()),
-                "Mid" => Some("custom_fire_colors.2".to_string()),
-                "Hot" => Some("custom_fire_colors.3".to_string()),
-                "Hottest" => Some("custom_fire_colors.4".to_string()),
-                _ => None,
-            };
-            if let Some(base) = base
-                && ui
-                    .add(
-                        egui::Button::new(RichText::new("K").size(10.5))
-                            .min_size(Vec2::new(22.0, 18.0)),
-                    )
-                    .on_hover_text("Add keyframes for R, G and B at the current frame")
-                    .clicked()
-            {
-                for (i, comp) in ["r", "g", "b"].iter().enumerate() {
-                    queue_anim_key(ui, format!("{base}.{comp}"), value[i]);
-                }
             }
         });
     });
@@ -1465,7 +1363,6 @@ pub fn draw(
     let cur_frame_for_keys = perf.sim_frame.min(u32::MAX as u64) as u32;
     ctx.data_mut(|d| {
         d.insert_temp(egui::Id::unique("spectrum.anim.frame"), cur_frame_for_keys);
-        d.insert_temp(egui::Id::unique(ANIM_CONTEXT_ID), String::new());
     });
 
     // Keyboard shortcuts (ignored while typing in a text field).
@@ -2528,17 +2425,6 @@ pub fn draw(
                                             }
                                         });
                                 });
-                                if ui
-                                    .small_button(RichText::new("K").size(10.5))
-                                    .on_hover_text("Add keyframe for fire_palette")
-                                    .clicked()
-                                {
-                                    queue_anim_key(
-                                        ui,
-                                        "fire_palette".to_string(),
-                                        state.params.fire_palette as f32,
-                                    );
-                                }
                             });
                             if state.params.fire_palette == 4 {
                                 let labels = ["Coolest", "Cool", "Mid", "Hot", "Hottest"];
@@ -2546,12 +2432,13 @@ pub fn draw(
                                     color_row(ui, lab, &mut state.params.custom_fire_colors[i]);
                                 }
                             }
-                            slider_f32(
+                            slider_f32_keyed(
                                 ui,
                                 "Flame intensity",
                                 &mut state.params.flame_intensity,
                                 (0.0, 8.0),
                                 "",
+                                "flame_intensity",
                             );
                             slider_f32(
                                 ui,
@@ -2877,7 +2764,6 @@ pub fn draw(
                         let mut changed = false;
                         for (i, e) in state.params.emitters.iter_mut().enumerate() {
                             ui.group(|ui| {
-                                set_anim_context(ui, &format!("emitter{i}"));
                                 ui.horizontal(|ui| {
                                     ui.checkbox(
                                         &mut e.enabled,
@@ -2936,7 +2822,14 @@ pub fn draw(
                                 );
                                 slider_f32(ui, "Base height Y", &mut e.position[1], (0.0, 2.0), "");
                                 slider_f32(ui, "Radius", &mut e.radius, (0.05, 3.5), "");
-                                slider_f32(ui, "Rate", &mut e.rate, (0.0, 5.0), "×");
+                                slider_f32_keyed(
+                                    ui,
+                                    "Rate",
+                                    &mut e.rate,
+                                    (0.0, 5.0),
+                                    "×",
+                                    &format!("emitter{i}.rate"),
+                                );
                                 slider_f32(ui, "Fuel", &mut e.fuel, (0.0, 12.0), "");
                                 slider_f32(ui, "Smoke", &mut e.smoke, (0.0, 12.0), "");
                                 slider_f32(ui, "Temperature", &mut e.temp, (0.0, 1.5), "");
@@ -3069,7 +2962,6 @@ pub fn draw(
                     .show(ui, |ui| {
                         for (i, f) in state.params.forces.iter_mut().enumerate() {
                             ui.group(|ui| {
-                                set_anim_context(ui, &format!("force{i}"));
                                 ui.horizontal(|ui| {
                                     ui.checkbox(
                                         &mut f.enabled,
@@ -3174,7 +3066,6 @@ pub fn draw(
                     .show(ui, |ui| {
                         for (i, c) in state.params.colliders.iter_mut().enumerate() {
                             ui.group(|ui| {
-                                set_anim_context(ui, &format!("collider{i}"));
                                 ui.horizontal(|ui| {
                                     ui.checkbox(
                                         &mut c.enabled,
@@ -3285,7 +3176,6 @@ pub fn draw(
                     .show(ui, |ui| {
                         for (i, l) in state.params.point_lights.iter_mut().enumerate() {
                             ui.group(|ui| {
-                                set_anim_context(ui, &format!("light{i}"));
                                 ui.horizontal(|ui| {
                                     ui.checkbox(
                                         &mut l.enabled,
@@ -3507,23 +3397,6 @@ mod tests {
         assert!(state.params.transparent_background);
         assert!((state.params.fps - 24.0).abs() < 1e-6);
         assert_eq!(state.params.loop_frames, 90);
-    }
-
-    #[test]
-    fn auto_keyframe_label_map_covers_panels_and_rejects_settings() {
-        assert_eq!(super::anim_prop_for_label("Buoyancy"), Some("buoyancy"));
-        assert_eq!(super::anim_prop_for_label("Position X"), Some("position.x"));
-        assert_eq!(
-            super::anim_prop_for_label("Sun dir Z"),
-            Some("sun_direction.z")
-        );
-        assert_eq!(
-            super::anim_prop_for_label("Half-length (segment = 2x)"),
-            Some("axial_half_len")
-        );
-        assert_eq!(super::anim_prop_for_label("Loop frames"), None);
-        assert_eq!(super::anim_prop_for_label("Domain size"), None);
-        assert_eq!(super::anim_prop_for_label("Scene FPS"), None);
     }
 
     #[test]

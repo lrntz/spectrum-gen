@@ -5,6 +5,43 @@ Newest first. Each entry: what changed, why, and how it was verified.
 
 ---
 
+## 2026-12-14 — v0.11.2 (pending owner review): properties panel reverted to pre-expansion keyframing
+
+Owner report: the properties panel was still broken after the
+v0.11.0 follow-up that added keyframing to every property.
+Reverted to the pre-`f4ef9b1` panel state, without removing
+keyframing itself:
+
+- **No automatic K buttons**: `slider_f32`/`slider_u32`/
+  `color_row` are plain again; the label→field map, object
+  anim-context tracking and per-slider K buttons are gone, as
+  is the palette K button. The original `slider_f32_keyed`
+  helper is restored for the only two inline K buttons that
+  existed before the expansion: Flame intensity
+  (`flame_intensity`) and emitter Rate (`emitter<N>.rate`),
+  now queueing through the existing `queue_anim_key` plumbing.
+- **Offered targets reverted**: the Animation panel picker and
+  CLI `--keyframe` accept the original set (23 global scalars
+  incl. `wind.x/y/z`, plus per-emitter
+  rate/fuel/smoke/temp/swirl/radius/height).
+  `is_animatable_field` gates new keys to that offered set.
+- **Kept intact**: keyframe tracks, evaluation, Animation
+  panel (picker, direct key editing, track list), path
+  emitters, seamless looping — and broader-field evaluation
+  plumbing, so existing tracks for colours/vectors/forces/
+  colliders/lights/toggles still evaluate from preset JSON;
+  they just can't be newly authored in the panel. Post-v0.11.1
+  panel fixes (compact width, border-on-edge, panel tiling)
+  are preserved; only the `f4ef9b1` UI/target expansion is
+  undone.
+- **Verified**: `cargo test` 101/101 (label-map test removed;
+  params test now asserts the offered set and that broader
+  pre-existing tracks still evaluate); fmt/clippy clean.
+  GUI screenshots (1280×800 + maximized) confirm clean slider
+  rows with K only on Flame intensity / emitter Rate and the
+  short Animation field list. Package staged in `builds/` for
+  owner test; no tag/release yet.
+
 ## 2026-12-14 — v0.11.1 follow-up (included in v0.11.1): inspector border follows the panel edge
 
 Owner follow-up with a screenshot crop: a vertical border line

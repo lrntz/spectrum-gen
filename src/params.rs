@@ -1150,70 +1150,6 @@ impl Params {
         self.pass_pack.truncate(4);
     }
 
-    /// Every global scalar / vector component / colour channel that can
-    /// be keyframed. Structural fields that force resets (`grid_res`,
-    /// `domain_size`, `seed`, `fps`, loop settings) and export-only VDB
-    /// strings are intentionally excluded.
-    pub const ANIMATABLE_GLOBAL_FIELDS: &'static [&'static str] = &[
-        "substeps",
-        "buoyancy",
-        "vorticity",
-        "drag",
-        "turbulence",
-        "turbulence_scale",
-        "turbulence_speed",
-        "pressure_iters",
-        "smoke_dissipation",
-        "fuel_dissipation",
-        "temp_cooling",
-        "burn_rate",
-        "heat_release",
-        "smoke_yield",
-        "fire_palette",
-        "flame_intensity",
-        "flame_bias",
-        "flame_threshold",
-        "smoke_density",
-        "smoke_flame_light",
-        "ambient_light",
-        "sun_light",
-        "smoke_shadow",
-        "detail",
-        "detail_scale",
-        "exposure",
-        "camera_fov_deg",
-        "wind.x",
-        "wind.y",
-        "wind.z",
-        "sun_direction.x",
-        "sun_direction.y",
-        "sun_direction.z",
-        "background.r",
-        "background.g",
-        "background.b",
-        "smoke_color.r",
-        "smoke_color.g",
-        "smoke_color.b",
-        "custom_fire_colors.0.r",
-        "custom_fire_colors.0.g",
-        "custom_fire_colors.0.b",
-        "custom_fire_colors.1.r",
-        "custom_fire_colors.1.g",
-        "custom_fire_colors.1.b",
-        "custom_fire_colors.2.r",
-        "custom_fire_colors.2.g",
-        "custom_fire_colors.2.b",
-        "custom_fire_colors.3.r",
-        "custom_fire_colors.3.g",
-        "custom_fire_colors.3.b",
-        "custom_fire_colors.4.r",
-        "custom_fire_colors.4.g",
-        "custom_fire_colors.4.b",
-        "transparent_background",
-        "show_floor",
-        "show_bounds",
-    ];
-
     /// Emitter properties addressable as `emitter<N>.<prop>`.
     pub const ANIMATABLE_EMITTER_FIELDS: &'static [&'static str] = &[
         "enabled",
@@ -1275,35 +1211,46 @@ impl Params {
         "range",
     ];
 
-    /// All field names valid for the current scene, in UI order.
+    /// Field names offered for NEW keyframes (Animation panel picker
+    /// and CLI `--keyframe`): the original target set of global
+    /// scalars plus per-emitter rate/fuel/smoke/temp/swirl/radius/
+    /// height. Broader fields (colours, vectors beyond wind, forces,
+    /// colliders, lights, toggles) remain evaluatable for existing
+    /// tracks via `set_field_value`, but are no longer offered.
     pub fn animatable_fields(&self) -> Vec<String> {
-        let mut out: Vec<String> = Self::ANIMATABLE_GLOBAL_FIELDS
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
-        let mut indexed = |prefix: &str, fields: &[&str], count: usize| {
-            for i in 0..count {
-                for prop in fields {
-                    out.push(format!("{prefix}{i}.{prop}"));
-                }
+        const OFFERED_GLOBALS: [&str; 23] = [
+            "buoyancy",
+            "vorticity",
+            "drag",
+            "turbulence",
+            "turbulence_scale",
+            "turbulence_speed",
+            "smoke_dissipation",
+            "fuel_dissipation",
+            "temp_cooling",
+            "burn_rate",
+            "heat_release",
+            "smoke_yield",
+            "flame_intensity",
+            "flame_bias",
+            "flame_threshold",
+            "smoke_density",
+            "smoke_flame_light",
+            "ambient_light",
+            "sun_light",
+            "exposure",
+            "wind.x",
+            "wind.y",
+            "wind.z",
+        ];
+        const OFFERED_EMITTER: [&str; 7] =
+            ["rate", "fuel", "smoke", "temp", "swirl", "radius", "height"];
+        let mut out: Vec<String> = OFFERED_GLOBALS.iter().map(|s| s.to_string()).collect();
+        for i in 0..self.emitters.len() {
+            for prop in OFFERED_EMITTER {
+                out.push(format!("emitter{i}.{prop}"));
             }
-        };
-        indexed(
-            "emitter",
-            Self::ANIMATABLE_EMITTER_FIELDS,
-            self.emitters.len(),
-        );
-        indexed("force", Self::ANIMATABLE_FORCE_FIELDS, self.forces.len());
-        indexed(
-            "collider",
-            Self::ANIMATABLE_COLLIDER_FIELDS,
-            self.colliders.len(),
-        );
-        indexed(
-            "light",
-            Self::ANIMATABLE_LIGHT_FIELDS,
-            self.point_lights.len(),
-        );
+        }
         out
     }
 
@@ -1347,46 +1294,12 @@ impl Params {
         Some((idx, comp))
     }
 
-    /// True when `field` is an animatable name (indexed targets must
-    /// exist in the current lists).
+    /// True when `field` may receive NEW keyframes: it must be in the
+    /// offered set (`animatable_fields`). Existing tracks for broader
+    /// fields still evaluate via `set_field_value`; they just cannot
+    /// be newly authored through the panel or CLI.
     pub fn is_animatable_field(&self, field: &str) -> bool {
-        if Self::ANIMATABLE_GLOBAL_FIELDS.contains(&field) {
-            return true;
-        }
-        if Self::fire_color_component(field).is_some() {
-            return true;
-        }
-        for (base, _) in [
-            ("wind", ()),
-            ("sun_direction", ()),
-            ("background", ()),
-            ("smoke_color", ()),
-        ] {
-            if Self::component_index(field, base).is_some() {
-                return true;
-            }
-        }
-        if let Some((idx, _)) =
-            Self::parse_indexed_field(field, "emitter", Self::ANIMATABLE_EMITTER_FIELDS)
-        {
-            return idx < self.emitters.len();
-        }
-        if let Some((idx, _)) =
-            Self::parse_indexed_field(field, "force", Self::ANIMATABLE_FORCE_FIELDS)
-        {
-            return idx < self.forces.len();
-        }
-        if let Some((idx, _)) =
-            Self::parse_indexed_field(field, "collider", Self::ANIMATABLE_COLLIDER_FIELDS)
-        {
-            return idx < self.colliders.len();
-        }
-        if let Some((idx, _)) =
-            Self::parse_indexed_field(field, "light", Self::ANIMATABLE_LIGHT_FIELDS)
-        {
-            return idx < self.point_lights.len();
-        }
-        false
+        self.animatable_fields().iter().any(|f| f == field)
     }
 
     /// Current (base, un-keyframed) value of an animatable field.
@@ -3130,14 +3043,27 @@ mod tests {
     }
 
     #[test]
-    fn keyframe_targets_cover_vectors_colours_objects_and_toggles() {
+    fn keyframe_offered_targets_match_original_panel_set() {
         let mut p = Params::default();
         p.forces.push(ForceObject::default());
         p.colliders.push(Collider::default());
         p.point_lights.push(PointLight::default());
         let fields = p.animatable_fields();
+        // Offered for new keys: the original global scalars plus
+        // per-emitter rate/fuel/smoke/temp/swirl/radius/height.
         for f in [
             "wind.y",
+            "flame_intensity",
+            "buoyancy",
+            "emitter0.rate",
+            "emitter0.radius",
+        ] {
+            assert!(fields.iter().any(|n| n == f), "missing offered field {f}");
+            assert!(p.is_animatable_field(f), "not recognised: {f}");
+        }
+        // Broader targets from the brief expansion are no longer
+        // offered, and new keys for them are rejected.
+        for f in [
             "background.g",
             "custom_fire_colors.2.b",
             "show_floor",
@@ -3149,15 +3075,16 @@ mod tests {
             "light0.intensity",
         ] {
             assert!(
-                fields.iter().any(|n| n == f),
-                "missing animatable field {f}"
+                !fields.iter().any(|n| n == f),
+                "unexpected offered field {f}"
             );
-            assert!(p.is_animatable_field(f), "not recognised: {f}");
+            assert!(!p.is_animatable_field(f), "must reject new keys: {f}");
         }
         assert!(!p.is_animatable_field("light1.range"));
         assert!(!p.is_animatable_field("grid_res"));
 
-        // Queue one value per target kind, evaluate, and confirm the
+        // Existing tracks for broader fields (e.g. authored before
+        // the revert, or loaded from preset JSON) still evaluate;
         // authored params stay untouched.
         let mut edits: Vec<(&str, f32)> = vec![
             ("wind.y", 2.5),
@@ -3173,7 +3100,16 @@ mod tests {
             ("light0.color.g", 0.25),
         ];
         for (field, value) in edits.drain(..) {
-            assert!(p.add_key(field, 10, value), "add_key {field}");
+            // Push tracks directly: add_key now rejects these fields
+            // for new authoring, but evaluation must still apply them.
+            p.tracks.push(ParamTrack {
+                field: field.to_string(),
+                keys: vec![Keyframe {
+                    frame: 10,
+                    value,
+                    interp: KeyInterp::Linear,
+                }],
+            });
         }
         let e = p.evaluated_at(10.0);
         assert!((e.wind[1] - 2.5).abs() < 1e-6);

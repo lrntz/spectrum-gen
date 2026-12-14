@@ -175,12 +175,9 @@ OPTIONS:
   --keyframe <FIELD@FRAME=VALUE>   Add a keyframe (repeatable), e.g.
                                    --keyframe flame_intensity@0=1 \
                                    --keyframe wind.x@0=0 --keyframe wind.x@60=3.
-                                   Fields: global scalars/vectors/colours
-                                   (buoyancy, exposure, wind.y, background.r,
-                                   custom_fire_colors.2.g, show_floor, ...) and
-                                   emitterN/forceN/colliderN/lightN properties
-                                   (position.x, radius, rate, strength, size.y,
-                                   normal.z, color.r, intensity, enabled, ...).
+                                   Fields: globals (flame_intensity,
+                                   buoyancy, wind.x, ...) and emitterN
+                                   rate/fuel/smoke/temp/swirl/radius/height.
                                    Structural/UI-only settings (grid/domain/seed/
                                    fps/loop, render resolution/quality) are
                                    intentionally not animatable.
