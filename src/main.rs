@@ -172,11 +172,18 @@ OPTIONS:
   --loop-mode <MODE>               repeat (hard restart, default) or seamless
                                    (crossfade into the saved loop start)
   --loop-blend <N>                 Seamless mode: crossfade frames (default 12)
-  --keyframe <FIELD@FRAME=VALUE>   Add a scalar keyframe (repeatable), e.g.
+  --keyframe <FIELD@FRAME=VALUE>   Add a keyframe (repeatable), e.g.
                                    --keyframe flame_intensity@0=1 \
-                                   --keyframe flame_intensity@60=5. Fields:
-                                   globals (flame_intensity, buoyancy, wind.x,
-                                   ...) and emitterN.rate/fuel/smoke/temp/swirl
+                                   --keyframe wind.x@0=0 --keyframe wind.x@60=3.
+                                   Fields: global scalars/vectors/colours
+                                   (buoyancy, exposure, wind.y, background.r,
+                                   custom_fire_colors.2.g, show_floor, ...) and
+                                   emitterN/forceN/colliderN/lightN properties
+                                   (position.x, radius, rate, strength, size.y,
+                                   normal.z, color.r, intensity, enabled, ...).
+                                   Structural/UI-only settings (grid/domain/seed/
+                                   fps/loop, render resolution/quality) are
+                                   intentionally not animatable.
   --path-key <E@FRAME=X,Y,Z>       Add an emitter path key (repeatable), e.g.
                                    --path-key 0@0=4,0.2,4 --path-key 0@30=2,0.2,6
   --format <FMT>                   png (default), jpg, webp (lossless),
@@ -1835,7 +1842,7 @@ fn run_headless(cli: Cli) -> Result<(), String> {
         if !par.add_key(&field, frame, value) {
             return Err(format!(
                 "--keyframe: unknown/non-animatable field '{field}' (use the names \
-                 listed in --help; emitter indices must exist)"
+                 listed in --help; indexed names must refer to an existing object)"
             ));
         }
     }

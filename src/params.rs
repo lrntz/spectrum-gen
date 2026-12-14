@@ -1150,22 +1150,26 @@ impl Params {
         self.pass_pack.truncate(4);
     }
 
-    /// Scalar fields that can be animated with keyframe tracks
-    /// (issue #12). Emitter fields are appended per emitter by
-    /// `animatable_fields()`.
-    pub const ANIMATABLE_GLOBAL_FIELDS: [&'static str; 23] = [
+    /// Every global scalar / vector component / colour channel that can
+    /// be keyframed. Structural fields that force resets (`grid_res`,
+    /// `domain_size`, `seed`, `fps`, loop settings) and export-only VDB
+    /// strings are intentionally excluded.
+    pub const ANIMATABLE_GLOBAL_FIELDS: &'static [&'static str] = &[
+        "substeps",
         "buoyancy",
         "vorticity",
         "drag",
         "turbulence",
         "turbulence_scale",
         "turbulence_speed",
+        "pressure_iters",
         "smoke_dissipation",
         "fuel_dissipation",
         "temp_cooling",
         "burn_rate",
         "heat_release",
         "smoke_yield",
+        "fire_palette",
         "flame_intensity",
         "flame_bias",
         "flame_threshold",
@@ -1173,69 +1177,251 @@ impl Params {
         "smoke_flame_light",
         "ambient_light",
         "sun_light",
+        "smoke_shadow",
+        "detail",
+        "detail_scale",
         "exposure",
+        "camera_fov_deg",
         "wind.x",
         "wind.y",
         "wind.z",
+        "sun_direction.x",
+        "sun_direction.y",
+        "sun_direction.z",
+        "background.r",
+        "background.g",
+        "background.b",
+        "smoke_color.r",
+        "smoke_color.g",
+        "smoke_color.b",
+        "custom_fire_colors.0.r",
+        "custom_fire_colors.0.g",
+        "custom_fire_colors.0.b",
+        "custom_fire_colors.1.r",
+        "custom_fire_colors.1.g",
+        "custom_fire_colors.1.b",
+        "custom_fire_colors.2.r",
+        "custom_fire_colors.2.g",
+        "custom_fire_colors.2.b",
+        "custom_fire_colors.3.r",
+        "custom_fire_colors.3.g",
+        "custom_fire_colors.3.b",
+        "custom_fire_colors.4.r",
+        "custom_fire_colors.4.g",
+        "custom_fire_colors.4.b",
+        "transparent_background",
+        "show_floor",
+        "show_bounds",
     ];
 
     /// Emitter properties addressable as `emitter<N>.<prop>`.
-    pub const ANIMATABLE_EMITTER_FIELDS: [&'static str; 7] =
-        ["rate", "fuel", "smoke", "temp", "swirl", "radius", "height"];
+    pub const ANIMATABLE_EMITTER_FIELDS: &'static [&'static str] = &[
+        "enabled",
+        "position.x",
+        "position.y",
+        "position.z",
+        "radius",
+        "height",
+        "rate",
+        "fuel",
+        "smoke",
+        "temp",
+        "swirl",
+        "path_inherit_velocity",
+    ];
 
-    /// All field names valid for the current emitter count, in UI
-    /// order (globals first).
+    /// Force-object properties addressable as `force<N>.<prop>`.
+    pub const ANIMATABLE_FORCE_FIELDS: &'static [&'static str] = &[
+        "enabled",
+        "position.x",
+        "position.y",
+        "position.z",
+        "radius",
+        "strength",
+        "axis.x",
+        "axis.y",
+        "axis.z",
+        "axial_half_len",
+    ];
+
+    /// Collider properties addressable as `collider<N>.<prop>`.
+    pub const ANIMATABLE_COLLIDER_FIELDS: &'static [&'static str] = &[
+        "enabled",
+        "position.x",
+        "position.y",
+        "position.z",
+        "radius",
+        "size.x",
+        "size.y",
+        "size.z",
+        "normal.x",
+        "normal.y",
+        "normal.z",
+        "friction",
+        "subtract_smoke",
+        "subtract_flame",
+    ];
+
+    /// Point-light properties addressable as `light<N>.<prop>`.
+    pub const ANIMATABLE_LIGHT_FIELDS: &'static [&'static str] = &[
+        "enabled",
+        "position.x",
+        "position.y",
+        "position.z",
+        "color.r",
+        "color.g",
+        "color.b",
+        "intensity",
+        "range",
+    ];
+
+    /// All field names valid for the current scene, in UI order.
     pub fn animatable_fields(&self) -> Vec<String> {
         let mut out: Vec<String> = Self::ANIMATABLE_GLOBAL_FIELDS
             .iter()
             .map(|s| s.to_string())
             .collect();
-        for i in 0..self.emitters.len() {
-            for prop in Self::ANIMATABLE_EMITTER_FIELDS {
-                out.push(format!("emitter{i}.{prop}"));
+        let mut indexed = |prefix: &str, fields: &[&str], count: usize| {
+            for i in 0..count {
+                for prop in fields {
+                    out.push(format!("{prefix}{i}.{prop}"));
+                }
             }
-        }
+        };
+        indexed(
+            "emitter",
+            Self::ANIMATABLE_EMITTER_FIELDS,
+            self.emitters.len(),
+        );
+        indexed("force", Self::ANIMATABLE_FORCE_FIELDS, self.forces.len());
+        indexed(
+            "collider",
+            Self::ANIMATABLE_COLLIDER_FIELDS,
+            self.colliders.len(),
+        );
+        indexed(
+            "light",
+            Self::ANIMATABLE_LIGHT_FIELDS,
+            self.point_lights.len(),
+        );
         out
     }
 
-    /// Split `emitter<N>.<prop>` into its parts.
-    fn parse_emitter_field(field: &str) -> Option<(usize, &str)> {
-        let rest = field.strip_prefix("emitter")?;
+    /// Split `<prefix><N>.<prop>` and reject unknown properties.
+    fn parse_indexed_field<'a>(
+        field: &'a str,
+        prefix: &str,
+        props: &[&str],
+    ) -> Option<(usize, &'a str)> {
+        let rest = field.strip_prefix(prefix)?;
         let (idx, prop) = rest.split_once('.')?;
         let idx = idx.parse::<usize>().ok()?;
-        if !Self::ANIMATABLE_EMITTER_FIELDS.contains(&prop) {
-            return None;
-        }
-        Some((idx, prop))
+        props.contains(&prop).then_some((idx, prop))
     }
 
-    /// True when `field` is an animatable name (emitter indices must
-    /// exist in the current emitter list).
+    /// Vector/colour component suffix (`.x/.r`, `.y/.g`, `.z/.b`).
+    fn component_index(field: &str, base: &str) -> Option<usize> {
+        let rest = field.strip_prefix(base)?.strip_prefix('.')?;
+        match rest {
+            "x" | "r" => Some(0),
+            "y" | "g" => Some(1),
+            "z" | "b" => Some(2),
+            _ => None,
+        }
+    }
+
+    /// `custom_fire_colors.<0..4>.<r|g|b>`.
+    fn fire_color_component(field: &str) -> Option<(usize, usize)> {
+        let rest = field.strip_prefix("custom_fire_colors.")?;
+        let (idx, comp) = rest.split_once('.')?;
+        let idx = idx.parse::<usize>().ok()?;
+        if idx >= 5 {
+            return None;
+        }
+        let comp = match comp {
+            "r" => 0,
+            "g" => 1,
+            "b" => 2,
+            _ => return None,
+        };
+        Some((idx, comp))
+    }
+
+    /// True when `field` is an animatable name (indexed targets must
+    /// exist in the current lists).
     pub fn is_animatable_field(&self, field: &str) -> bool {
         if Self::ANIMATABLE_GLOBAL_FIELDS.contains(&field) {
             return true;
         }
-        match Self::parse_emitter_field(field) {
-            Some((idx, _)) => idx < self.emitters.len(),
-            None => false,
+        if Self::fire_color_component(field).is_some() {
+            return true;
         }
+        for (base, _) in [
+            ("wind", ()),
+            ("sun_direction", ()),
+            ("background", ()),
+            ("smoke_color", ()),
+        ] {
+            if Self::component_index(field, base).is_some() {
+                return true;
+            }
+        }
+        if let Some((idx, _)) =
+            Self::parse_indexed_field(field, "emitter", Self::ANIMATABLE_EMITTER_FIELDS)
+        {
+            return idx < self.emitters.len();
+        }
+        if let Some((idx, _)) =
+            Self::parse_indexed_field(field, "force", Self::ANIMATABLE_FORCE_FIELDS)
+        {
+            return idx < self.forces.len();
+        }
+        if let Some((idx, _)) =
+            Self::parse_indexed_field(field, "collider", Self::ANIMATABLE_COLLIDER_FIELDS)
+        {
+            return idx < self.colliders.len();
+        }
+        if let Some((idx, _)) =
+            Self::parse_indexed_field(field, "light", Self::ANIMATABLE_LIGHT_FIELDS)
+        {
+            return idx < self.point_lights.len();
+        }
+        false
     }
 
     /// Current (base, un-keyframed) value of an animatable field.
     pub fn field_value(&self, field: &str) -> Option<f32> {
+        if let Some(i) = Self::component_index(field, "wind") {
+            return Some(self.wind[i]);
+        }
+        if let Some(i) = Self::component_index(field, "sun_direction") {
+            return Some(self.sun_direction[i]);
+        }
+        if let Some(i) = Self::component_index(field, "background") {
+            return Some(self.background[i]);
+        }
+        if let Some(i) = Self::component_index(field, "smoke_color") {
+            return Some(self.smoke_color[i]);
+        }
+        if let Some((i, c)) = Self::fire_color_component(field) {
+            return Some(self.custom_fire_colors[i][c]);
+        }
         let v = match field {
+            "substeps" => self.substeps as f32,
             "buoyancy" => self.buoyancy,
             "vorticity" => self.vorticity,
             "drag" => self.drag,
             "turbulence" => self.turbulence,
             "turbulence_scale" => self.turbulence_scale,
             "turbulence_speed" => self.turbulence_speed,
+            "pressure_iters" => self.pressure_iters as f32,
             "smoke_dissipation" => self.smoke_dissipation,
             "fuel_dissipation" => self.fuel_dissipation,
             "temp_cooling" => self.temp_cooling,
             "burn_rate" => self.burn_rate,
             "heat_release" => self.heat_release,
             "smoke_yield" => self.smoke_yield,
+            "fire_palette" => self.fire_palette as f32,
             "flame_intensity" => self.flame_intensity,
             "flame_bias" => self.flame_bias,
             "flame_threshold" => self.flame_threshold,
@@ -1243,22 +1429,90 @@ impl Params {
             "smoke_flame_light" => self.smoke_flame_light,
             "ambient_light" => self.ambient_light,
             "sun_light" => self.sun_light,
+            "smoke_shadow" => self.smoke_shadow,
+            "detail" => self.detail,
+            "detail_scale" => self.detail_scale,
             "exposure" => self.exposure,
-            "wind.x" => self.wind[0],
-            "wind.y" => self.wind[1],
-            "wind.z" => self.wind[2],
+            "camera_fov_deg" => self.camera_fov_deg,
+            "transparent_background" => self.transparent_background as u8 as f32,
+            "show_floor" => self.show_floor as u8 as f32,
+            "show_bounds" => self.show_bounds as u8 as f32,
             other => {
-                let (idx, prop) = Self::parse_emitter_field(other)?;
-                let e = self.emitters.get(idx)?;
-                match prop {
-                    "rate" => e.rate,
-                    "fuel" => e.fuel,
-                    "smoke" => e.smoke,
-                    "temp" => e.temp,
-                    "swirl" => e.swirl,
-                    "radius" => e.radius,
-                    "height" => e.height,
-                    _ => return None,
+                if let Some((idx, prop)) =
+                    Self::parse_indexed_field(other, "emitter", Self::ANIMATABLE_EMITTER_FIELDS)
+                {
+                    let e = self.emitters.get(idx)?;
+                    match prop {
+                        "enabled" => e.enabled as u8 as f32,
+                        "position.x" => e.position[0],
+                        "position.y" => e.position[1],
+                        "position.z" => e.position[2],
+                        "radius" => e.radius,
+                        "height" => e.height,
+                        "rate" => e.rate,
+                        "fuel" => e.fuel,
+                        "smoke" => e.smoke,
+                        "temp" => e.temp,
+                        "swirl" => e.swirl,
+                        "path_inherit_velocity" => e.path_inherit_velocity,
+                        _ => return None,
+                    }
+                } else if let Some((idx, prop)) =
+                    Self::parse_indexed_field(other, "force", Self::ANIMATABLE_FORCE_FIELDS)
+                {
+                    let f = self.forces.get(idx)?;
+                    match prop {
+                        "enabled" => f.enabled as u8 as f32,
+                        "position.x" => f.position[0],
+                        "position.y" => f.position[1],
+                        "position.z" => f.position[2],
+                        "radius" => f.radius,
+                        "strength" => f.strength,
+                        "axis.x" => f.axis[0],
+                        "axis.y" => f.axis[1],
+                        "axis.z" => f.axis[2],
+                        "axial_half_len" => f.axial_half_len,
+                        _ => return None,
+                    }
+                } else if let Some((idx, prop)) =
+                    Self::parse_indexed_field(other, "collider", Self::ANIMATABLE_COLLIDER_FIELDS)
+                {
+                    let c = self.colliders.get(idx)?;
+                    match prop {
+                        "enabled" => c.enabled as u8 as f32,
+                        "position.x" => c.position[0],
+                        "position.y" => c.position[1],
+                        "position.z" => c.position[2],
+                        "radius" => c.radius,
+                        "size.x" => c.size[0],
+                        "size.y" => c.size[1],
+                        "size.z" => c.size[2],
+                        "normal.x" => c.normal[0],
+                        "normal.y" => c.normal[1],
+                        "normal.z" => c.normal[2],
+                        "friction" => c.friction,
+                        "subtract_smoke" => c.subtract_smoke as u8 as f32,
+                        "subtract_flame" => c.subtract_flame as u8 as f32,
+                        _ => return None,
+                    }
+                } else if let Some((idx, prop)) =
+                    Self::parse_indexed_field(other, "light", Self::ANIMATABLE_LIGHT_FIELDS)
+                {
+                    let l = self.point_lights.get(idx)?;
+                    match prop {
+                        "enabled" => l.enabled as u8 as f32,
+                        "position.x" => l.position[0],
+                        "position.y" => l.position[1],
+                        "position.z" => l.position[2],
+                        "color.r" => l.color[0],
+                        "color.g" => l.color[1],
+                        "color.b" => l.color[2],
+                        "intensity" => l.intensity,
+                        "range" => l.range,
+                        _ => return None,
+                    }
+                } else {
+                    return None;
                 }
             }
         };
@@ -1266,21 +1520,45 @@ impl Params {
     }
 
     /// Write an animatable field (used by track evaluation). Returns
-    /// false for unknown fields or out-of-range emitter indices.
+    /// false for unknown fields or out-of-range indices.
     fn set_field_value(&mut self, field: &str, value: f32) -> bool {
+        let b = value >= 0.5;
+        if let Some(i) = Self::component_index(field, "wind") {
+            self.wind[i] = value;
+            return true;
+        }
+        if let Some(i) = Self::component_index(field, "sun_direction") {
+            self.sun_direction[i] = value;
+            return true;
+        }
+        if let Some(i) = Self::component_index(field, "background") {
+            self.background[i] = value;
+            return true;
+        }
+        if let Some(i) = Self::component_index(field, "smoke_color") {
+            self.smoke_color[i] = value;
+            return true;
+        }
+        if let Some((i, c)) = Self::fire_color_component(field) {
+            self.custom_fire_colors[i][c] = value;
+            return true;
+        }
         match field {
+            "substeps" => self.substeps = value.round().clamp(1.0, 8.0) as u32,
             "buoyancy" => self.buoyancy = value,
             "vorticity" => self.vorticity = value,
             "drag" => self.drag = value,
             "turbulence" => self.turbulence = value,
             "turbulence_scale" => self.turbulence_scale = value,
             "turbulence_speed" => self.turbulence_speed = value,
+            "pressure_iters" => self.pressure_iters = value.round().clamp(0.0, 32.0) as u32,
             "smoke_dissipation" => self.smoke_dissipation = value,
             "fuel_dissipation" => self.fuel_dissipation = value,
             "temp_cooling" => self.temp_cooling = value,
             "burn_rate" => self.burn_rate = value,
             "heat_release" => self.heat_release = value,
             "smoke_yield" => self.smoke_yield = value,
+            "fire_palette" => self.fire_palette = value.round().clamp(0.0, 4.0) as u32,
             "flame_intensity" => self.flame_intensity = value,
             "flame_bias" => self.flame_bias = value,
             "flame_threshold" => self.flame_threshold = value,
@@ -1288,26 +1566,98 @@ impl Params {
             "smoke_flame_light" => self.smoke_flame_light = value,
             "ambient_light" => self.ambient_light = value,
             "sun_light" => self.sun_light = value,
+            "smoke_shadow" => self.smoke_shadow = value,
+            "detail" => self.detail = value,
+            "detail_scale" => self.detail_scale = value,
             "exposure" => self.exposure = value,
-            "wind.x" => self.wind[0] = value,
-            "wind.y" => self.wind[1] = value,
-            "wind.z" => self.wind[2] = value,
+            "camera_fov_deg" => self.camera_fov_deg = value,
+            "transparent_background" => self.transparent_background = b,
+            "show_floor" => self.show_floor = b,
+            "show_bounds" => self.show_bounds = b,
             other => {
-                let Some((idx, prop)) = Self::parse_emitter_field(other) else {
+                if let Some((idx, prop)) =
+                    Self::parse_indexed_field(other, "emitter", Self::ANIMATABLE_EMITTER_FIELDS)
+                {
+                    let Some(e) = self.emitters.get_mut(idx) else {
+                        return false;
+                    };
+                    match prop {
+                        "enabled" => e.enabled = b,
+                        "position.x" => e.position[0] = value,
+                        "position.y" => e.position[1] = value,
+                        "position.z" => e.position[2] = value,
+                        "radius" => e.radius = value,
+                        "height" => e.height = value,
+                        "rate" => e.rate = value,
+                        "fuel" => e.fuel = value,
+                        "smoke" => e.smoke = value,
+                        "temp" => e.temp = value,
+                        "swirl" => e.swirl = value,
+                        "path_inherit_velocity" => e.path_inherit_velocity = value,
+                        _ => return false,
+                    }
+                } else if let Some((idx, prop)) =
+                    Self::parse_indexed_field(other, "force", Self::ANIMATABLE_FORCE_FIELDS)
+                {
+                    let Some(f) = self.forces.get_mut(idx) else {
+                        return false;
+                    };
+                    match prop {
+                        "enabled" => f.enabled = b,
+                        "position.x" => f.position[0] = value,
+                        "position.y" => f.position[1] = value,
+                        "position.z" => f.position[2] = value,
+                        "radius" => f.radius = value,
+                        "strength" => f.strength = value,
+                        "axis.x" => f.axis[0] = value,
+                        "axis.y" => f.axis[1] = value,
+                        "axis.z" => f.axis[2] = value,
+                        "axial_half_len" => f.axial_half_len = value,
+                        _ => return false,
+                    }
+                } else if let Some((idx, prop)) =
+                    Self::parse_indexed_field(other, "collider", Self::ANIMATABLE_COLLIDER_FIELDS)
+                {
+                    let Some(c) = self.colliders.get_mut(idx) else {
+                        return false;
+                    };
+                    match prop {
+                        "enabled" => c.enabled = b,
+                        "position.x" => c.position[0] = value,
+                        "position.y" => c.position[1] = value,
+                        "position.z" => c.position[2] = value,
+                        "radius" => c.radius = value,
+                        "size.x" => c.size[0] = value,
+                        "size.y" => c.size[1] = value,
+                        "size.z" => c.size[2] = value,
+                        "normal.x" => c.normal[0] = value,
+                        "normal.y" => c.normal[1] = value,
+                        "normal.z" => c.normal[2] = value,
+                        "friction" => c.friction = value,
+                        "subtract_smoke" => c.subtract_smoke = b,
+                        "subtract_flame" => c.subtract_flame = b,
+                        _ => return false,
+                    }
+                } else if let Some((idx, prop)) =
+                    Self::parse_indexed_field(other, "light", Self::ANIMATABLE_LIGHT_FIELDS)
+                {
+                    let Some(l) = self.point_lights.get_mut(idx) else {
+                        return false;
+                    };
+                    match prop {
+                        "enabled" => l.enabled = b,
+                        "position.x" => l.position[0] = value,
+                        "position.y" => l.position[1] = value,
+                        "position.z" => l.position[2] = value,
+                        "color.r" => l.color[0] = value,
+                        "color.g" => l.color[1] = value,
+                        "color.b" => l.color[2] = value,
+                        "intensity" => l.intensity = value,
+                        "range" => l.range = value,
+                        _ => return false,
+                    }
+                } else {
                     return false;
-                };
-                let Some(e) = self.emitters.get_mut(idx) else {
-                    return false;
-                };
-                match prop {
-                    "rate" => e.rate = value,
-                    "fuel" => e.fuel = value,
-                    "smoke" => e.smoke = value,
-                    "temp" => e.temp = value,
-                    "swirl" => e.swirl = value,
-                    "radius" => e.radius = value,
-                    "height" => e.height = value,
-                    _ => return false,
                 }
             }
         }
@@ -2774,6 +3124,67 @@ mod tests {
         assert!(!p.add_key("emitter9.rate", 3, 2.0));
         assert!(!p.add_key("grid_res", 3, 32.0));
         assert!(!p.add_key("flame_intensity", 3, f32::NAN));
+    }
+
+    #[test]
+    fn keyframe_targets_cover_vectors_colours_objects_and_toggles() {
+        let mut p = Params::default();
+        p.forces.push(ForceObject::default());
+        p.colliders.push(Collider::default());
+        p.point_lights.push(PointLight::default());
+        let fields = p.animatable_fields();
+        for f in [
+            "wind.y",
+            "background.g",
+            "custom_fire_colors.2.b",
+            "show_floor",
+            "pressure_iters",
+            "fire_palette",
+            "emitter0.position.x",
+            "force0.strength",
+            "collider0.size.z",
+            "light0.intensity",
+        ] {
+            assert!(
+                fields.iter().any(|n| n == f),
+                "missing animatable field {f}"
+            );
+            assert!(p.is_animatable_field(f), "not recognised: {f}");
+        }
+        assert!(!p.is_animatable_field("light1.range"));
+        assert!(!p.is_animatable_field("grid_res"));
+
+        // Queue one value per target kind, evaluate, and confirm the
+        // authored params stay untouched.
+        let mut edits: Vec<(&str, f32)> = vec![
+            ("wind.y", 2.5),
+            ("background.g", 0.4),
+            ("custom_fire_colors.2.b", 0.9),
+            ("show_floor", 0.0),
+            ("pressure_iters", 8.0),
+            ("fire_palette", 3.0),
+            ("emitter0.position.x", 6.0),
+            ("force0.strength", 42.0),
+            ("collider0.size.z", 3.5),
+            ("light0.intensity", 4.0),
+            ("light0.color.g", 0.25),
+        ];
+        for (field, value) in edits.drain(..) {
+            assert!(p.add_key(field, 10, value), "add_key {field}");
+        }
+        let e = p.evaluated_at(10.0);
+        assert!((e.wind[1] - 2.5).abs() < 1e-6);
+        assert!((e.background[1] - 0.4).abs() < 1e-6);
+        assert!((e.custom_fire_colors[2][2] - 0.9).abs() < 1e-6);
+        assert!(!e.show_floor);
+        assert_eq!(e.pressure_iters, 8);
+        assert_eq!(e.fire_palette, 3);
+        assert!((e.emitters[0].position[0] - 6.0).abs() < 1e-6);
+        assert!((e.forces[0].strength - 42.0).abs() < 1e-6);
+        assert!((e.colliders[0].size[2] - 3.5).abs() < 1e-6);
+        assert!((e.point_lights[0].intensity - 4.0).abs() < 1e-6);
+        assert!((e.point_lights[0].color[1] - 0.25).abs() < 1e-6);
+        assert!((p.wind[1]).abs() < 1e-6, "base unchanged");
     }
 
     #[test]

@@ -84,14 +84,18 @@ changes the result instantly, with no baking.
   trade against frame-rate, floored at a 1280×720 effective render so
   quality is consistent across monitors), resolution scaling, grid
   resolutions 48³–128³.
-- **Timeline authoring** — keyframe any scalar parameter (linear /
-  constant / smooth keys, with `K` buttons on emitter Rate and Flame
-  intensity), animate emitters along Catmull-Rom paths with inherited
-  path velocity, and choose Repeat (clean hard restart) or Seamless
-  (GPU field crossfade into the saved loop start) looping. Tracks,
-  paths and loop settings live in preset JSON; headless parity via
-  `--keyframe FIELD@FRAME=VALUE`, `--path-key E@FRAME=X,Y,Z`,
-  `--loop-mode` and `--loop-blend`.
+- **Timeline authoring** — keyframe almost every numeric property:
+  global simulation/shading/render scalars, vector components and
+  colours (`wind.x`, `background.r`, …), plus emitters, forces,
+  colliders and point lights (position, size, strength, colour,
+  intensity, enable toggles, …). Keys are linear / constant / smooth;
+  every animatable slider gets an automatic `K` button, and the
+  Animation panel can key any field directly. Emitters can also follow
+  Catmull-Rom paths with inherited path velocity. Looping supports
+  Repeat (clean hard restart) or Seamless (GPU field crossfade into the
+  saved loop start). Tracks, paths and loop settings live in preset
+  JSON; headless parity via `--keyframe FIELD@FRAME=VALUE`,
+  `--path-key E@FRAME=X,Y,Z`, `--loop-mode` and `--loop-blend`.
 - **Authoring primitives in Params** — camera FOV, sun direction,
   noise seed, scene FPS, loop length/mode and animation tracks are
   first-class preset fields (GUI + `--fov` / `--seed` / `--fps` /

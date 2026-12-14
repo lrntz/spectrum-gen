@@ -5,6 +5,55 @@ Newest first. Each entry: what changed, why, and how it was verified.
 
 ---
 
+## 2026-12-14 — v0.11.0 follow-up (unreleased): every numeric property keyframeable
+
+Owner follow-up on #12: keyframing was reachable from the Animation
+panel but K buttons only existed on emitter Rate and Flame intensity.
+The target model and UI access are now expanded; the earlier v0.11.0
+default-render gate still holds because all new tracks are empty by
+default and static scenes are unchanged.
+
+- **Expanded targets**: `ANIMATABLE_GLOBAL_FIELDS` now covers every
+  safe, evaluated global numeric property — substeps, pressure
+  iterations, buoyancy/vorticity/drag/turbulence, dissipation/burn/
+  heat/smoke-yield, palette, all flame/smoke/sun/detail controls,
+  exposure, FOV, `wind.x/y/z`, `sun_direction.x/y/z`,
+  `background.r/g/b`, `smoke_color.r/g/b`, all 15
+  `custom_fire_colors.<i>.<r|g|b>` channels, and boolean render
+  toggles (`show_floor`, `show_bounds`, `transparent_background`).
+  Indexed targets cover `emitterN.*` (enabled, position xyz, radius,
+  height, rate/fuel/smoke/temp/swirl, path inherit),
+  `forceN.*` (enabled, position, radius, strength, axis, half-length),
+  `colliderN.*` (enabled, position, radius, size, normal, friction,
+  subtract flags) and `lightN.*` (enabled, position, colour RGB,
+  intensity, range). Structural/reset fields (`grid_res`,
+  `domain_size`, `seed`, `fps`, loop settings), UI-only controls
+  (`resolution_scale`, `raymarch_steps`, `auto_quality`,
+  `show_object_outlines`, `time_scale`) and export-only VDB strings
+  stay excluded because tracks are not evaluated by those code paths;
+  this is documented in `--help`.
+- **Value conversion**: booleans latch at >= 0.5; integer targets
+  (substeps/pressure iterations/palette/raymarch steps) round then
+  clamp; all other values go through the normal `Params::clamp()`.
+  `field_value` returns 0/1 for booleans so the Animation panel and
+  CLI see consistent values.
+- **UI access**: `slider_f32`, `slider_u32` and `color_row` now draw an
+  automatic `K` button whenever their visible label maps to an
+  animatable field in the current object scope (`emitter2`, `force0`,
+  `collider1`, `light0`). Colour rows queue R/G/B together; the fire
+  palette combo has its own K. Labels for non-animatable controls
+  (grid/domain/seed/loop/export) get no button. The Animation panel
+  keeps the full scrollable field list plus direct key editing; the old
+  special-case Rate/Flame K helper is gone.
+- **Verified**: `cargo test` 101/101 (2 new tests cover the expanded
+  target set and label→field mapping); fmt/clippy clean. Unit-level
+  evaluation checks wind/background/fire-colour/show_floor/
+  pressure-iterations/palette/emitter-position/force-strength/
+  collider-size/light-intensity and light-colour tracks while asserting
+  base params stay untouched.
+  Default all-8 preset hash gate is unchanged by construction (empty
+  tracks) and will be re-run with the final package.
+
 ## 2026-12-14 — v0.11.0 (on main, release pending owner review): timeline authoring — path emitters, keyframes, seamless looping
 
 Batch from #8, #11, #12 and the #34 bug. All defaults (including
