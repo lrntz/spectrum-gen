@@ -1171,6 +1171,39 @@ impl Engine {
         size: (u32, u32),
         steps_override: Option<u32>,
     ) {
+        self.encode_volume_inner(encoder, params, camera, target, size, steps_override, false);
+    }
+
+    /// Encode linear HDR (pre-tonemap) into an `Rgba16Float` target
+    /// for EXR export (issue #17). Switches the render pipeline to
+    /// the half-float format for this encode and restores the LDR
+    /// pipeline afterwards, so callers can interleave freely.
+    /// Returns no submit — caller submits.
+    pub fn encode_volume_exr(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        params: &Params,
+        camera: &CameraRig,
+        target: &wgpu::TextureView,
+        size: (u32, u32),
+        steps_override: Option<u32>,
+    ) {
+        self.set_render_format(wgpu::TextureFormat::Rgba16Float);
+        self.encode_volume_inner(encoder, params, camera, target, size, steps_override, true);
+        self.set_render_format(wgpu::TextureFormat::Rgba8UnormSrgb);
+    }
+
+    #[allow(clippy::too_many_arguments)] // texture views/sizes are the API here
+    fn encode_volume_inner(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        params: &Params,
+        camera: &CameraRig,
+        target: &wgpu::TextureView,
+        size: (u32, u32),
+        steps_override: Option<u32>,
+        linear_hdr: bool,
+    ) {
         let format = self
             .render_format
             .unwrap_or(wgpu::TextureFormat::Rgba8UnormSrgb);
@@ -1291,8 +1324,8 @@ impl Engine {
             sun_dir: [sun_unit[0], sun_unit[1], sun_unit[2], 0.0],
             point_meta: [point_count as f32, 0.0, 0.0, 0.0],
             point_lights: point_rows,
-            // Issue #16/#17: pass id + pack mode; linear_hdr (z) is
-            // packed by the EXR path (encode_volume_exr), 0 here.
+            // Issue #16/#17: pass id + pack mode + linear HDR flag
+            // (z = 1 only on the Rgba16Float EXR path).
             pass_cfg: [
                 params.render_pass_id() as f32,
                 if params.pass_pack.is_empty() {
@@ -1300,7 +1333,7 @@ impl Engine {
                 } else {
                     1.0
                 },
-                0.0,
+                if linear_hdr { 1.0 } else { 0.0 },
                 0.0,
             ],
             pack_ch: [
@@ -1969,6 +2002,86 @@ impl Engine {
         for y in 0..height as usize {
             let start = y * bytes_per_row as usize;
             out.extend_from_slice(&mapped[start..start + row]);
+        }
+        drop(mapped);
+        buffer.unmap();
+        Some(out)
+    }
+
+    /// Read back an `Rgba16Float` texture into raw half-float bits
+    /// (R,G,B,A per pixel, row-major top-first) for EXR export
+    /// (issue #17). Blocking, like `readback_rgba`.
+    pub fn readback_rgba16f(
+        &self,
+        texture: &wgpu::Texture,
+        width: u32,
+        height: u32,
+    ) -> Option<Vec<u16>> {
+        let bytes_per_row = align_up(width * 8, 256);
+        let size = bytes_per_row as u64 * height as u64;
+        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("readback16 staging"),
+            size,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("readback16"),
+            });
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture,
+                mip_level: 0,
+                origin: Default::default(),
+                aspect: Default::default(),
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(bytes_per_row),
+                    rows_per_image: Some(height),
+                },
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        self.queue.submit([encoder.finish()]);
+
+        let (tx, rx) = mpsc::channel();
+        buffer.slice(..).map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        loop {
+            self.device.poll(wgpu::PollType::Poll).ok();
+            match rx.try_recv() {
+                Ok(Ok(())) => break,
+                Ok(Err(_)) => return None,
+                Err(mpsc::TryRecvError::Empty) => {
+                    self.device.poll(wgpu::PollType::wait_indefinitely()).ok();
+                }
+                Err(mpsc::TryRecvError::Disconnected) => return None,
+            }
+        }
+        let slice = buffer.slice(..);
+        let mapped = slice.get_mapped_range().ok()?;
+        let mut out = Vec::with_capacity(width as usize * height as usize * 4);
+        for y in 0..height as usize {
+            let start = y * bytes_per_row as usize;
+            for x in 0..width as usize {
+                let o = start + x * 8;
+                for c in 0..4 {
+                    out.push(u16::from_le_bytes([
+                        mapped[o + c * 2],
+                        mapped[o + c * 2 + 1],
+                    ]));
+                }
+            }
         }
         drop(mapped);
         buffer.unmap();

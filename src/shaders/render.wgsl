@@ -365,7 +365,8 @@ fn fs_main(@builtin(position) fragPos: vec4<f32>) -> @location(0) vec4<f32> {
     }
 
     // Bounds helper: brighten pixels whose ray enters/exits near an edge.
-    if (u.detailBg.w > 0.5 && tFar > 0.0 && !transparent) {
+    // Skipped in linear HDR mode (EXR carries no editor overlay).
+    if (u.detailBg.w > 0.5 && tFar > 0.0 && !transparent && u.passCfg.z < 0.5) {
         let eIn = clamp((ro + rd * max(hit.x, 0.0)) / domain, vec3<f32>(0.0), vec3<f32>(1.0));
         let eOut = clamp((ro + rd * tFar) / domain, vec3<f32>(0.0), vec3<f32>(1.0));
         let g = max(edgeGlow(eIn), edgeGlow(eOut));
@@ -405,6 +406,8 @@ fn fs_main(@builtin(position) fragPos: vec4<f32>) -> @location(0) vec4<f32> {
         if (passId == 4u) {
             // Emissive: flame-only radiance, beauty exposure + ACES,
             // no background/floor/bounds. Alpha = 1 (opaque pass).
+            // Linear HDR (EXR) skips the ACES.
+            if (u.passCfg.z > 0.5) { return vec4<f32>(flameCol * u.detailBg.y, 1.0); }
             var eo = flameCol * u.detailBg.y;
             let a = 2.51;
             let b = 0.03;
@@ -414,6 +417,15 @@ fn fs_main(@builtin(position) fragPos: vec4<f32>) -> @location(0) vec4<f32> {
             eo = clamp((eo * (a * eo + b)) / (eo * (c * eo + d) + e), vec3<f32>(0.0), vec3<f32>(1.0));
             return vec4<f32>(eo, 1.0);
         }
+    }
+
+    // Linear HDR (issue #17 EXR): exposure only — no vignette, no
+    // ACES, no bounds helper. Background/floor remain (linear);
+    // alpha is coverage when transparent, else 1. Packed/scalar
+    // passes already returned above with their raw values.
+    if (u.passCfg.z > 0.5) {
+        let la = select(1.0, clamp(1.0 - trans, 0.0, 1.0), transparent);
+        return vec4<f32>(out * u.detailBg.y, la);
     }
 
     // Exposure + ACES-ish filmic tonemap + gentle vignette (SKIPPED when

@@ -41,15 +41,19 @@ pub enum ExportFormat {
     WebP,
     Gif,
     Tga,
+    /// OpenEXR half-float linear HDR (issue #17). NOT routed through
+    /// the u8 `encode_frame` — captures take the Rgba16Float path.
+    Exr,
 }
 
 impl ExportFormat {
-    pub const ALL: [ExportFormat; 5] = [
+    pub const ALL: [ExportFormat; 6] = [
         ExportFormat::Png,
         ExportFormat::Jpeg,
         ExportFormat::WebP,
         ExportFormat::Gif,
         ExportFormat::Tga,
+        ExportFormat::Exr,
     ];
 
     pub fn extension(self) -> &'static str {
@@ -59,6 +63,7 @@ impl ExportFormat {
             ExportFormat::WebP => "webp",
             ExportFormat::Gif => "gif",
             ExportFormat::Tga => "tga",
+            ExportFormat::Exr => "exr",
         }
     }
 
@@ -70,6 +75,7 @@ impl ExportFormat {
             ExportFormat::WebP => "WebP",
             ExportFormat::Gif => "GIF",
             ExportFormat::Tga => "TGA",
+            ExportFormat::Exr => "EXR",
         }
     }
 
@@ -81,6 +87,7 @@ impl ExportFormat {
             ExportFormat::WebP => "WebP (lossless)",
             ExportFormat::Gif => "GIF (256-colour still)",
             ExportFormat::Tga => "TGA (uncompressed)",
+            ExportFormat::Exr => "EXR (HDR linear, half float)",
         }
     }
 
@@ -92,6 +99,7 @@ impl ExportFormat {
             "webp" => Some(ExportFormat::WebP),
             "gif" => Some(ExportFormat::Gif),
             "tga" => Some(ExportFormat::Tga),
+            "exr" | "openexr" => Some(ExportFormat::Exr),
             _ => None,
         }
     }

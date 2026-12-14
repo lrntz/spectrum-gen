@@ -9,6 +9,7 @@
 
 mod camera;
 mod engine;
+mod exr;
 mod params;
 mod ui;
 mod vdb;
@@ -150,9 +151,11 @@ OPTIONS:
   --loop-frames <N>                Repeat loop: hard-reset the sim every N
                                    frames (0 = off, default: preset value)
   --format <FMT>                   png (default), jpg, webp (lossless),
-                                   gif (256-colour still) or tga; snapshot
-                                   extension switches to match; flipbook
-                                   sheet stays PNG
+                                   gif (256-colour still), tga or exr
+                                   (linear HDR half float, pre-tonemap);
+                                   snapshot extension switches to match;
+                                   flipbook sheet is PNG, or EXR when
+                                   --format exr (headless only)
   --set <KEY=VALUE>                Override a parameter (repeatable, headless).
                                    KEY is a snake_case Params field, e.g.
                                    --set buoyancy=0 --set smoke_density=3
@@ -307,7 +310,7 @@ fn parse_cli() -> Result<Cli, String> {
             "--format" => {
                 let v = next_val(&args, &mut i, a)?;
                 cli.out_format = Some(ui::ExportFormat::parse(&v).ok_or_else(|| {
-                    format!("bad --format '{v}' (expected png, jpg/jpeg, webp, gif or tga)")
+                    format!("bad --format '{v}' (expected png, jpg/jpeg, webp, gif, tga or exr)")
                 })?);
             }
             "--set" => cli.sets.push(next_val(&args, &mut i, a)?),
@@ -612,6 +615,9 @@ fn encode_frame(
         return Err("frame size mismatch".to_string());
     }
     match format {
+        // EXR never reaches the u8 encoder: captures branch to the
+        // Rgba16Float path (issue #17). Defensive arm only.
+        ExportFormat::Exr => Err("EXR frames use the half-float capture path".to_string()),
         ExportFormat::Tga => encode_tga(rgba, width, height),
         ExportFormat::Png => {
             let img: image::ImageBuffer<image::Rgba<u8>, _> =
@@ -794,6 +800,165 @@ impl FlipbookPacker {
         .map_err(|e| e.to_string())?;
         Ok((sheet_path, self.sheet))
     }
+}
+
+/// Half-float twin of `FlipbookPacker` for EXR flipbook sheets
+/// (issue #17): same row-major tiling, u16 sheet, written as an
+/// uncompressed EXR. Headless-only (the GUI inspector previews u8
+/// PNG sheets); same 768 MiB in-memory cap on the padded sheet.
+struct FlipbookPacker16 {
+    sheet: Vec<u16>,
+    cols: u32,
+    rows: u32,
+    frames_total: u32,
+    frame_w: u32,
+    frame_h: u32,
+    fps: f32,
+    preset: String,
+    placed: u32,
+}
+
+impl FlipbookPacker16 {
+    fn new(
+        frames: u32,
+        frame_w: u32,
+        frame_h: u32,
+        cols_opt: Option<u32>,
+        fps: f32,
+        preset: &str,
+    ) -> Result<Self, String> {
+        let cols = cols_opt
+            .unwrap_or_else(|| (frames as f32).sqrt().ceil() as u32)
+            .max(1);
+        let rows = frames.div_ceil(cols).max(1);
+        let total_w = cols
+            .checked_mul(frame_w)
+            .ok_or_else(|| "flipbook size overflow".to_string())?;
+        let total_h = rows
+            .checked_mul(frame_h)
+            .ok_or_else(|| "flipbook size overflow".to_string())?;
+        let bytes = (total_w as u64)
+            .checked_mul(total_h as u64)
+            .and_then(|v| v.checked_mul(8))
+            .ok_or_else(|| "flipbook size overflow".to_string())?;
+        if bytes > FLIPBOOK_CAP_BYTES {
+            return Err(format!(
+                "flipbook would need {} MiB in memory; render fewer/smaller frames or drop --flipbook",
+                bytes / (1024 * 1024)
+            ));
+        }
+        Ok(Self {
+            sheet: vec![0u16; (bytes / 2) as usize],
+            cols,
+            rows,
+            frames_total: frames,
+            frame_w,
+            frame_h,
+            fps,
+            preset: preset.to_string(),
+            placed: 0,
+        })
+    }
+
+    fn total_w(&self) -> u32 {
+        self.cols * self.frame_w
+    }
+
+    fn total_h(&self) -> u32 {
+        self.rows * self.frame_h
+    }
+
+    fn push_frame(&mut self, half: &[u16]) -> Result<(), String> {
+        if self.placed >= self.frames_total {
+            return Err("flipbook frame count exceeded".to_string());
+        }
+        let expect = self.frame_w as usize * self.frame_h as usize * 4;
+        if half.len() != expect {
+            return Err("frame size mismatch".to_string());
+        }
+        let i = self.placed;
+        let cx = (i % self.cols) * self.frame_w;
+        let cy = (i / self.cols) * self.frame_h;
+        let tw = self.total_w() as usize;
+        let row_px = self.frame_w as usize * 4;
+        for y in 0..self.frame_h as usize {
+            let src = y * row_px;
+            let dst = ((cy as usize + y) * tw + cx as usize) * 4;
+            self.sheet[dst..dst + row_px].copy_from_slice(&half[src..src + row_px]);
+        }
+        self.placed += 1;
+        Ok(())
+    }
+
+    /// Write flipbook.exr + flipbook.json into `dir`.
+    fn finish(self, dir: &Path) -> Result<PathBuf, String> {
+        let (total_w, total_h) = (self.total_w(), self.total_h());
+        let sheet_path = dir.join("flipbook.exr");
+        exr::write_exr(&sheet_path, &self.sheet, total_w, total_h)?;
+        let meta_path = dir.join("flipbook.json");
+        let mut meta = serde_json::json!({
+            "cols": self.cols,
+            "rows": self.rows,
+            "frames": self.frames_total,
+            "frame_width": self.frame_w,
+            "frame_height": self.frame_h,
+            "fps": self.fps,
+            "preset": self.preset,
+            "layout": "row-major, first frame top-left",
+        });
+        meta["sheet_format"] = serde_json::json!("exr (half float, linear HDR)");
+        std::fs::write(
+            &meta_path,
+            serde_json::to_string_pretty(&meta).unwrap_or_default(),
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(sheet_path)
+    }
+}
+
+/// Render one linear-HDR frame into a fresh `Rgba16Float` target and
+/// read its half bits back (EXR capture path, issue #17). Shared by
+/// headless snapshot/sequence and the GUI export captures.
+fn capture_exr_frame(
+    engine: &mut Engine,
+    par: &Params,
+    camera: &CameraRig,
+    width: u32,
+    height: u32,
+    steps_override: Option<u32>,
+) -> Result<Vec<u16>, String> {
+    let tex = engine.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("exr capture"),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba16Float,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+    let mut encoder = engine
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("exr capture render"),
+        });
+    engine.encode_volume_exr(
+        &mut encoder,
+        par,
+        camera,
+        &view,
+        (width, height),
+        steps_override,
+    );
+    engine.queue.submit([encoder.finish()]);
+    engine
+        .readback_rgba16f(&tex, width, height)
+        .ok_or_else(|| "HDR readback failed".to_string())
 }
 
 /// Copy tile `idx` out of a packed sheet (inspector preview, #21).
@@ -1322,26 +1487,34 @@ fn run_headless(cli: Cli) -> Result<(), String> {
     }
 
     if let Some(snap) = &cli.snapshot {
-        let mut encoder = engine
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("headless render"),
-            });
-        engine.encode_volume(
-            &mut encoder,
-            &par,
-            &camera,
-            &view,
-            (width, height),
-            steps_override,
-        );
-        engine.queue.submit([encoder.finish()]);
-        let rgba = engine
-            .readback_rgba(&offscreen, width, height)
-            .ok_or("readback failed")?;
         let fmt = cli.out_format.unwrap_or_default();
         let snap_path = snap.with_extension(fmt.extension());
-        save_frame(&snap_path, &rgba, width, height, fmt)?;
+        if fmt == ui::ExportFormat::Exr {
+            // Linear HDR half-float path (issue #17).
+            let half =
+                capture_exr_frame(&mut engine, &par, &camera, width, height, steps_override)?;
+            exr::write_exr(&snap_path, &half, width, height)?;
+        } else {
+            let mut encoder =
+                engine
+                    .device
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("headless render"),
+                    });
+            engine.encode_volume(
+                &mut encoder,
+                &par,
+                &camera,
+                &view,
+                (width, height),
+                steps_override,
+            );
+            engine.queue.submit([encoder.finish()]);
+            let rgba = engine
+                .readback_rgba(&offscreen, width, height)
+                .ok_or("readback failed")?;
+            save_frame(&snap_path, &rgba, width, height, fmt)?;
+        }
         eprintln!("snapshot saved: {}", snap_path.display());
         if let Some(vdb_out) = &cli.vdb_out {
             let path = vdb_frame_path(vdb_out, 0, 1);
@@ -1352,20 +1525,36 @@ fn run_headless(cli: Cli) -> Result<(), String> {
     }
 
     std::fs::create_dir_all(&cli.out).map_err(|e| e.to_string())?;
+    let out_fmt = cli.out_format.unwrap_or_default();
     // Flipbook mode tiles frames into one sheet in memory (issue #21
     // packer; cap checked on the padded sheet size inside new()).
-    let mut flip_packer: Option<FlipbookPacker> = if cli.flipbook {
-        Some(FlipbookPacker::new(
-            cli.frames,
-            width,
-            height,
-            cli.flip_cols,
-            par.fps,
-            &preset_name,
-        )?)
-    } else {
-        None
-    };
+    // EXR flipbooks take the half-float twin packer (issue #17).
+    let mut flip_packer16: Option<FlipbookPacker16> =
+        if cli.flipbook && out_fmt == ui::ExportFormat::Exr {
+            Some(FlipbookPacker16::new(
+                cli.frames,
+                width,
+                height,
+                cli.flip_cols,
+                par.fps,
+                &preset_name,
+            )?)
+        } else {
+            None
+        };
+    let mut flip_packer: Option<FlipbookPacker> =
+        if cli.flipbook && out_fmt != ui::ExportFormat::Exr {
+            Some(FlipbookPacker::new(
+                cli.frames,
+                width,
+                height,
+                cli.flip_cols,
+                par.fps,
+                &preset_name,
+            )?)
+        } else {
+            None
+        };
     for f in 0..cli.frames {
         if let Some(vdb_out) = &cli.vdb_out {
             // VDB mode: export fields per frame (no raster render needed).
@@ -1386,29 +1575,43 @@ fn run_headless(cli: Cli) -> Result<(), String> {
             }
             continue;
         }
-        let mut encoder = engine
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("headless render"),
-            });
-        engine.encode_volume(
-            &mut encoder,
-            &par,
-            &camera,
-            &view,
-            (width, height),
-            steps_override,
-        );
-        engine.queue.submit([encoder.finish()]);
-        let rgba = engine
-            .readback_rgba(&offscreen, width, height)
-            .ok_or("readback failed")?;
-        if let Some(packer) = flip_packer.as_mut() {
-            packer.push_frame(&rgba)?;
+        if out_fmt == ui::ExportFormat::Exr {
+            // Linear HDR half-float capture (issue #17).
+            let half =
+                capture_exr_frame(&mut engine, &par, &camera, width, height, steps_override)?;
+            if let Some(packer) = flip_packer16.as_mut() {
+                packer.push_frame(&half)?;
+            } else {
+                let path = cli.out.join(format!("frame_{f:04}.exr"));
+                exr::write_exr(&path, &half, width, height)?;
+            }
         } else {
-            let fmt = cli.out_format.unwrap_or_default();
-            let path = cli.out.join(format!("frame_{f:04}.{}", fmt.extension()));
-            save_frame(&path, &rgba, width, height, fmt)?;
+            let mut encoder =
+                engine
+                    .device
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("headless render"),
+                    });
+            engine.encode_volume(
+                &mut encoder,
+                &par,
+                &camera,
+                &view,
+                (width, height),
+                steps_override,
+            );
+            engine.queue.submit([encoder.finish()]);
+            let rgba = engine
+                .readback_rgba(&offscreen, width, height)
+                .ok_or("readback failed")?;
+            if let Some(packer) = flip_packer.as_mut() {
+                packer.push_frame(&rgba)?;
+            } else {
+                let path = cli
+                    .out
+                    .join(format!("frame_{f:04}.{}", out_fmt.extension()));
+                save_frame(&path, &rgba, width, height, out_fmt)?;
+            }
         }
         if f % 20 == 0 || f + 1 == cli.frames {
             eprintln!(
@@ -1426,6 +1629,16 @@ fn run_headless(cli: Cli) -> Result<(), String> {
     if let Some(packer) = flip_packer {
         let (total_w, total_h) = (packer.total_w(), packer.total_h());
         let (sheet_path, _sheet) = packer.finish(&cli.out)?;
+        eprintln!(
+            "flipbook saved: {} ({}x{} sheet)",
+            sheet_path.display(),
+            total_w,
+            total_h
+        );
+    }
+    if let Some(packer) = flip_packer16 {
+        let (total_w, total_h) = (packer.total_w(), packer.total_h());
+        let sheet_path = packer.finish(&cli.out)?;
         eprintln!(
             "flipbook saved: {} ({}x{} sheet)",
             sheet_path.display(),
@@ -1715,6 +1928,28 @@ impl Runtime {
             return;
         };
         let (w, h) = (*w, *h);
+        // EXR snapshots re-render linear HDR (the viewport offscreen
+        // is already tonemapped LDR — issue #17).
+        if self.app.export_format == ui::ExportFormat::Exr {
+            let dir = params::user_exports_dir();
+            let _ = std::fs::create_dir_all(&dir);
+            let path = dir.join(format!("snapshot_{}.exr", stamp()));
+            match capture_exr_frame(
+                &mut self.engine,
+                &self.app.params,
+                &self.camera,
+                w,
+                h,
+                Some(self.effective_steps),
+            ) {
+                Ok(half) => match exr::write_exr(&path, &half, w, h) {
+                    Ok(()) => self.app.status = format!("Snapshot saved: {}", path.display()),
+                    Err(e) => self.app.status = format!("Snapshot failed: {e}"),
+                },
+                Err(e) => self.app.status = format!("Snapshot failed: {e}"),
+            }
+            return;
+        }
         if let Some(rgba) = self.engine.readback_rgba(tex, w, h) {
             let dir = params::user_exports_dir();
             let _ = std::fs::create_dir_all(&dir);
@@ -1957,7 +2192,13 @@ impl Runtime {
             } else {
                 None
             };
-            if let Some(bytes) = flip_too_big {
+            if flipbook && self.app.export_format == ui::ExportFormat::Exr {
+                // EXR flipbook sheets are headless-only for now: the
+                // GUI inspector previews u8 PNG sheets (issue #17).
+                self.app.status =
+                    "EXR flipbook is headless-only (--flipbook --format exr); pick PNG for a GUI flipbook"
+                        .into();
+            } else if let Some(bytes) = flip_too_big {
                 self.app.status = format!(
                     "Flipbook too large: ~{} MiB sheet (cap {} MiB) — reduce Seq. frames, window size, or resolution scale",
                     bytes / (1024 * 1024),
@@ -2170,6 +2411,39 @@ impl Runtime {
         };
         let (w, h) = (*w, *h);
         let _ = std::fs::create_dir_all(&self.export_dir);
+        // EXR sequence frames re-render linear HDR per frame (issue
+        // #17; GUI flipbook+EXR is rejected at export start).
+        if self.export_format == ui::ExportFormat::Exr && !self.export_is_flipbook {
+            let path = self
+                .export_dir
+                .join(format!("frame_{:04}.exr", self.export_counter));
+            let saved = capture_exr_frame(
+                &mut self.engine,
+                &self.app.params,
+                &self.camera,
+                w,
+                h,
+                Some(self.export_steps),
+            )
+            .and_then(|half| exr::write_exr(&path, &half, w, h));
+            match saved {
+                Ok(()) => {
+                    self.export_counter += 1;
+                    self.export_remaining -= 1;
+                    self.app.status = if self.export_remaining == 0 {
+                        format!("Sequence exported to {}", self.export_dir.display())
+                    } else {
+                        format!("Exporting… {} frames left", self.export_remaining)
+                    };
+                }
+                Err(e) => {
+                    self.export_remaining = 0;
+                    self.app.status = format!("EXR export failed: {e}");
+                }
+            }
+            self.last_instant = Instant::now();
+            return;
+        }
         if let Some(rgba) = self.engine.readback_rgba(tex, w, h) {
             // Flipbook mode: tile into the packer instead of saving
             // per-frame files (sheet itself always PNG, like headless).
