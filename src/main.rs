@@ -65,6 +65,8 @@ struct Cli {
     vdb_threshold: Option<f32>,
     pass: Option<String>,
     pack: Option<Vec<String>>,
+    varies: Vec<String>,
+    variations: u32,
 }
 
 impl Default for Cli {
@@ -104,6 +106,8 @@ impl Default for Cli {
             vdb_threshold: None,
             pass: None,
             pack: None,
+            varies: Vec::new(),
+            variations: 1,
         }
     }
 }
@@ -182,6 +186,13 @@ OPTIONS:
                                    smoke_mask, flame_mask, emissive or
                                    temperature (scalar passes are raw
                                    0..1, no tonemap)
+  --vary <FIELD=MIN,MAX>           Wedging (issue #13): vary a numeric
+                                   Params field uniformly in [MIN,MAX]
+                                   per variation (repeatable)
+  --variations <N>                 Variation count for --vary runs
+                                   (default 1); use $(variation) in
+                                   --out for per-variation folders,
+                                   each gets a preset.json sidecar
   --pack <LIST>                    Pack scalar channels into RGBA,
                                    comma-separated (max 4), e.g.
                                    --pack depth,flame_mask,smoke_mask,alpha;
@@ -344,6 +355,12 @@ fn parse_cli() -> Result<Cli, String> {
                     ));
                 }
                 cli.pack = Some(channels);
+            }
+            "--vary" => cli.varies.push(next_val(&args, &mut i, a)?),
+            "--variations" => {
+                cli.variations = next_val(&args, &mut i, a)?
+                    .parse()
+                    .map_err(|_| "bad --variations".to_string())?
             }
             "--vdb-out" => cli.vdb_out = Some(PathBuf::from(next_val(&args, &mut i, a)?)),
             "--vdb-axis" => {
@@ -1438,6 +1455,141 @@ fn dump_thumbs(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Apply one sampled variation value to a numeric `Params` field
+/// (issue #13 phase 2). Returns false for fields that cannot be
+/// varied (non-numeric / unknown). Integer fields round; the
+/// subsequent `Params::clamp()` enforces documented ranges.
+fn apply_variation_value(par: &mut Params, field: &str, v: f64) -> bool {
+    let f = v as f32;
+    match field {
+        "buoyancy" => par.buoyancy = f,
+        "vorticity" => par.vorticity = f,
+        "drag" => par.drag = f,
+        "turbulence" => par.turbulence = f,
+        "turbulence_scale" => par.turbulence_scale = f,
+        "turbulence_speed" => par.turbulence_speed = f,
+        "time_scale" => par.time_scale = f,
+        "smoke_density" => par.smoke_density = f,
+        "flame_intensity" => par.flame_intensity = f,
+        "flame_bias" => par.flame_bias = f,
+        "flame_threshold" => par.flame_threshold = f,
+        "smoke_flame_light" => par.smoke_flame_light = f,
+        "ambient_light" => par.ambient_light = f,
+        "sun_light" => par.sun_light = f,
+        "smoke_shadow" => par.smoke_shadow = f,
+        "detail" => par.detail = f,
+        "detail_scale" => par.detail_scale = f,
+        "exposure" => par.exposure = f,
+        "smoke_dissipation" => par.smoke_dissipation = f,
+        "fuel_dissipation" => par.fuel_dissipation = f,
+        "temp_cooling" => par.temp_cooling = f,
+        "burn_rate" => par.burn_rate = f,
+        "heat_release" => par.heat_release = f,
+        "smoke_yield" => par.smoke_yield = f,
+        "camera_fov_deg" => par.camera_fov_deg = f,
+        "raymarch_steps" => par.raymarch_steps = v.round().clamp(0.0, u32::MAX as f64) as u32,
+        "seed" => par.seed = v.round().clamp(0.0, u32::MAX as f64) as u32,
+        "grid_res" => par.grid_res = v.round().clamp(0.0, u32::MAX as f64) as u32,
+        _ => return false,
+    }
+    true
+}
+
+/// xorshift64* draw in [0, 1) (issue #13 wedging RNG — hand-rolled,
+/// no new crate per D-004; same family as the noise-seed mixer).
+fn variation_next(state: &mut u64) -> f64 {
+    let mut x = *state;
+    x ^= x >> 12;
+    x ^= x << 25;
+    x ^= x >> 27;
+    *state = x;
+    let v = x.wrapping_mul(0x2545F4914F6CDD1D);
+    ((v >> 11) as f64) / (1u64 << 53) as f64
+}
+
+/// Build the per-variation parameter sets for a headless run
+/// (issue #13 phase 2). Deterministic: variation i draws from an
+/// RNG seeded by the base `seed` + index, so the same seed and
+/// ranges reproduce the same batch. No `--vary` = the base params
+/// unchanged (single-element list). Each set is clamped.
+fn build_variations(base: &Params, cli: &Cli) -> Result<Vec<Params>, String> {
+    if cli.varies.is_empty() {
+        return Ok(vec![base.clone()]);
+    }
+    // Parse + validate specs up front (fail before any render).
+    let mut parsed: Vec<(String, f64, f64)> = Vec::new();
+    for spec in &cli.varies {
+        let (field, range) = spec
+            .split_once('=')
+            .ok_or_else(|| format!("--vary expects FIELD=MIN,MAX, got '{spec}'"))?;
+        let (lo_s, hi_s) = range
+            .split_once(',')
+            .ok_or_else(|| format!("--vary expects FIELD=MIN,MAX, got '{spec}'"))?;
+        let lo: f64 = lo_s
+            .trim()
+            .parse()
+            .map_err(|_| format!("--vary bad MIN in '{spec}'"))?;
+        let hi: f64 = hi_s
+            .trim()
+            .parse()
+            .map_err(|_| format!("--vary bad MAX in '{spec}'"))?;
+        if !lo.is_finite() || !hi.is_finite() || lo > hi {
+            return Err(format!(
+                "--vary range must be finite MIN<=MAX, got '{spec}'"
+            ));
+        }
+        let mut probe = base.clone();
+        if !apply_variation_value(&mut probe, field.trim(), lo) {
+            return Err(format!(
+                "--vary: '{field}' is not a varyable numeric parameter (try buoyancy, turbulence, smoke_density, flame_intensity, exposure, seed…)"
+            ));
+        }
+        parsed.push((field.trim().to_string(), lo, hi));
+    }
+    let count = cli.variations.max(1) as usize;
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let mut p = base.clone();
+        let mut state = (base.seed as u64)
+            .wrapping_add(0x9E3779B97F4A7C15)
+            .wrapping_add((i as u64).wrapping_mul(0x2545F4914F6CDD1D));
+        // One warm-up draw decorrelates index 0 from the raw mixer.
+        let _ = variation_next(&mut state);
+        for (field, lo, hi) in &parsed {
+            let u = variation_next(&mut state);
+            let v = lo + u * (hi - lo);
+            apply_variation_value(&mut p, field, v);
+        }
+        p.clamp();
+        out.push(p);
+    }
+    Ok(out)
+}
+
+/// Expand `$(variation)` in an output path (issue #13). With
+/// multiple variations and no token: directory paths gain a
+/// `varNN/` component; file paths gain a `_varNN` stem suffix.
+fn variation_path(path: &Path, index: usize, multi: bool) -> PathBuf {
+    let tag = format!("var{index:02}");
+    let text = path.to_string_lossy();
+    if text.contains("$(variation)") {
+        return PathBuf::from(text.replace("$(variation)", &tag));
+    }
+    if !multi {
+        return path.to_path_buf();
+    }
+    match path.extension() {
+        Some(ext) => {
+            let stem = path
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            path.with_file_name(format!("{stem}_{tag}.{}", ext.to_string_lossy()))
+        }
+        None => path.join(tag),
+    }
+}
+
 fn run_headless(cli: Cli) -> Result<(), String> {
     let merged = params::all_presets();
     let (mut par, preset_name) = load_preset_params(cli.preset.as_deref(), &merged);
@@ -1538,112 +1690,194 @@ fn run_headless(cli: Cli) -> Result<(), String> {
         view_formats: &[],
     });
     let view = offscreen.create_view(&wgpu::TextureViewDescriptor::default());
-    let camera = camera_from_cli(&cli, cam_file.as_ref(), par.domain());
-    let dt = par.frame_dt().max(1e-4);
 
-    eprintln!(
-        "preset '{preset_name}' grid {} warmup {} frames {} -> {}",
-        par.grid_res,
-        cli.warmup,
-        cli.frames,
-        cli.out.display()
-    );
-    let t0 = Instant::now();
-    for _ in 0..cli.warmup {
-        engine.step(&par, dt);
-    }
-    eprintln!(
-        "warmup done in {:.1}s (sim t={:.2}s)",
-        t0.elapsed().as_secs_f32(),
-        engine.sim_time
-    );
-    {
-        let (sm, fu, te, ve, nz, cy, ty, vy) = engine.field_stats(par.domain());
+    // Variation batch (issue #13 phase 2): one render per sampled
+    // parameter set; without --vary this is a single-element loop
+    // over the base params, behavior-identical to pre-wedging runs.
+    let variations = build_variations(&par, &cli)?;
+    let multi = variations.len() > 1;
+    for (vi, vpar) in variations.iter().enumerate() {
+        let par = vpar.clone();
+        if engine.grid_res != par.grid_res {
+            engine.alloc_grid(par.grid_res);
+        }
+        engine.set_noise_seed(par.seed);
+        engine.reset();
+        let out_dir = variation_path(&cli.out, vi, multi);
+        let snapshot_path = cli.snapshot.as_ref().map(|s| variation_path(s, vi, multi));
+        let vdb_path = cli.vdb_out.as_ref().map(|s| variation_path(s, vi, multi));
+        if !cli.varies.is_empty() {
+            // Effective-preset sidecar BEFORE rendering (issue #13):
+            // rerunning with --preset <sidecar> reproduces this
+            // variation exactly.
+            let sidecar = match &snapshot_path {
+                Some(s) => s.with_extension("json"),
+                None => out_dir.join("preset.json"),
+            };
+            if let Some(parent) = sidecar.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            std::fs::write(&sidecar, format!("{}\n", par.to_json())).map_err(|e| e.to_string())?;
+            eprintln!("variation {vi} preset -> {}", sidecar.display());
+        }
+        let camera = camera_from_cli(&cli, cam_file.as_ref(), par.domain());
+        let dt = par.frame_dt().max(1e-4);
+
         eprintln!(
-            "fields after warmup: smoke max {sm:.3} fuel max {fu:.3} temp max {te:.3} |vel| max {ve:.2} vy max {vy:.2} nonzero {nz} smoke centroidY {cy:.2} topY {ty:.2}"
+            "preset '{preset_name}' grid {} warmup {} frames {} -> {}",
+            par.grid_res,
+            cli.warmup,
+            cli.frames,
+            out_dir.display()
         );
-    }
-
-    if let Some(snap) = &cli.snapshot {
-        let fmt = cli.out_format.unwrap_or_default();
-        let snap_path = snap.with_extension(fmt.extension());
-        if fmt == ui::ExportFormat::Exr {
-            // Linear HDR half-float path (issue #17).
-            let half =
-                capture_exr_frame(&mut engine, &par, &camera, width, height, steps_override)?;
-            exr::write_exr(&snap_path, &half, width, height)?;
-        } else {
-            let mut encoder =
-                engine
-                    .device
-                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                        label: Some("headless render"),
-                    });
-            engine.encode_volume(
-                &mut encoder,
-                &par,
-                &camera,
-                &view,
-                (width, height),
-                steps_override,
+        let t0 = Instant::now();
+        for _ in 0..cli.warmup {
+            engine.step(&par, dt);
+        }
+        eprintln!(
+            "warmup done in {:.1}s (sim t={:.2}s)",
+            t0.elapsed().as_secs_f32(),
+            engine.sim_time
+        );
+        {
+            let (sm, fu, te, ve, nz, cy, ty, vy) = engine.field_stats(par.domain());
+            eprintln!(
+                "fields after warmup: smoke max {sm:.3} fuel max {fu:.3} temp max {te:.3} |vel| max {ve:.2} vy max {vy:.2} nonzero {nz} smoke centroidY {cy:.2} topY {ty:.2}"
             );
-            engine.queue.submit([encoder.finish()]);
-            let rgba = engine
-                .readback_rgba(&offscreen, width, height)
-                .ok_or("readback failed")?;
-            save_frame(&snap_path, &rgba, width, height, fmt)?;
         }
-        eprintln!("snapshot saved: {}", snap_path.display());
-        if let Some(vdb_out) = &cli.vdb_out {
-            let path = vdb_frame_path(vdb_out, 0, 1);
-            write_vdb_from_engine(&engine, &path, &par)?;
-            eprintln!("vdb saved: {}", path.display());
-        }
-        return Ok(());
-    }
 
-    std::fs::create_dir_all(&cli.out).map_err(|e| e.to_string())?;
-    let out_fmt = cli.out_format.unwrap_or_default();
-    // Flipbook mode tiles frames into one sheet in memory (issue #21
-    // packer; cap checked on the padded sheet size inside new()).
-    // EXR flipbooks take the half-float twin packer (issue #17).
-    let mut flip_packer16: Option<FlipbookPacker16> =
-        if cli.flipbook && out_fmt == ui::ExportFormat::Exr {
-            Some(FlipbookPacker16::new(
-                cli.frames,
-                width,
-                height,
-                cli.flip_cols,
-                par.fps,
-                &preset_name,
-            )?)
-        } else {
-            None
-        };
-    let mut flip_packer: Option<FlipbookPacker> =
-        if cli.flipbook && out_fmt != ui::ExportFormat::Exr {
-            Some(FlipbookPacker::new(
-                cli.frames,
-                width,
-                height,
-                cli.flip_cols,
-                par.fps,
-                &preset_name,
-            )?)
-        } else {
-            None
-        };
-    for f in 0..cli.frames {
-        if let Some(vdb_out) = &cli.vdb_out {
-            // VDB mode: export fields per frame (no raster render needed).
-            let path = vdb_frame_path(vdb_out, f, cli.frames);
-            write_vdb_from_engine(&engine, &path, &par)?;
+        if let Some(snap) = &snapshot_path {
+            let fmt = cli.out_format.unwrap_or_default();
+            let snap_path = snap.with_extension(fmt.extension());
+            if fmt == ui::ExportFormat::Exr {
+                // Linear HDR half-float path (issue #17).
+                let half =
+                    capture_exr_frame(&mut engine, &par, &camera, width, height, steps_override)?;
+                exr::write_exr(&snap_path, &half, width, height)?;
+            } else {
+                let mut encoder =
+                    engine
+                        .device
+                        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                            label: Some("headless render"),
+                        });
+                engine.encode_volume(
+                    &mut encoder,
+                    &par,
+                    &camera,
+                    &view,
+                    (width, height),
+                    steps_override,
+                );
+                engine.queue.submit([encoder.finish()]);
+                let rgba = engine
+                    .readback_rgba(&offscreen, width, height)
+                    .ok_or("readback failed")?;
+                save_frame(&snap_path, &rgba, width, height, fmt)?;
+            }
+            eprintln!("snapshot saved: {}", snap_path.display());
+            if let Some(vdb_out) = &vdb_path {
+                let path = vdb_frame_path(vdb_out, 0, 1);
+                write_vdb_from_engine(&engine, &path, &par)?;
+                eprintln!("vdb saved: {}", path.display());
+            }
+            continue;
+        }
+
+        std::fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
+        let out_fmt = cli.out_format.unwrap_or_default();
+        // Flipbook mode tiles frames into one sheet in memory (issue #21
+        // packer; cap checked on the padded sheet size inside new()).
+        // EXR flipbooks take the half-float twin packer (issue #17).
+        let mut flip_packer16: Option<FlipbookPacker16> =
+            if cli.flipbook && out_fmt == ui::ExportFormat::Exr {
+                Some(FlipbookPacker16::new(
+                    cli.frames,
+                    width,
+                    height,
+                    cli.flip_cols,
+                    par.fps,
+                    &preset_name,
+                )?)
+            } else {
+                None
+            };
+        let mut flip_packer: Option<FlipbookPacker> =
+            if cli.flipbook && out_fmt != ui::ExportFormat::Exr {
+                Some(FlipbookPacker::new(
+                    cli.frames,
+                    width,
+                    height,
+                    cli.flip_cols,
+                    par.fps,
+                    &preset_name,
+                )?)
+            } else {
+                None
+            };
+        for f in 0..cli.frames {
+            if let Some(vdb_out) = &vdb_path {
+                // VDB mode: export fields per frame (no raster render needed).
+                let path = vdb_frame_path(vdb_out, f, cli.frames);
+                write_vdb_from_engine(&engine, &path, &par)?;
+                if f % 20 == 0 || f + 1 == cli.frames {
+                    eprintln!(
+                        "vdb frame {}/{} -> {} ({:.1}s elapsed)",
+                        f + 1,
+                        cli.frames,
+                        path.display(),
+                        t0.elapsed().as_secs_f32()
+                    );
+                }
+                engine.step(&par, dt);
+                if par.loop_frames > 0 && (f + 1) % par.loop_frames == 0 {
+                    engine.reset();
+                }
+                continue;
+            }
+            if out_fmt == ui::ExportFormat::Exr {
+                // Linear HDR half-float capture (issue #17).
+                let half =
+                    capture_exr_frame(&mut engine, &par, &camera, width, height, steps_override)?;
+                if let Some(packer) = flip_packer16.as_mut() {
+                    packer.push_frame(&half)?;
+                } else {
+                    let path = out_dir.join(format!("frame_{f:04}.exr"));
+                    exr::write_exr(&path, &half, width, height)?;
+                }
+            } else {
+                let mut encoder =
+                    engine
+                        .device
+                        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                            label: Some("headless render"),
+                        });
+                engine.encode_volume(
+                    &mut encoder,
+                    &par,
+                    &camera,
+                    &view,
+                    (width, height),
+                    steps_override,
+                );
+                engine.queue.submit([encoder.finish()]);
+                let rgba = engine
+                    .readback_rgba(&offscreen, width, height)
+                    .ok_or("readback failed")?;
+                if let Some(packer) = flip_packer.as_mut() {
+                    packer.push_frame(&rgba)?;
+                } else {
+                    let path = out_dir.join(format!("frame_{f:04}.{}", out_fmt.extension()));
+                    save_frame(&path, &rgba, width, height, out_fmt)?;
+                }
+            }
             if f % 20 == 0 || f + 1 == cli.frames {
                 eprintln!(
-                    "vdb frame {}/{} -> {} ({:.1}s elapsed)",
+                    "frame {}/{} ({:.1}s elapsed)",
                     f + 1,
                     cli.frames,
-                    path.display(),
                     t0.elapsed().as_secs_f32()
                 );
             }
@@ -1651,84 +1885,33 @@ fn run_headless(cli: Cli) -> Result<(), String> {
             if par.loop_frames > 0 && (f + 1) % par.loop_frames == 0 {
                 engine.reset();
             }
-            continue;
         }
-        if out_fmt == ui::ExportFormat::Exr {
-            // Linear HDR half-float capture (issue #17).
-            let half =
-                capture_exr_frame(&mut engine, &par, &camera, width, height, steps_override)?;
-            if let Some(packer) = flip_packer16.as_mut() {
-                packer.push_frame(&half)?;
-            } else {
-                let path = cli.out.join(format!("frame_{f:04}.exr"));
-                exr::write_exr(&path, &half, width, height)?;
-            }
-        } else {
-            let mut encoder =
-                engine
-                    .device
-                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                        label: Some("headless render"),
-                    });
-            engine.encode_volume(
-                &mut encoder,
-                &par,
-                &camera,
-                &view,
-                (width, height),
-                steps_override,
-            );
-            engine.queue.submit([encoder.finish()]);
-            let rgba = engine
-                .readback_rgba(&offscreen, width, height)
-                .ok_or("readback failed")?;
-            if let Some(packer) = flip_packer.as_mut() {
-                packer.push_frame(&rgba)?;
-            } else {
-                let path = cli
-                    .out
-                    .join(format!("frame_{f:04}.{}", out_fmt.extension()));
-                save_frame(&path, &rgba, width, height, out_fmt)?;
-            }
-        }
-        if f % 20 == 0 || f + 1 == cli.frames {
+        if let Some(packer) = flip_packer {
+            let (total_w, total_h) = (packer.total_w(), packer.total_h());
+            let (sheet_path, _sheet) = packer.finish(&out_dir)?;
             eprintln!(
-                "frame {}/{} ({:.1}s elapsed)",
-                f + 1,
-                cli.frames,
-                t0.elapsed().as_secs_f32()
+                "flipbook saved: {} ({}x{} sheet)",
+                sheet_path.display(),
+                total_w,
+                total_h
             );
         }
-        engine.step(&par, dt);
-        if par.loop_frames > 0 && (f + 1) % par.loop_frames == 0 {
-            engine.reset();
+        if let Some(packer) = flip_packer16 {
+            let (total_w, total_h) = (packer.total_w(), packer.total_h());
+            let sheet_path = packer.finish(&out_dir)?;
+            eprintln!(
+                "flipbook saved: {} ({}x{} sheet)",
+                sheet_path.display(),
+                total_w,
+                total_h
+            );
         }
-    }
-    if let Some(packer) = flip_packer {
-        let (total_w, total_h) = (packer.total_w(), packer.total_h());
-        let (sheet_path, _sheet) = packer.finish(&cli.out)?;
         eprintln!(
-            "flipbook saved: {} ({}x{} sheet)",
-            sheet_path.display(),
-            total_w,
-            total_h
+            "sequence done: {} frames in {:.1}s",
+            cli.frames,
+            t0.elapsed().as_secs_f32()
         );
     }
-    if let Some(packer) = flip_packer16 {
-        let (total_w, total_h) = (packer.total_w(), packer.total_h());
-        let sheet_path = packer.finish(&cli.out)?;
-        eprintln!(
-            "flipbook saved: {} ({}x{} sheet)",
-            sheet_path.display(),
-            total_w,
-            total_h
-        );
-    }
-    eprintln!(
-        "sequence done: {} frames in {:.1}s",
-        cli.frames,
-        t0.elapsed().as_secs_f32()
-    );
     Ok(())
 }
 
@@ -3007,8 +3190,8 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::{
-        Cli, adaptive_scale_floor, apply_set_overrides, camera_from_cli, encode_tga,
-        load_camera_file, swizzle_velocity,
+        Cli, adaptive_scale_floor, apply_set_overrides, build_variations, camera_from_cli,
+        encode_tga, load_camera_file, swizzle_velocity, variation_path,
     };
     use crate::camera::{Camera, CameraFile};
     use crate::params::Params;
@@ -3048,6 +3231,87 @@ mod tests {
         let mut p = Params::default();
         apply_set_overrides(&mut p, &["loop_frames=90".to_string()]).expect("loop override");
         assert_eq!(p.loop_frames, 90);
+    }
+
+    #[test]
+    #[allow(clippy::field_reassign_with_default)] // test pokes fields on defaults
+    fn variations_are_deterministic_and_ranged() {
+        // No --vary: single base clone, unchanged.
+        let base = Params::default();
+        let cli = Cli::default();
+        let one = build_variations(&base, &cli).unwrap();
+        assert_eq!(one.len(), 1);
+        assert_eq!(one[0].buoyancy, base.buoyancy);
+        // Wedge: same seed+ranges reproduce the same batch; values
+        // land inside [min,max] (post-clamp ranges are wider here).
+        let mut cli = Cli::default();
+        cli.seed = Some(7);
+        cli.varies = vec![
+            "buoyancy=4,7".to_string(),
+            "smoke_density=0.6,1.4".to_string(),
+        ];
+        cli.variations = 4;
+        let mut base2 = base.clone();
+        base2.seed = 7;
+        let a = build_variations(&base2, &cli).unwrap();
+        let b = build_variations(&base2, &cli).unwrap();
+        assert_eq!(a.len(), 4);
+        for (x, y) in a.iter().zip(&b) {
+            assert_eq!(x.buoyancy, y.buoyancy);
+            assert_eq!(x.smoke_density, y.smoke_density);
+        }
+        for v in &a {
+            assert!((4.0..=7.0).contains(&v.buoyancy), "buoyancy {}", v.buoyancy);
+            assert!(
+                (0.6..=1.4).contains(&v.smoke_density),
+                "smoke_density {}",
+                v.smoke_density
+            );
+        }
+        // Distinct variations actually differ somewhere.
+        assert!(a.windows(2).any(|w| w[0].buoyancy != w[1].buoyancy));
+        // A different base seed gives a different batch.
+        let mut base3 = base.clone();
+        base3.seed = 8;
+        let c = build_variations(&base3, &cli).unwrap();
+        assert!(a.iter().zip(&c).any(|(x, y)| x.buoyancy != y.buoyancy));
+        // Validation: unknown field, inverted range, malformed spec.
+        let mut bad = cli.clone();
+        bad.varies = vec!["wind=0,1".to_string()];
+        assert!(build_variations(&base2, &bad).is_err());
+        bad.varies = vec!["buoyancy=7,4".to_string()];
+        assert!(build_variations(&base2, &bad).is_err());
+        bad.varies = vec!["buoyancy".to_string()];
+        assert!(build_variations(&base2, &bad).is_err());
+    }
+
+    #[test]
+    fn variation_path_expansion_rules() {
+        use std::path::Path;
+        // Token replacement (dir and mid-path).
+        assert_eq!(
+            variation_path(Path::new("wedge/$(variation)"), 2, true),
+            Path::new("wedge/var02")
+        );
+        assert_eq!(
+            variation_path(Path::new("wedge/$(variation)/seq"), 0, true),
+            Path::new("wedge/var00/seq")
+        );
+        // No token + multi: dirs gain varNN, files gain _varNN stem.
+        assert_eq!(
+            variation_path(Path::new("exports/seq"), 1, true),
+            Path::new("exports/seq/var01")
+        );
+        assert_eq!(
+            variation_path(Path::new("exports/shot.png"), 3, true),
+            Path::new("exports/shot_var03.png")
+        );
+        // Single: untouched even with a token? Token still expands
+        // (index 0) — documented behavior for explicit tokens.
+        assert_eq!(
+            variation_path(Path::new("exports/seq"), 0, false),
+            Path::new("exports/seq")
+        );
     }
 
     #[test]

@@ -814,6 +814,11 @@ impl Engine {
         self.cur_press = 0;
         self.sim_time = 0.0;
         self.sim_frame = 0;
+        // Restart the render-jitter phase too (issue #13): frame_index
+        // seeds the raymarch jitter hash, so without this a sim reset
+        // (variation batch, loop restart) renders a different jitter
+        // realization than a fresh run of the same state.
+        self.frame_index = 0;
     }
 
     /// Regenerate the turbulence/detail noise for a new seed. Does not
