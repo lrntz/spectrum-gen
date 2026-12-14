@@ -48,7 +48,7 @@ either applies the preset per §4). Right: **Save preset**, **Export** split-but
 (menu: PNG snapshot / PNG sequence …), **?** button opening a shortcuts dialog (§4.3).
 No transport controls here — they live in the left panel.
 
-### 1.2 Left panel (`SidePanel::left`, default 220 px, resizable 180–300 px)
+### 1.2 Left panel (`Panel::left`, default 272 px, resizable 220–380 px)
 
 - **Presets library**: vertical list of built-in preset buttons (28 px rows), selected row
   = accent left-bar + lighter background + `>` marker. `[Load...]` opens JSON load (§4.4);
@@ -74,7 +74,7 @@ blitted `TextureId`; overlays are egui widgets laid over the same rect.
 - Camera: orbit around target (default `(0,-0.3,0)`), distance 1–12 m (default 5.5 m),
   wheel zoom, Shift+drag pan, F = frame domain/emitters. Touch/pinch: out of scope v1.
 
-### 1.4 Right inspector (`SidePanel::right`, default 320 px, resizable 260–420 px)
+### 1.4 Right inspector (`Panel::right`, default 264 px, resizable 232–352 px)
 
 Sections are `CollapsingHeader`s (§2), state persisted only for the session. Order:
 Simulation, Fire, Smoke, Render, Emitters, Export. Simulation + Fire expanded by default.

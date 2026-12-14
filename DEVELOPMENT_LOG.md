@@ -5,6 +5,46 @@ Newest first. Each entry: what changed, why, and how it was verified.
 
 ---
 
+## 2026-12-14 — v0.11.1 (on main, release pending owner review): compact inspector
+
+Owner report: the properties (right inspector) panel was too wide
+and crowded the viewport. After fetching v0.11.0 (49 commits),
+the inspector is shrunk and its tightest rows stop relying on
+panel width.
+
+- **Geometry**: right inspector `default/min/max` 302/250/420 →
+  264/232/352, inner margin symmetric(12,10) → (8,10). Lowering
+  `max_size` also clamps an already-dragged-wide panel (egui
+  stores the dragged size in session memory, which would mask a
+  `default_size`-only change). Viewport gains 706 → 744 px at
+  1280 logical window width and 306 → 344 px at the 880 minimum.
+- **Slider rail**: `style.spacing.slider_width` set to 64 (egui
+  default 100, previously unset) in `apply_style`, so standard
+  slider rows keep label + rail + value + K button on-panel at
+  the narrower default.
+- **Rows that already overflowed at 302 px** (the root cause
+  behind the `1821e2a` gizmo overlap): Animation field row,
+  track header, track key rows and emitter path-key rows now use
+  `horizontal_wrapped` instead of clipping inside the scroll
+  area. Backplate path field 170 → 140 px desired width.
+- **Docs**: `docs/UI_SPEC.md` §1.2/§1.4 corrected to the actual
+  panel sizes (left 272/220/380, right 264/232/352) and
+  `Panel::left/right` naming.
+- **Verified**: `cargo fmt --check` and clippy `-D warnings`
+  clean; `cargo test` 100/101 — the one failure
+  (`shipped_preset_index_matches_builtins_and_files_exist`,
+  CRLF working-tree file vs LF generator output) also fails on
+  the clean v0.11.0 tree and is unrelated. Headless Campfire
+  snapshot OK (RTX 3080). GUI screenshot @1920×1080: view gizmo
+  clear of the inspector, K buttons visible on "Pressure
+  iterations"/"Flame threshold", no viewport paint over panel
+  text (pixel scan: panel edge x=1568, label pixels intact from
+  x=1596; the nick beside "Flame" is egui's indent guide).
+- **Package**: `builds/spectrum-v0.11.1-windows-x64.zip` staged
+  for owner test. No tag / GitHub release until reviewed.
+  Version bumped 0.11.0 → 0.11.1 (pending, following the
+  v0.10.0 precedent).
+
 ## 2026-12-14 — v0.11.0 follow-up (included in v0.11.0): every numeric property keyframeable
 
 Owner follow-up on #12: keyframing was reachable from the Animation

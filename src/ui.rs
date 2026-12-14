@@ -244,6 +244,9 @@ pub fn apply_style(ctx: &egui::Context) {
     style.spacing.item_spacing = Vec2::new(8.0, 6.0);
     style.spacing.button_padding = Vec2::new(10.0, 5.0);
     style.spacing.menu_width = 240.0;
+    // Compact slider rail (egui default 100) so the inspector can be
+    // narrower without squeezing the value readout or the K button.
+    style.spacing.slider_width = 64.0;
     style
         .text_styles
         .insert(egui::TextStyle::Heading, egui::FontId::proportional(20.0));
@@ -1915,13 +1918,13 @@ pub fn draw(
     // ---------- right inspector ----------
     egui::Panel::right("inspector")
         .resizable(true)
-        .default_size(302.0)
-        .min_size(250.0)
-        .max_size(420.0)
+        .default_size(264.0)
+        .min_size(232.0)
+        .max_size(352.0)
         .frame(
             egui::Frame::new()
                 .fill(PANEL_BG)
-                .inner_margin(egui::Margin::symmetric(12, 10)),
+                .inner_margin(egui::Margin::symmetric(8, 10)),
         )
         .show(ui, |ui| {
             state.inspector_rect = ui.max_rect();
@@ -2229,7 +2232,7 @@ pub fn draw(
                                 .cloned()
                                 .unwrap_or_else(|| "flame_intensity".to_string());
                         }
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             ui.label(
                                 RichText::new("Field")
                                     .color(TEXT_MAIN)
@@ -2276,7 +2279,7 @@ pub fn draw(
                             let base = state.params.field_value(&field);
                             let mut changed = false;
                             ui.group(|ui| {
-                                ui.horizontal(|ui| {
+                                ui.horizontal_wrapped(|ui| {
                                     ui.label(
                                         RichText::new(&field)
                                             .strong()
@@ -2307,7 +2310,7 @@ pub fn draw(
                                 let track = &mut state.params.tracks[ti];
                                 let mut remove_key: Option<usize> = None;
                                 for ki in 0..track.keys.len() {
-                                    ui.horizontal(|ui| {
+                                    ui.horizontal_wrapped(|ui| {
                                         ui.label(
                                             RichText::new("Frame")
                                                 .color(TEXT_MUTED)
@@ -2653,7 +2656,7 @@ pub fn draw(
                                 );
                                 ui.add(
                                     egui::TextEdit::singleline(&mut state.backplate_path)
-                                        .desired_width(170.0)
+                                        .desired_width(140.0)
                                         .hint_text("backplate.png"),
                                 );
                             });
@@ -2829,7 +2832,7 @@ pub fn draw(
                                         );
                                         let mut remove_key: Option<usize> = None;
                                         for (ki, k) in e.path.iter_mut().enumerate() {
-                                            ui.horizontal(|ui| {
+                                            ui.horizontal_wrapped(|ui| {
                                                 ui.label(
                                                     RichText::new("F")
                                                         .color(TEXT_MUTED)
