@@ -6,9 +6,9 @@
 //! export) are returned in `UiActions`.
 
 use crate::params::{
-    ColliderKind, DOMAIN_MAX, DOMAIN_MIN, EmitterShape, ForceKind, KeyInterp, LoopMode,
-    MAX_COLLIDERS, MAX_EMITTERS, MAX_FORCES, MAX_POINT_LIGHTS, Params, PathKey, Preset,
-    category_label, filter_preset_indices, user_exports_dir,
+    ColliderKind, DOMAIN_MAX, DOMAIN_MIN, DomainFace, EmitterShape, ForceKind, KeyInterp, LoopMode,
+    MAX_COLLIDERS, MAX_EMITTERS, MAX_EXPLOSIONS, MAX_FORCES, MAX_POINT_LIGHTS, Params, PathKey,
+    Preset, category_label, filter_preset_indices, user_exports_dir,
 };
 use egui::{Align, Color32, CornerRadius, Layout, RichText, ScrollArea, Slider, Vec2};
 
@@ -716,6 +716,9 @@ fn out_force() -> Color32 {
 fn out_collider() -> Color32 {
     Color32::from_rgba_unmultiplied(240, 120, 215, 230)
 }
+fn out_explosion() -> Color32 {
+    Color32::from_rgba_unmultiplied(255, 210, 80, 230)
+}
 
 fn vadd(a: V3, b: V3) -> V3 {
     [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
@@ -1196,6 +1199,25 @@ fn build_object_outlines(params: &Params, frame: u32) -> (Vec<OutlineSeg>, Vec<O
             pos: c,
             text: format!("L{}", i + 1),
             color,
+        });
+    }
+
+    // ---- explosions (issue #35): shock-front sphere while active ----
+    for (i, x) in params.explosions.iter().enumerate() {
+        if !x.enabled || !vfinite(x.position) {
+            continue;
+        }
+        let Some((_, _, front)) = params.explosion_shock(i, frame) else {
+            continue;
+        };
+        if !sane_radius(front) {
+            continue;
+        }
+        push_ellipsoid_wire(&mut segs, x.position, [front; 3], out_explosion());
+        labels.push(OutlineLabel {
+            pos: x.position,
+            text: format!("X{}", i + 1),
+            color: out_explosion(),
         });
     }
 
@@ -2119,6 +2141,37 @@ pub fn draw(
                                 "Cubic domain edge (floor at y=0). Resizing resets \
                                  the sim; object positions are absolute world units \
                                  and are not rescaled.",
+                            )
+                            .color(TEXT_MUTED)
+                            .size(11.0),
+                        );
+                        // Per-face boundary modes (issue #10; all-Wall
+                        // is the legacy soft wall and the default).
+                        for (fi, face_label) in ["X-", "X+", "Floor (Y-)", "Ceiling (Y+)", "Z-", "Z+"]
+                            .iter()
+                            .enumerate()
+                        {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(*face_label).color(TEXT_MAIN).size(12.5),
+                                );
+                                egui::ComboBox::from_id_salt(format!("domain_face_{fi}"))
+                                    .selected_text(state.params.domain_faces[fi].label())
+                                    .show_ui(ui, |ui| {
+                                        for m in DomainFace::ALL {
+                                            ui.selectable_value(
+                                                &mut state.params.domain_faces[fi],
+                                                m,
+                                                m.label(),
+                                            );
+                                        }
+                                    });
+                            });
+                        }
+                        ui.label(
+                            RichText::new(
+                                "Open/reflect are v1 approximations: pressure and \
+                                 advection sampling stay wall-like.",
                             )
                             .color(TEXT_MUTED)
                             .size(11.0),
@@ -3223,6 +3276,87 @@ pub fn draw(
                         && i < state.params.point_lights.len()
                     {
                         state.params.point_lights.remove(i);
+                    }
+
+                    // Explosions (issue #35; empty list = no blasts)
+                    let mut remove_explosion_idx: Option<usize> = None;
+                    egui::CollapsingHeader::new(
+                        RichText::new(format!(
+                            "Explosions ({})",
+                            state.params.explosions.len()
+                        ))
+                        .strong()
+                        .color(TEXT_MAIN),
+                    )
+                    .default_open(true)
+                    .show(ui, |ui| {
+                        for (i, x) in state.params.explosions.iter_mut().enumerate() {
+                            ui.group(|ui| {
+                                ui.horizontal(|ui| {
+                                    ui.checkbox(
+                                        &mut x.enabled,
+                                        RichText::new(format!("Explosion {}", i + 1))
+                                            .strong()
+                                            .color(TEXT_MAIN)
+                                            .size(12.5),
+                                    );
+                                    ui.with_layout(
+                                        Layout::right_to_left(Align::Center),
+                                        |ui| {
+                                            if ui.small_button("Remove").clicked() {
+                                                remove_explosion_idx = Some(i);
+                                            }
+                                        },
+                                    );
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new("Ignition frame")
+                                            .color(TEXT_MAIN)
+                                            .size(12.5),
+                                    );
+                                    ui.add(
+                                        egui::DragValue::new(&mut x.ignition_frame)
+                                            .range(0..=99999)
+                                            .speed(1.0),
+                                    );
+                                });
+                                slider_f32(ui, "Position X", &mut x.position[0], (0.0, domain), "");
+                                slider_f32(ui, "Position Y", &mut x.position[1], (0.0, domain), "");
+                                slider_f32(ui, "Position Z", &mut x.position[2], (0.0, domain), "");
+                                slider_f32(ui, "Radius", &mut x.radius, (0.05, 4.0), "");
+                                slider_f32(ui, "Strength", &mut x.strength, (0.0, 150.0), "");
+                                slider_f32(ui, "Shock speed", &mut x.shock_speed, (0.0, 20.0), "");
+                                slider_f32(ui, "Duration", &mut x.duration, (0.05, 5.0), " s");
+                                slider_f32(ui, "Fuel", &mut x.fuel, (0.0, 12.0), "");
+                                slider_f32(ui, "Smoke", &mut x.smoke, (0.0, 12.0), "");
+                                slider_f32(ui, "Temperature", &mut x.temp, (0.0, 2.0), "");
+                            });
+                        }
+                        ui.label(
+                            RichText::new(
+                                "One-shot blast at the ignition frame: radial shock \
+                                 plus fuel/smoke/heat deposition inside the expanding \
+                                 front. With seamless looping, ignitions inside one \
+                                 loop replay every cycle.",
+                            )
+                            .color(TEXT_MUTED)
+                            .size(11.0),
+                        );
+                        if ui.button("Add explosion").clicked()
+                            && state.params.explosions.len() < MAX_EXPLOSIONS
+                        {
+                            state.params.explosions.push(crate::params::Explosion {
+                                position: [domain * 0.5, domain * 0.125, domain * 0.5],
+                                ignition_frame: cur_frame_for_keys,
+                                ..Default::default()
+                            });
+                        }
+                    });
+                    if let Some(i) = remove_explosion_idx
+                        && i < state.params.explosions.len()
+                    {
+                        state.params.explosions.remove(i);
                     }
 
                 });
