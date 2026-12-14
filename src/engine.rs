@@ -8,10 +8,7 @@
 //!   pressure  x = pressure (Jacobi warm-start persists across steps)
 
 use crate::camera::CameraRig;
-use crate::params::{
-    DomainFace, LoopMode, MAX_COLLIDERS, MAX_EMITTERS, MAX_EXPLOSIONS, MAX_FORCES,
-    MAX_POINT_LIGHTS, Params,
-};
+use crate::params::{LoopMode, MAX_COLLIDERS, MAX_EMITTERS, MAX_FORCES, MAX_POINT_LIGHTS, Params};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::mpsc;
@@ -41,12 +38,6 @@ struct SimUniform {
     /// subtract_flame, spare, spare] — trailing append after
     /// `colliders` so existing offsets stay put.
     collider_flags: [[f32; 4]; MAX_COLLIDERS],
-    /// Explosions (issue #35), 3 rows each — trailing append after
-    /// `collider_flags` so existing offsets stay put.
-    explosions: [[f32; 4]; MAX_EXPLOSIONS * 3],
-    /// Per-face domain boundary mode codes (issue #10): rows
-    /// [x-, x+, y-, y+] and [z-, z+, 0, 0] — trailing append.
-    domain_bc: [[f32; 4]; 2],
 }
 
 /// Seamless-loop crossfade uniform (issue #11), mirrors blend.wgsl.
@@ -191,58 +182,6 @@ fn pack_collider_flags(params: &Params) -> [[f32; 4]; MAX_COLLIDERS] {
     rows
 }
 
-/// Packed explosion rows (issue #35), 3 per explosion:
-/// `[pos.xyz, radius]`, `[strength, enabled, age_s, envelope]`,
-/// `[fuel, smoke, temp, front_radius]`. Idle explosions (disabled,
-/// not yet ignited, or past ~3x duration) pack all-zero rows; the
-/// shader additionally gates on the enabled slot.
-fn pack_explosions(params: &Params, sim_frame: u32) -> [[f32; 4]; MAX_EXPLOSIONS * 3] {
-    let mut rows = [[0.0f32; 4]; MAX_EXPLOSIONS * 3];
-    for (i, x) in params.explosions.iter().take(MAX_EXPLOSIONS).enumerate() {
-        let Some((age, env, front)) = params.explosion_shock(i, sim_frame) else {
-            continue;
-        };
-        let b = i * 3;
-        rows[b] = [x.position[0], x.position[1], x.position[2], x.radius];
-        rows[b + 1] = [x.strength, 1.0, age, env];
-        rows[b + 2] = [x.fuel, x.smoke, x.temp, front];
-    }
-    rows
-}
-
-/// True when any explosion within the cap is currently active
-/// (ignited, inside its envelope, and doing something) — gates
-/// both explosion dispatches so the default command stream is
-/// unchanged.
-fn any_active_explosion(params: &Params, sim_frame: u32) -> bool {
-    params
-        .explosions
-        .iter()
-        .enumerate()
-        .take(MAX_EXPLOSIONS)
-        .any(|(i, x)| {
-            x.enabled
-                && (x.strength > 0.0 || x.fuel > 0.0 || x.smoke > 0.0 || x.temp > 0.0)
-                && params.explosion_shock(i, sim_frame).is_some()
-        })
-}
-
-/// Packed per-face boundary codes (issue #10): rows
-/// `[x-, x+, y-, y+]` and `[z-, z+, 0, 0]`.
-fn pack_domain_bc(params: &Params) -> [[f32; 4]; 2] {
-    let f = &params.domain_faces;
-    [
-        [f[0].code(), f[1].code(), f[2].code(), f[3].code()],
-        [f[4].code(), f[5].code(), 0.0, 0.0],
-    ]
-}
-
-/// True when any face is non-Wall — gates the boundary dispatch
-/// so stock presets keep the exact legacy command stream.
-fn any_nonwall_boundary(params: &Params) -> bool {
-    params.domain_faces.iter().any(|f| *f != DomainFace::Wall)
-}
-
 /// True when any enabled collider within the cap subtracts smoke or
 /// flame (issue #33) — gates the collider_subtract dispatch so the
 /// default command stream is unchanged.
@@ -319,8 +258,6 @@ fn sim_shader(pass: &str) -> String {
             "collider_vel" => include_str!("shaders/collider_vel.wgsl"),
             "collider_scal" => include_str!("shaders/collider_scal.wgsl"),
             "collider_subtract" => include_str!("shaders/collider_subtract.wgsl"),
-            "explosion" => include_str!("shaders/explosion.wgsl"),
-            "boundary" => include_str!("shaders/boundary.wgsl"),
             "advect" => include_str!("shaders/advect.wgsl"),
             "sources" => include_str!("shaders/sources.wgsl"),
             "clear" => include_str!("shaders/clear.wgsl"),
@@ -344,9 +281,6 @@ pub struct Engine {
     pipe_collider_vel: wgpu::ComputePipeline,
     pipe_collider_scal: wgpu::ComputePipeline,
     pipe_collider_subtract: wgpu::ComputePipeline,
-    pipe_explosion_vel: wgpu::ComputePipeline,
-    pipe_explosion_scal: wgpu::ComputePipeline,
-    pipe_boundary: wgpu::ComputePipeline,
     pipe_advect_vel: wgpu::ComputePipeline,
     pipe_advect_scal: wgpu::ComputePipeline,
     pipe_sources: wgpu::ComputePipeline,
@@ -478,9 +412,6 @@ impl Engine {
         let pipe_collider_vel = make_compute("collider vel", "collider_vel", "main");
         let pipe_collider_scal = make_compute("collider scal", "collider_scal", "main");
         let pipe_collider_subtract = make_compute("collider subtract", "collider_subtract", "main");
-        let pipe_explosion_vel = make_compute("explosion vel", "explosion", "explosionVel");
-        let pipe_explosion_scal = make_compute("explosion scal", "explosion", "explosionScal");
-        let pipe_boundary = make_compute("boundary", "boundary", "boundaryPass");
         let pipe_advect_vel = make_compute("advect vel", "advect", "advectVel");
         let pipe_advect_scal = make_compute("advect scalars", "advect", "advectScalars");
         let pipe_sources = make_compute("sources", "sources", "main");
@@ -621,9 +552,6 @@ impl Engine {
             pipe_collider_vel,
             pipe_collider_scal,
             pipe_collider_subtract,
-            pipe_explosion_vel,
-            pipe_explosion_scal,
-            pipe_boundary,
             pipe_advect_vel,
             pipe_advect_scal,
             pipe_sources,
@@ -1360,8 +1288,6 @@ impl Engine {
             forces,
             colliders,
             collider_flags: pack_collider_flags(params),
-            explosions: pack_explosions(params, self.sim_frame as u32),
-            domain_bc: pack_domain_bc(params),
         }
     }
 
@@ -1410,25 +1336,6 @@ impl Engine {
                 pass.dispatch_workgroups(gx, gy, gz);
             }
             self.cur_vel = 1 - self.cur_vel;
-
-            // 1a) per-face domain boundaries (issue #10): own pass
-            // right after forces, counteracting/flipping the legacy
-            // soft-wall damping per face. Not dispatched when every
-            // face is Wall, so stock behaviour is bit-identical.
-            if any_nonwall_boundary(params) {
-                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("boundary"),
-                    timestamp_writes: None,
-                });
-                pass.set_pipeline(&self.pipe_boundary);
-                pass.set_bind_group(
-                    0,
-                    self.bg(self.cur_vel, self.cur_scal, self.cur_press, false),
-                    &[],
-                );
-                pass.dispatch_workgroups(gx, gy, gz);
-                self.cur_vel = 1 - self.cur_vel;
-            }
 
             // 1b) collider velocity enforcement (issue #10; own pass
             // so stock shaders stay bit-identical — identity copy
@@ -1510,26 +1417,6 @@ impl Engine {
                 pass.dispatch_workgroups(gx, gy, gz);
             }
             self.cur_vel = 1 - self.cur_vel;
-
-            // 4c) explosion velocity impulse (issue #35): radial
-            // blast post-projection, alongside object_forces — a
-            // pre-projection radial field would be cancelled by
-            // the pressure solve. Gated dispatch; identity when
-            // no explosion is active.
-            if any_active_explosion(params, self.sim_frame as u32) {
-                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("explosion vel"),
-                    timestamp_writes: None,
-                });
-                pass.set_pipeline(&self.pipe_explosion_vel);
-                pass.set_bind_group(
-                    0,
-                    self.bg(self.cur_vel, self.cur_scal, self.cur_press, false),
-                    &[],
-                );
-                pass.dispatch_workgroups(gx, gy, gz);
-                self.cur_vel = 1 - self.cur_vel;
-            }
 
             // 5) advect velocity by itself
             {
@@ -1623,25 +1510,6 @@ impl Engine {
             }
             self.cur_vel = 1 - self.cur_vel;
             self.cur_scal = 1 - self.cur_scal;
-
-            // 7a) explosion scalar deposition (issue #35): after
-            // sources so the blast core lands in the same substep;
-            // before the subtractive-collider pass so absorbers can
-            // still scrub blast products on contact. Gated dispatch.
-            if any_active_explosion(params, self.sim_frame as u32) {
-                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("explosion scal"),
-                    timestamp_writes: None,
-                });
-                pass.set_pipeline(&self.pipe_explosion_scal);
-                pass.set_bind_group(
-                    0,
-                    self.bg(self.cur_vel, self.cur_scal, self.cur_press, false),
-                    &[],
-                );
-                pass.dispatch_workgroups(gx, gy, gz);
-                self.cur_scal = 1 - self.cur_scal;
-            }
 
             // 7b) subtractive colliders (issue #33): after sources so
             // fresh injection reaching a flagged collider's contact
@@ -2968,49 +2836,14 @@ mod tests {
 
     /// The WGSL `SimU` struct must mirror this layout; `forces` was
     /// appended trailing (issue #9) so v0.5.0 offsets stay put,
-    /// `collider_flags` likewise trailing (issue #33), then
-    /// `explosions`/`domain_bc` trailing (issues #35/#10).
+    /// `collider_flags` likewise trailing (issue #33).
     #[test]
     fn sim_uniform_layout_matches_wgsl() {
-        assert_eq!(std::mem::size_of::<super::SimUniform>(), 1120);
+        assert_eq!(std::mem::size_of::<super::SimUniform>(), 992);
         assert_eq!(std::mem::offset_of!(super::SimUniform, emitters), 96);
         assert_eq!(std::mem::offset_of!(super::SimUniform, forces), 352);
         assert_eq!(std::mem::offset_of!(super::SimUniform, colliders), 736);
         assert_eq!(std::mem::offset_of!(super::SimUniform, collider_flags), 928);
-        assert_eq!(std::mem::offset_of!(super::SimUniform, explosions), 992);
-        assert_eq!(std::mem::offset_of!(super::SimUniform, domain_bc), 1088);
-    }
-
-    #[test]
-    fn pack_explosions_and_gates() {
-        use crate::params::{DomainFace, Explosion};
-        let mut p = crate::params::Params::default();
-        assert!(!super::any_active_explosion(&p, 100));
-        assert!(!super::any_nonwall_boundary(&p));
-        assert_eq!(super::pack_domain_bc(&p), [[0.0; 4]; 2]);
-
-        let x = Explosion {
-            ignition_frame: 100,
-            duration: 1.0,
-            ..Default::default()
-        };
-        p.explosions = vec![x];
-        // Before ignition: idle rows + gate off.
-        let rows = super::pack_explosions(&p, 50);
-        assert_eq!(rows[0], [0.0; 4]);
-        assert!(!super::any_active_explosion(&p, 50));
-        // At ignition + 1 s (fps 60): envelope peaks at u=1.
-        let rows = super::pack_explosions(&p, 160);
-        assert_eq!(rows[1][1], 1.0);
-        assert!((rows[1][3] - 1.0).abs() < 1e-6, "env peak: {:?}", rows[1]);
-        assert!(rows[2][3] > rows[0][3], "front grew: {rows:?}");
-        assert!(super::any_active_explosion(&p, 160));
-        // Past ~3x duration: idle again.
-        assert!(!super::any_active_explosion(&p, 100 + 60 * 4));
-
-        p.domain_faces[2] = DomainFace::Reflect;
-        assert!(super::any_nonwall_boundary(&p));
-        assert_eq!(super::pack_domain_bc(&p)[0], [0.0, 0.0, 2.0, 0.0]);
     }
 
     #[test]

@@ -5,57 +5,6 @@ Newest first. Each entry: what changed, why, and how it was verified.
 
 ---
 
-## 2026-12-14 — v0.11.3 (pending owner review): explosions (#35) + per-face domain boundaries (#10 remainder)
-
-Batch from open GitHub issues. The remaining issues (#18 mesh
-import, #14 node graph, #23 caching, #24 sparse, #25
-multi-component, #22 particles, #20 VDB import) are each
-multi-week-scale and were not attempted here.
-
-- **Explosions (#35, IMPORTANT)**: `Vec<Explosion>` in Params
-  (max 2, serde-defaulted empty + omitted from JSON when
-  empty, so shipped presets are byte-unchanged). Each blast has
-  position, ignition frame, core radius, strength, shock speed,
-  envelope duration and fuel/smoke/temp doses. Host packing
-  computes age/envelope/front-radius per substep
-  (`Params::explosion_shock`, seamless-loop modulo aware); a
-  new gated `explosion.wgsl` applies the radial impulse
-  post-projection (pre-projection would be projected away —
-  the #9 lesson) and deposits scalars after sources, before
-  subtractive colliders. Empty list ⇒ no dispatch, stock
-  command stream unchanged. GUI: Explosions section (cards
-  like Forces, ignition-frame drag value) + expanding
-  shock-sphere outline `X{n}` while active. Two new presets:
-  **Explosion** (ground emitter + timed blast) and **Fireball**
-  (no emitter; blast dose ignites via burn coupling), with
-  generated JSON files, thumbnails and index entries.
-  Impulse scale tuned against headless snapshots (the first
-  cut saturated the whole domain; final tuning verified:
-  early fireball dome, late mushroom smoke over the emitter
-  flame).
-- **Domain boundaries (#10 remainder)**: `domain_faces:
-  [DomainFace; 6]` ([x-, x+, y-, y+, z-, z-], Wall/Open/
-  Reflect, default all-Wall and omitted from JSON when so).
-  A gated `boundary.wgsl` pass right after forces counteracts
-  the legacy damping (Open) or blends to the negated undamped
-  normal velocity (Reflect) per face; not dispatched when all
-  faces are Wall. Documented v1 limits: pressure neighbour
-  clamp and advect backtrace sampling stay wall-like for all
-  modes. GUI: six face combos in the Simulation section.
-  Verified with a temp Campfire derivative (reflect floor +
-  open ceiling): field stats and snapshot hash differ from
-  stock, plume stays sane.
-- **Byte-identical defaults**: all 8 shipped preset snapshots
-  (640×360, warmup 300) hash-identical before/after; uniform
-  growth is trailing-only (992→1120 B) and unread by stock
-  passes when gated off.
-- **Verified**: `cargo test` 103/103 (new: explosion/domain
-  serde omission + round-trip, shock envelope/loop modulo,
-  pack/gate tests, updated preset counts); fmt/clippy clean;
-  headless Explosion/Fireball/boundary snapshots inspected.
-  Package staged in `builds/` for owner test; no tag/release
-  yet. Version bumped 0.11.2 → 0.11.3 (pending).
-
 ## 2026-12-14 — v0.11.2 (shipped 2026-12-14): properties panel reverted to pre-expansion keyframing
 
 Owner report: the properties panel was still broken after the

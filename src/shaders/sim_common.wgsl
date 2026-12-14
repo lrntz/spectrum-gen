@@ -40,14 +40,6 @@ struct SimU {
     // Per-collider subtractive flags (issue #33), trailing append:
     // [subtract_smoke, subtract_flame, spare, spare] per collider.
     collider_flags: array<vec4<f32>, 4>,
-    // 2 explosions x 3 vec4 rows (issue #35), trailing append:
-    //   [pos.xyz, radius] [strength, enabled, age_s, envelope]
-    //   [fuel, smoke, temp, front_radius]
-    // Age/envelope/front are computed host-side per substep.
-    explosions: array<vec4<f32>, 6>,
-    // Per-face domain boundary modes (issue #10), trailing append:
-    //   [x-, x+, y-, y+] [z-, z+, 0, 0]; codes 0=wall, 1=open, 2=reflect.
-    domain_bc: array<vec4<f32>, 2>,
 }
 
 @group(0) @binding(0) var<uniform> u: SimU;

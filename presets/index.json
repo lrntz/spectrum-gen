@@ -104,30 +104,6 @@
         "colliding"
       ],
       "thumb": "thumbs/Twin_Jets.png"
-    },
-    {
-      "category": "Fire",
-      "file": "Explosion.json",
-      "name": "Explosion",
-      "tags": [
-        "explosion",
-        "blast",
-        "shockwave",
-        "demo"
-      ],
-      "thumb": "thumbs/Explosion.png"
-    },
-    {
-      "category": "Fire",
-      "file": "Fireball.json",
-      "name": "Fireball",
-      "tags": [
-        "fireball",
-        "explosion",
-        "blast",
-        "demo"
-      ],
-      "thumb": "thumbs/Fireball.png"
     }
   ],
   "version": 1

@@ -23,8 +23,6 @@ pub const MAX_FORCES: usize = 8;
 pub const MAX_COLLIDERS: usize = 4;
 /// Maximum point lights the render shaders accept (issue #15 phase 2).
 pub const MAX_POINT_LIGHTS: usize = 4;
-/// Maximum explosions the GPU shaders accept (issue #35).
-pub const MAX_EXPLOSIONS: usize = 2;
 /// Maximum path keys per emitter (issue #8).
 pub const MAX_PATH_KEYS: usize = 64;
 /// Maximum keyframe tracks per preset (issue #12).
@@ -61,54 +59,6 @@ impl LoopMode {
             _ => None,
         }
     }
-}
-
-/// Per-face domain boundary mode (issue #10 remainder). `Wall` is
-/// the legacy soft damping in `forces.wgsl` and the default for
-/// every face, so shipped presets render unchanged. `Open`
-/// counteracts that damping at the face (flow exits instead of
-/// piling up); `Reflect` flips the normal velocity component
-/// near the face. Pressure/advection sampling stays wall-like
-/// for all modes in v1 (documented limitation).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum DomainFace {
-    /// Legacy soft wall (default, byte-identical stock behaviour).
-    #[default]
-    Wall,
-    /// No damping at this face: flow exits the domain here.
-    Open,
-    /// Mirror the normal velocity component at this face.
-    Reflect,
-}
-
-impl DomainFace {
-    pub const ALL: [DomainFace; 3] = [DomainFace::Wall, DomainFace::Open, DomainFace::Reflect];
-
-    /// Numeric code packed into the sim uniform (boundary.wgsl).
-    pub fn code(self) -> f32 {
-        match self {
-            DomainFace::Wall => 0.0,
-            DomainFace::Open => 1.0,
-            DomainFace::Reflect => 2.0,
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            DomainFace::Wall => "Wall",
-            DomainFace::Open => "Open",
-            DomainFace::Reflect => "Reflect",
-        }
-    }
-}
-
-fn default_domain_faces() -> [DomainFace; 6] {
-    [DomainFace::Wall; 6]
-}
-
-fn domain_faces_are_wall(faces: &[DomainFace; 6]) -> bool {
-    faces.iter().all(|f| *f == DomainFace::Wall)
 }
 
 /// One key in an emitter animation path (issue #8): the emitter centre
@@ -327,89 +277,6 @@ impl PointLight {
             color,
             intensity,
             range,
-        }
-    }
-}
-
-fn default_explosion_radius() -> f32 {
-    1.2
-}
-fn default_explosion_strength() -> f32 {
-    40.0
-}
-fn default_explosion_shock_speed() -> f32 {
-    6.0
-}
-fn default_explosion_duration() -> f32 {
-    0.6
-}
-fn default_explosion_fuel() -> f32 {
-    3.0
-}
-fn default_explosion_smoke() -> f32 {
-    2.0
-}
-fn default_explosion_temp() -> f32 {
-    1.6
-}
-
-/// A one-shot blast (issue #35): at `ignition_frame` the explosion
-/// deposits fuel/smoke/heat inside an expanding shock front and
-/// kicks the velocity radially outward, envelope
-/// `(age/duration) * exp(1 - age/duration)` (peak 1.0 at
-/// `age == duration`, zero before ignition, negligible past
-/// ~3x duration). Applied post-projection in `explosion.wgsl`
-/// (a pre-projection radial field would be cancelled by the
-/// pressure solve, same lesson as force objects). All fields
-/// carry serde defaults so partial JSON loads.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct Explosion {
-    #[serde(default = "default_true")]
-    pub enabled: bool,
-    /// World position of the blast centre.
-    pub position: [f32; 3],
-    /// Timeline frame (deterministic sim clock, not wall time) at
-    /// which the blast ignites. 0 = first stepped frame.
-    #[serde(default)]
-    pub ignition_frame: u32,
-    /// Core (deposition) radius in world units; the shock front
-    /// expands from here at `shock_speed`.
-    #[serde(default = "default_explosion_radius")]
-    pub radius: f32,
-    /// Peak radial acceleration in world units/s^2 (scaled by the
-    /// envelope and shell profile in the shader).
-    #[serde(default = "default_explosion_strength")]
-    pub strength: f32,
-    /// Shock-front growth speed in world units/s.
-    #[serde(default = "default_explosion_shock_speed")]
-    pub shock_speed: f32,
-    /// Envelope length in seconds (peak at age == duration).
-    #[serde(default = "default_explosion_duration")]
-    pub duration: f32,
-    /// Fuel deposition rate at envelope peak (sources scale).
-    #[serde(default = "default_explosion_fuel")]
-    pub fuel: f32,
-    /// Smoke deposition rate at envelope peak.
-    #[serde(default = "default_explosion_smoke")]
-    pub smoke: f32,
-    /// Temperature deposited (0..2, sources scale).
-    #[serde(default = "default_explosion_temp")]
-    pub temp: f32,
-}
-
-impl Default for Explosion {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            position: [DOMAIN_SIZE * 0.5, 1.2, DOMAIN_SIZE * 0.5],
-            ignition_frame: 0,
-            radius: default_explosion_radius(),
-            strength: default_explosion_strength(),
-            shock_speed: default_explosion_shock_speed(),
-            duration: default_explosion_duration(),
-            fuel: default_explosion_fuel(),
-            smoke: default_explosion_smoke(),
-            temp: default_explosion_temp(),
         }
     }
 }
@@ -754,14 +621,6 @@ pub struct Params {
     /// legacy presets bit-identical.
     #[serde(default = "default_domain_size")]
     pub domain_size: f32,
-    /// Per-face boundary modes in order [x-, x+, y-, y+, z-, z-]
-    /// (issue #10 remainder). All-Wall is the legacy soft-wall
-    /// behaviour and is omitted from serialized preset JSON.
-    #[serde(
-        default = "default_domain_faces",
-        skip_serializing_if = "domain_faces_are_wall"
-    )]
-    pub domain_faces: [DomainFace; 6],
     /// Sim sub-steps per displayed frame.
     pub substeps: u32,
     /// 0..=4 multiplier on the frame timestep.
@@ -895,9 +754,6 @@ pub struct Params {
     // ---- point lights (issue #15 phase 2; empty = sun-only, as before) ----
     #[serde(default)]
     pub point_lights: Vec<PointLight>,
-    // ---- explosions (issue #35; empty + omitted from JSON = stock) ----
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub explosions: Vec<Explosion>,
     // ---- OpenVDB export options (issue #20 phase 1; defaults = legacy) ----
     /// Axis preset baked into the VDB transform: "blender_zup" (default,
     /// Y-up sim rotated to Blender Z-up) or "yup" (identity rotation for
@@ -1094,8 +950,6 @@ impl Default for Params {
             forces: Vec::new(),
             colliders: Vec::new(),
             point_lights: Vec::new(),
-            explosions: Vec::new(),
-            domain_faces: default_domain_faces(),
             vdb_axis: default_vdb_axis(),
             vdb_velocity: false,
             vdb_unit_scale: default_vdb_unit_scale(),
@@ -1272,23 +1126,6 @@ impl Params {
             }
             l.intensity = l.intensity.clamp(0.0, 8.0);
             l.range = l.range.clamp(0.25, 16.0);
-        }
-        self.explosions.truncate(MAX_EXPLOSIONS);
-        for x in &mut self.explosions {
-            for (i, p) in x.position.iter_mut().enumerate() {
-                *p = if i == 1 {
-                    p.clamp(0.0, self.domain_size)
-                } else {
-                    p.clamp(-1.0, self.domain_size + 1.0)
-                };
-            }
-            x.radius = x.radius.clamp(0.05, 4.0);
-            x.strength = x.strength.clamp(0.0, 150.0);
-            x.shock_speed = x.shock_speed.clamp(0.0, 20.0);
-            x.duration = x.duration.clamp(0.05, 5.0);
-            x.fuel = x.fuel.clamp(0.0, 12.0);
-            x.smoke = x.smoke.clamp(0.0, 12.0);
-            x.temp = x.temp.clamp(0.0, 2.0);
         }
         // VDB export options (issue #20): unknown axis strings fall back
         // to the legacy Blender preset; degenerate scales reset to 1.
@@ -1866,44 +1703,6 @@ impl Params {
         }
     }
 
-    /// Shock state of explosion `idx` at timeline `sim_frame`:
-    /// `(age_s, envelope, front_radius)`, or None when idle
-    /// (disabled, before ignition, or past ~3x duration). The
-    /// envelope peaks at 1.0 when age == duration. With seamless
-    /// looping the frame is taken modulo `loop_frames` so a blast
-    /// inside one loop replays every cycle. Shared by engine
-    /// packing and the viewport outline (issue #35).
-    pub fn explosion_shock(&self, idx: usize, sim_frame: u32) -> Option<(f32, f32, f32)> {
-        let ex = self.explosions.get(idx)?;
-        if !ex.enabled {
-            return None;
-        }
-        let cycle = if self.loop_frames > 0 && self.loop_mode == LoopMode::Seamless {
-            sim_frame % self.loop_frames
-        } else {
-            sim_frame
-        };
-        let age_frames = cycle as f32 - ex.ignition_frame as f32;
-        if age_frames < 0.0 {
-            return None;
-        }
-        let fps = if self.fps.is_finite() && self.fps > 0.0 {
-            self.fps
-        } else {
-            60.0
-        };
-        let age = age_frames / fps;
-        let dur = ex.duration.max(0.05);
-        if age > 3.0 * dur {
-            return None;
-        }
-        let u = age / dur;
-        let env = u * (1.0 - u).exp();
-        let front = ex.radius + ex.shock_speed * age;
-        let front_cap = ex.radius + ex.shock_speed * dur * 2.0;
-        Some((age, env, front.min(front_cap)))
-    }
-
     /// Fixed timestep for one deterministic (export/headless/Step)
     /// frame in seconds. Sanitizes a degenerate fps the same way
     /// `clamp()` does (GUI edits bypass `clamp()`); at the default
@@ -2241,61 +2040,6 @@ pub fn builtin_presets() -> Vec<Preset> {
             p.emitters[1].swirl = 2.2;
             p.vorticity = 2.0;
             p.turbulence = 1.4;
-            p
-        },
-    ));
-
-    // Explosion — ground emitter plus a timed blast (issue #35):
-    // the shock front kicks the plume outward while depositing
-    // fresh fuel/smoke/heat inside it.
-    out.push(Preset::new(
-        "Explosion",
-        "Timed blast: shock front plus fireball over a ground emitter.",
-        &["explosion", "blast", "shockwave", "demo"],
-        "Fire",
-        {
-            let mut p = Params::default();
-            p.explosions = vec![Explosion {
-                position: [c, 0.9, c],
-                ignition_frame: 30,
-                radius: 0.7,
-                strength: 45.0,
-                shock_speed: 3.5,
-                duration: 0.35,
-                fuel: 2.2,
-                smoke: 1.1,
-                temp: 1.6,
-                ..Default::default()
-            }];
-            p.smoke_dissipation = 0.25;
-            p
-        },
-    ));
-
-    // Fireball — no emitter: the blast's own fuel/heat dose ignites
-    // and self-sustains through the burn coupling (issue #35).
-    out.push(Preset::new(
-        "Fireball",
-        "Pure blast fireball with no continuous emitter.",
-        &["fireball", "explosion", "blast", "demo"],
-        "Fire",
-        {
-            let mut p = Params::default();
-            p.emitters.clear();
-            p.explosions = vec![Explosion {
-                position: [c, 1.6, c],
-                ignition_frame: 40,
-                radius: 0.6,
-                strength: 30.0,
-                shock_speed: 3.0,
-                duration: 0.5,
-                fuel: 1.6,
-                smoke: 0.7,
-                temp: 1.8,
-                ..Default::default()
-            }];
-            p.turbulence = 3.0;
-            p.vorticity = 1.6;
             p
         },
     ));
@@ -2926,64 +2670,6 @@ mod tests {
     }
 
     #[test]
-    fn old_preset_json_without_explosions_or_domain_faces_loads() {
-        // Legacy JSON (no explosions / domain_faces keys) loads with
-        // stock defaults, and a stock Params re-serializes without
-        // either key so shipped preset files stay byte-identical.
-        let text = Params::default().to_json();
-        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
-        assert!(
-            value.get("explosions").is_none(),
-            "empty explosions omitted"
-        );
-        assert!(
-            value.get("domain_faces").is_none(),
-            "all-wall domain faces omitted"
-        );
-        let back = Params::from_json(&text).expect("legacy JSON");
-        assert!(back.explosions.is_empty());
-        assert!(back.domain_faces.iter().all(|f| *f == DomainFace::Wall));
-
-        // Non-stock values round-trip through JSON.
-        let mut p = Params::default();
-        p.explosions = vec![Explosion {
-            ignition_frame: 42,
-            ..Default::default()
-        }];
-        p.domain_faces[2] = DomainFace::Reflect;
-        let back = Params::from_json(&p.to_json()).expect("roundtrip");
-        assert_eq!(back.explosions.len(), 1);
-        assert_eq!(back.explosions[0].ignition_frame, 42);
-        assert_eq!(back.domain_faces[2], DomainFace::Reflect);
-        assert_eq!(back.domain_faces[0], DomainFace::Wall);
-    }
-
-    #[test]
-    fn explosion_shock_envelope_and_loop_modulo() {
-        let mut p = Params::default();
-        p.explosions = vec![Explosion {
-            ignition_frame: 60,
-            duration: 1.0,
-            ..Default::default()
-        }];
-        assert!(p.explosion_shock(0, 59).is_none(), "before ignition");
-        let (age, env, front) = p.explosion_shock(0, 60).expect("at ignition");
-        assert_eq!(age, 0.0);
-        assert_eq!(env, 0.0);
-        assert!(front >= 1.2);
-        let (_, env, _) = p.explosion_shock(0, 120).expect("peak at age == duration");
-        assert!((env - 1.0).abs() < 1e-6, "env peak {env}");
-        assert!(
-            p.explosion_shock(0, 60 + 60 * 4).is_none(),
-            "past 3x duration"
-        );
-        // Seamless looping replays blasts inside one loop cycle.
-        p.loop_frames = 240;
-        p.loop_mode = LoopMode::Seamless;
-        assert!(p.explosion_shock(0, 240 + 120).is_some());
-    }
-
-    #[test]
     fn old_preset_json_without_point_lights_loads() {
         let text = Params::default().to_json();
         let mut value: serde_json::Value = serde_json::from_str(&text).unwrap();
@@ -3050,14 +2736,12 @@ mod tests {
     #[test]
     fn builtin_presets_have_tags_and_categories() {
         let presets = builtin_presets();
-        assert_eq!(presets.len(), 10);
+        assert_eq!(presets.len(), 8);
         for p in &presets {
             assert!(!p.category.is_empty(), "{} needs a category", p.name);
             assert!(!p.tags.is_empty(), "{} needs tags", p.name);
         }
         assert_eq!(presets[7].name, "Twin Jets");
-        assert_eq!(presets[8].name, "Explosion");
-        assert_eq!(presets[9].name, "Fireball");
     }
 
     #[test]
@@ -3092,13 +2776,13 @@ mod tests {
         let mut extra = builtins[0].clone();
         extra.name = "My Own Preset".into();
         let merged = merge_presets(builtins, vec![replacement, extra]);
-        assert_eq!(merged.len(), 11);
+        assert_eq!(merged.len(), 9);
         assert_eq!(
             merged[1].name, original_second,
             "replacement keeps its index"
         );
         assert_eq!(merged[1].description, "replaced");
-        assert_eq!(merged[10].name, "My Own Preset", "new names append");
+        assert_eq!(merged[8].name, "My Own Preset", "new names append");
     }
 
     #[test]
