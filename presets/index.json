@@ -1,0 +1,110 @@
+{
+  "format": "spectrum-preset-pack",
+  "presets": [
+    {
+      "category": "Fire",
+      "file": "Campfire.json",
+      "name": "Campfire",
+      "tags": [
+        "fire",
+        "smoke",
+        "default",
+        "gentle",
+        "outdoor"
+      ],
+      "thumb": "thumbs/Campfire.png"
+    },
+    {
+      "category": "Gas",
+      "file": "Bunsen_Burner.json",
+      "name": "Bunsen Burner",
+      "tags": [
+        "gas",
+        "blue",
+        "clean",
+        "smoke-free",
+        "laboratory"
+      ],
+      "thumb": "thumbs/Bunsen_Burner.png"
+    },
+    {
+      "category": "Fire",
+      "file": "Torch.json",
+      "name": "Torch",
+      "tags": [
+        "fire",
+        "wind",
+        "tall",
+        "lean",
+        "outdoor"
+      ],
+      "thumb": "thumbs/Torch.png"
+    },
+    {
+      "category": "Fire",
+      "file": "Bonfire.json",
+      "name": "Bonfire",
+      "tags": [
+        "fire",
+        "large",
+        "heavy-smoke",
+        "roaring",
+        "outdoor"
+      ],
+      "thumb": "thumbs/Bonfire.png"
+    },
+    {
+      "category": "Smoke",
+      "file": "Chimney_Smoke.json",
+      "name": "Chimney Smoke",
+      "tags": [
+        "smoke-only",
+        "cold",
+        "grey",
+        "flame-free",
+        "column"
+      ],
+      "thumb": "thumbs/Chimney_Smoke.png"
+    },
+    {
+      "category": "Smoke",
+      "file": "Volcano_Vent.json",
+      "name": "Volcano Vent",
+      "tags": [
+        "eruption",
+        "ash",
+        "dark",
+        "turbulent",
+        "hot-core"
+      ],
+      "thumb": "thumbs/Volcano_Vent.png"
+    },
+    {
+      "category": "Gas",
+      "file": "Gas_Flare.json",
+      "name": "Gas Flare",
+      "tags": [
+        "gas",
+        "blue",
+        "industrial",
+        "wind",
+        "smoke-free"
+      ],
+      "thumb": "thumbs/Gas_Flare.png"
+    },
+    {
+      "category": "Fire",
+      "file": "Twin_Jets.json",
+      "name": "Twin Jets",
+      "tags": [
+        "jets",
+        "swirl",
+        "turbulence",
+        "demo",
+        "colliding"
+      ],
+      "thumb": "thumbs/Twin_Jets.png"
+    }
+  ],
+  "version": 1
+}

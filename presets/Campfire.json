@@ -133,6 +133,12 @@
     ],
     "forces": [],
     "colliders": [],
-    "point_lights": []
+    "point_lights": [],
+    "vdb_axis": "blender_zup",
+    "vdb_velocity": false,
+    "vdb_unit_scale": 1.0,
+    "vdb_threshold": 0.0,
+    "render_pass": "beauty",
+    "pass_pack": []
   }
 }

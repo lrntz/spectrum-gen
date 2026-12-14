@@ -50,6 +50,7 @@ struct Cli {
     seed: Option<u32>,
     dump_preset: Option<String>,
     dump_out: Option<PathBuf>,
+    dump_thumbs: Option<PathBuf>,
     flipbook: bool,
     flip_cols: Option<u32>,
     fps: Option<f32>,
@@ -88,6 +89,7 @@ impl Default for Cli {
             seed: None,
             dump_preset: None,
             dump_out: None,
+            dump_thumbs: None,
             flipbook: false,
             flip_cols: None,
             fps: None,
@@ -143,6 +145,9 @@ OPTIONS:
   --dump-preset <NAME|all>         Write a preset as JSON and exit ('all'
                                    materializes every built-in preset)
   --dump-out <FILE|DIR>            Output file (or directory for 'all')
+  --dump-thumbs <DIR>              Render a 320x180 thumbnail per built-in
+                                   preset into DIR (and write the pack
+                                   index.json next to DIR), then exit
   --flipbook                       Also pack the sequence into flipbook.png
                                    (+ flipbook.json metadata) in --out dir
   --flip-cols <N>                  Flipbook columns (default: ceil(sqrt(frames)))
@@ -284,6 +289,7 @@ fn parse_cli() -> Result<Cli, String> {
                 )
             }
             "--dump-preset" => cli.dump_preset = Some(next_val(&args, &mut i, a)?),
+            "--dump-thumbs" => cli.dump_thumbs = Some(PathBuf::from(next_val(&args, &mut i, a)?)),
             "--dump-out" => cli.dump_out = Some(PathBuf::from(next_val(&args, &mut i, a)?)),
             "--flipbook" => cli.flipbook = true,
             "--flip-cols" => {
@@ -1358,6 +1364,78 @@ fn write_vdb_from_engine(engine: &Engine, path: &Path, params: &Params) -> Resul
     // Unit scale multiplies the voxel size only (issue #20).
     let cell = domain_size / g as f32 * params.vdb_unit_scale_sanitized();
     vdb::write_vdb_axis(path, &grids, cell, params.vdb_y_up()).map_err(|e| e.to_string())
+}
+
+/// Render deterministic 320x180 thumbnails for every built-in preset
+/// into `dir` (issue #26 phase 2) and write the pack index next to
+/// `dir`. Fixed warmup/size/default-camera keep regeneration
+/// reproducible on the same GPU+driver.
+fn dump_thumbs(dir: &Path) -> Result<(), String> {
+    let builtins = params::builtin_presets();
+    let (_instance, adapter, device, queue) = pollster::block_on(init_gpu(None))?;
+    let mut engine = Engine::new(device, queue, adapter.get_info());
+    engine.set_render_format(wgpu::TextureFormat::Rgba8UnormSrgb);
+    let (width, height) = (320u32, 180u32);
+    let offscreen = engine.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("thumbnail render target"),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+            | wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let view = offscreen.create_view(&wgpu::TextureViewDescriptor::default());
+    let default_cli = Cli::default();
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    for p in &builtins {
+        let mut par = p.params.clone();
+        par.clamp();
+        if engine.grid_res != par.grid_res {
+            engine.alloc_grid(par.grid_res);
+        }
+        engine.set_noise_seed(par.seed);
+        engine.reset();
+        let dt = par.frame_dt().max(1e-4);
+        for _ in 0..300 {
+            engine.step(&par, dt);
+        }
+        let camera = camera_from_cli(&default_cli, None, par.domain());
+        let mut encoder = engine
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("thumbnail render"),
+            });
+        engine.encode_volume(&mut encoder, &par, &camera, &view, (width, height), None);
+        engine.queue.submit([encoder.finish()]);
+        let rgba = engine
+            .readback_rgba(&offscreen, width, height)
+            .ok_or("thumbnail readback failed")?;
+        let out = dir.join(format!("{}.png", params::preset_file_stem(&p.name)));
+        save_frame(&out, &rgba, width, height, ui::ExportFormat::Png)?;
+        eprintln!("thumb '{}' -> {}", p.name, out.display());
+    }
+    // Pack index next to the thumbs dir (presets/index.json for the
+    // shipped library at presets/thumbs/).
+    let index_dir = dir
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let index_path = index_dir.join("index.json");
+    std::fs::write(
+        &index_path,
+        format!("{}\n", params::preset_index_json(&builtins)),
+    )
+    .map_err(|e| e.to_string())?;
+    eprintln!("preset index -> {}", index_path.display());
+    Ok(())
 }
 
 fn run_headless(cli: Cli) -> Result<(), String> {
@@ -2835,6 +2913,15 @@ fn main() {
             std::process::exit(2);
         }
     };
+    if let Some(dir) = &cli.dump_thumbs {
+        match dump_thumbs(dir) {
+            Ok(()) => std::process::exit(0),
+            Err(e) => {
+                eprintln!("thumbnail generation failed: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
     if let Some(name) = &cli.dump_preset {
         // Prefer the built-in definition so `--dump-preset` can refresh a
         // shipped preset file even when a same-named user file overrides it.

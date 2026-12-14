@@ -163,6 +163,12 @@ pub struct AppState {
     /// Preset library search text + category filter (issue #26).
     pub preset_query: String,
     pub preset_category: Option<String>,
+    /// Preset thumbnail textures by preset name (issue #26 phase 2),
+    /// loaded lazily from `<search dir>/thumbs/<stem>.png`;
+    /// `preset_thumbs_tried` remembers misses so missing files are
+    /// stat'ed once, not per frame.
+    pub preset_thumbs: std::collections::HashMap<String, egui::TextureHandle>,
+    pub preset_thumbs_tried: std::collections::HashSet<String>,
     /// Camera JSON path for import/export (issue #19 phase 2).
     pub camera_path: String,
     // mouse orbit state (physical pixels)
@@ -251,6 +257,8 @@ impl AppState {
             seed_input,
             preset_query: String::new(),
             preset_category: None,
+            preset_thumbs: std::collections::HashMap::new(),
+            preset_thumbs_tried: std::collections::HashSet::new(),
             camera_path: user_exports_dir().join("camera.json").display().to_string(),
             presets,
             active_preset,
@@ -356,6 +364,33 @@ fn section(ui: &mut egui::Ui, title: &str, sub: &str, add: impl FnOnce(&mut egui
     add(ui);
     ui.add_space(6.0);
     ui.separator();
+}
+
+/// Load `thumbs/<stem>.png` for a preset from any preset search dir
+/// (issue #26 phase 2). None when no thumbnail file exists or it
+/// fails to decode — the preset row falls back to text-only.
+fn load_thumb_file(name: &str, ctx: &egui::Context) -> Option<egui::TextureHandle> {
+    for dir in crate::params::preset_search_dirs() {
+        let path = dir
+            .join("thumbs")
+            .join(format!("{}.png", crate::params::preset_file_stem(name)));
+        if !path.exists() {
+            continue;
+        }
+        let decoded = image::ImageReader::open(&path)
+            .ok()
+            .and_then(|r| r.decode().ok());
+        if let Some(img) = decoded {
+            let rgba = img.to_rgba8();
+            let size = [rgba.width() as usize, rgba.height() as usize];
+            return Some(ctx.load_texture(
+                format!("preset_thumb_{name}"),
+                egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()),
+                egui::TextureOptions::LINEAR,
+            ));
+        }
+    }
+    None
 }
 
 /// Display label for render-pass / pack-channel names (issue #16).
@@ -1397,6 +1432,14 @@ pub fn draw(
                         } else {
                             PANEL_BG2
                         };
+                        // Thumbnail (issue #26 phase 2): lazily load
+                        // thumbs/<stem>.png once per preset name.
+                        if !state.preset_thumbs_tried.contains(name) {
+                            state.preset_thumbs_tried.insert(name.clone());
+                            if let Some(tex) = load_thumb_file(name, ui.ctx()) {
+                                state.preset_thumbs.insert(name.clone(), tex);
+                            }
+                        }
                         let btn = egui::Button::new(
                             RichText::new(name.clone())
                                 .color(if active {
@@ -1409,12 +1452,20 @@ pub fn draw(
                         )
                         .fill(fill)
                         .corner_radius(CornerRadius::same(8));
-                        if ui.add_sized([ui.available_width(), 30.0], btn).clicked() {
-                            // Status stays "Preset applied: {name}" — the
-                            // description text in the status bar served no
-                            // purpose (user report, v0.8.0 follow-up).
-                            state.apply_preset(i);
-                        }
+                        ui.horizontal(|ui| {
+                            if let Some(tex) = state.preset_thumbs.get(name) {
+                                ui.add(
+                                    egui::Image::from_texture(tex)
+                                        .fit_to_exact_size(egui::vec2(52.0, 29.0)),
+                                );
+                            }
+                            if ui.add_sized([ui.available_width(), 30.0], btn).clicked() {
+                                // Status stays "Preset applied: {name}" — the
+                                // description text in the status bar served no
+                                // purpose (user report, v0.8.0 follow-up).
+                                state.apply_preset(i);
+                            }
+                        });
                     }
                     // Active preset description (+ category/tags, issue #26)
                     if let Some(pr) = state.presets.iter().find(|x| x.name == state.active_preset)

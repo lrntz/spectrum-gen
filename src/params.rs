@@ -992,6 +992,41 @@ fn normalize_preset_meta(p: &mut Preset) {
 }
 
 /// Display label for a preset's category ("" → "Uncategorised").
+/// File-name stem for a preset (issue #26): spaces become underscores
+/// ("Twin Jets" → "Twin_Jets"), the convention `--dump-preset all`
+/// and thumbnail generation share.
+pub fn preset_file_stem(name: &str) -> String {
+    name.replace(' ', "_")
+}
+
+/// Preset-pack index JSON (issue #26 phase 2): a plain manifest a
+/// human or external tool can read to discover a preset pack folder
+/// (preset JSON + `thumbs/<stem>.png` per entry). Written next to
+/// the `thumbs/` dir by `--dump-thumbs`; the shipped index is
+/// drift-guarded by unit test. Not loaded by the app itself —
+/// thumbnails resolve by the same stem convention in search dirs.
+pub fn preset_index_json(presets: &[Preset]) -> String {
+    let entries: Vec<serde_json::Value> = presets
+        .iter()
+        .map(|p| {
+            let stem = preset_file_stem(&p.name);
+            serde_json::json!({
+                "name": p.name,
+                "category": p.category,
+                "tags": p.tags,
+                "file": format!("{stem}.json"),
+                "thumb": format!("thumbs/{stem}.png"),
+            })
+        })
+        .collect();
+    let index = serde_json::json!({
+        "format": "spectrum-preset-pack",
+        "version": 1,
+        "presets": entries,
+    });
+    serde_json::to_string_pretty(&index).unwrap_or_default()
+}
+
 pub fn category_label(p: &Preset) -> &str {
     if p.category.is_empty() {
         "Uncategorised"
@@ -2013,6 +2048,46 @@ mod tests {
                 file.display()
             );
         }
+    }
+
+    #[test]
+    fn shipped_preset_index_matches_builtins_and_files_exist() {
+        // Drift guard (issue #26 phase 2): presets/index.json (pack
+        // manifest from --dump-thumbs) must list exactly the built-ins
+        // with matching category/tags, and every referenced preset +
+        // thumbnail file must exist.
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("presets");
+        let text = std::fs::read_to_string(root.join("index.json"))
+            .expect("presets/index.json — regenerate with --dump-thumbs presets/thumbs");
+        let index: serde_json::Value = serde_json::from_str(&text).expect("index parses");
+        assert_eq!(index["format"], "spectrum-preset-pack");
+        assert_eq!(index["version"], 1);
+        let entries = index["presets"].as_array().expect("presets array");
+        let builtins = builtin_presets();
+        assert_eq!(entries.len(), builtins.len(), "index lists every builtin");
+        for (entry, b) in entries.iter().zip(&builtins) {
+            assert_eq!(entry["name"], b.name);
+            assert_eq!(entry["category"], b.category);
+            assert_eq!(
+                entry["tags"],
+                serde_json::to_value(&b.tags).unwrap(),
+                "{} tags drifted",
+                b.name
+            );
+            let stem = preset_file_stem(&b.name);
+            assert_eq!(entry["file"], format!("{stem}.json"));
+            assert_eq!(entry["thumb"], format!("thumbs/{stem}.png"));
+            assert!(
+                root.join(format!("{stem}.json")).exists(),
+                "missing preset file for {stem}"
+            );
+            assert!(
+                root.join("thumbs").join(format!("{stem}.png")).exists(),
+                "missing thumbnail for {stem} — regenerate with --dump-thumbs presets/thumbs"
+            );
+        }
+        // The generator reproduces the shipped index byte-for-byte.
+        assert_eq!(preset_index_json(&builtins) + "\n", text);
     }
 
     #[test]
