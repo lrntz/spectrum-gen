@@ -21,8 +21,16 @@ pub struct GridData {
     pub name: String,
     /// Grid dimensions (nx, ny, nz) in voxels.
     pub dims: (u32, u32, u32),
-    /// Values, x-fastest: index = x + nx*(y + ny*z).  NaN/negative → 0.
+    /// Values, x-fastest: index = x + nx*(y + ny*z).
+    /// Unsigned grids: NaN/negative → 0. Signed grids (velocity
+    /// components): negatives are kept as-is.
     pub values: Vec<f32>,
+    /// Keep negative values (velocity components). False = legacy
+    /// fog-volume behaviour (negatives sanitized to 0).
+    pub signed: bool,
+    /// Near-empty threshold (issue #20): values below this (unsigned)
+    /// or with |v| below this (signed) are written as 0. 0 = legacy.
+    pub threshold: f32,
 }
 
 const MAGIC: i64 = 0x5644_4220;
@@ -136,8 +144,17 @@ fn uuid36() -> String {
     )
 }
 
-fn sanitize(v: f32) -> f32 {
-    if v.is_finite() && v > 0.0 { v } else { 0.0 }
+fn sanitize_value(v: f32, signed: bool, threshold: f32) -> f32 {
+    if !v.is_finite() {
+        return 0.0;
+    }
+    if signed {
+        if v.abs() >= threshold { v } else { 0.0 }
+    } else if v > 0.0 && v >= threshold {
+        v
+    } else {
+        0.0
+    }
 }
 
 fn leaf_mask(origin: (i32, i32, i32), dims: (u32, u32, u32)) -> [u64; 8] {
@@ -168,6 +185,8 @@ fn write_leaf_buffers(
     origin: (i32, i32, i32),
     dims: (u32, u32, u32),
     data: &[f32],
+    signed: bool,
+    threshold: f32,
 ) {
     for word in leaf_mask(origin, dims) {
         w.u64(word);
@@ -180,9 +199,11 @@ fn write_leaf_buffers(
         let vz = (n & 7) as i32;
         let (x, y, z) = (origin.0 + vx, origin.1 + vy, origin.2 + vz);
         let v = if x >= 0 && y >= 0 && z >= 0 && x < nx && y < ny && z < nz {
-            sanitize(
+            sanitize_value(
                 data[(x as usize)
                     + dims.0 as usize * ((y as usize) + dims.1 as usize * (z as usize))],
+                signed,
+                threshold,
             )
         } else {
             0.0
@@ -284,21 +305,23 @@ fn write_internal_buffers(
     level: &Level,
     dims: (u32, u32, u32),
     data: &[f32],
+    signed: bool,
+    threshold: f32,
 ) {
     let slots = slots_of(level);
     for slot in 0..slots {
         let (_, _, _, co) = slot_child_origin(origin, level, slot);
         if child_present(co, dims) {
             if level.log2 == UPPER.log2 {
-                write_internal_buffers(w, co, &LOWER, dims, data);
+                write_internal_buffers(w, co, &LOWER, dims, data, signed, threshold);
             } else {
-                write_leaf_buffers(w, co, dims, data);
+                write_leaf_buffers(w, co, dims, data, signed, threshold);
             }
         }
     }
 }
 
-fn write_grid(w: &mut Writer, grid: &GridData, cell: f32, creator: &str) {
+fn write_grid(w: &mut Writer, grid: &GridData, cell: f32, creator: &str, y_up: bool) {
     let (nx, ny, nz) = grid.dims;
     let data = &grid.values;
     debug_assert_eq!(data.len(), (nx * ny * nz) as usize);
@@ -332,19 +355,43 @@ fn write_grid(w: &mut Writer, grid: &GridData, cell: f32, creator: &str) {
     meta.insert("vector_type".into(), MetaValue::Str("invariant".into()));
     write_metamap(w, &meta);
 
-    // AffineMap with baked Y-up -> Blender Z-up rotation (see module docs).
-    // Storage: [s,0,0,0] [0,0,s,0] [0,-s,0,0] [tx,ty,tz,1] (row-vector * M).
+    // AffineMap transform (issue #20 axis presets; row-vector * M):
+    // Blender Z-up (default): [s,0,0,0] [0,0,s,0] [0,-s,0,0] [tx,ty,tz,1]
+    // — sim (x,y,z) index maps to file (x, -z, y), i.e. file.y = -sim.z,
+    // file.z = sim.y, block centred on the origin.
+    // Y-up: identity rotation, same centring (Houdini/Maya convention).
     let s = cell as f64;
-    let tx = -0.5 * (nx as f64) * s;
-    let ty = 0.5 * (nz as f64) * s;
-    let tz = -0.5 * (ny as f64) * s;
+    let m: [f64; 16] = if y_up {
+        [
+            s,
+            0.0,
+            0.0,
+            0.0, //
+            0.0,
+            s,
+            0.0,
+            0.0, //
+            0.0,
+            0.0,
+            s,
+            0.0, //
+            -0.5 * (nx as f64) * s,
+            -0.5 * (ny as f64) * s,
+            -0.5 * (nz as f64) * s,
+            1.0,
+        ]
+    } else {
+        let tx = -0.5 * (nx as f64) * s;
+        let ty = 0.5 * (nz as f64) * s;
+        let tz = -0.5 * (ny as f64) * s;
+        [
+            s, 0.0, 0.0, 0.0, //
+            0.0, 0.0, s, 0.0, //
+            0.0, -s, 0.0, 0.0, //
+            tx, ty, tz, 1.0,
+        ]
+    };
     w.str_raw("AffineMap");
-    let m: [f64; 16] = [
-        s, 0.0, 0.0, 0.0, //
-        0.0, 0.0, s, 0.0, //
-        0.0, -s, 0.0, 0.0, //
-        tx, ty, tz, 1.0,
-    ];
     for v in m {
         w.f64(v);
     }
@@ -381,7 +428,15 @@ fn write_grid(w: &mut Writer, grid: &GridData, cell: f32, creator: &str) {
 
     let block_pos = w.pos();
     for &origin in &uppers {
-        write_internal_buffers(w, origin, &UPPER, grid.dims, data);
+        write_internal_buffers(
+            w,
+            origin,
+            &UPPER,
+            grid.dims,
+            data,
+            grid.signed,
+            grid.threshold,
+        );
     }
     let end_pos = w.pos();
     w.patch_i64(offs_pos, grid_pos);
@@ -390,16 +445,24 @@ fn write_grid(w: &mut Writer, grid: &GridData, cell: f32, creator: &str) {
 }
 
 /// Write a complete .vdb file with the given grids.  `cell` is the voxel
-/// size in world units (uniform scale).
-pub fn write_vdb(path: &std::path::Path, grids: &[GridData], cell: f32) -> io::Result<()> {
-    write_vdb_with_creator(path, grids, cell, &creator_string())
+/// size in world units (uniform scale, already unit-scaled by caller).
+/// `y_up = false` bakes the Y-up → Blender Z-up rotation (default);
+/// `true` writes the identity-rotation Y-up transform (issue #20).
+pub fn write_vdb_axis(
+    path: &std::path::Path,
+    grids: &[GridData],
+    cell: f32,
+    y_up: bool,
+) -> io::Result<()> {
+    write_vdb_with_creator_axis(path, grids, cell, &creator_string(), y_up)
 }
 
-pub fn write_vdb_with_creator(
+pub fn write_vdb_with_creator_axis(
     path: &std::path::Path,
     grids: &[GridData],
     cell: f32,
     creator: &str,
+    y_up: bool,
 ) -> io::Result<()> {
     let mut w = Writer {
         buf: Vec::with_capacity(1 << 20),
@@ -417,7 +480,7 @@ pub fn write_vdb_with_creator(
 
     w.i32(grids.len() as i32);
     for grid in grids {
-        write_grid(&mut w, grid, cell, creator);
+        write_grid(&mut w, grid, cell, creator, y_up);
     }
     std::fs::write(path, &w.buf)
 }
@@ -438,9 +501,11 @@ mod tests {
             name: "density".into(),
             dims: (64, 64, 64),
             values: vec![1.0; n * n * n],
+            signed: false,
+            threshold: 0.0,
         };
         let path = std::env::temp_dir().join("spectrum-test-64.vdb");
-        write_vdb_with_creator(&path, &[grid], 0.125, "spectrum-gen/1.0").unwrap();
+        write_vdb_with_creator_axis(&path, &[grid], 0.125, "spectrum-gen/1.0", false).unwrap();
         let buf = std::fs::read(&path).unwrap();
         let _ = std::fs::remove_file(&path);
 
@@ -480,9 +545,11 @@ mod tests {
             name: "density".into(),
             dims: (8, 8, 8),
             values: (0..512).map(|i| i as f32 * 0.01).collect(),
+            signed: false,
+            threshold: 0.0,
         };
         let path = std::env::temp_dir().join("spectrum-test-8.vdb");
-        write_vdb_with_creator(&path, &[grid], 1.0, "spectrum-gen/1.0").unwrap();
+        write_vdb_with_creator_axis(&path, &[grid], 1.0, "spectrum-gen/1.0", false).unwrap();
         let buf = std::fs::read(&path).unwrap();
         let _ = std::fs::remove_file(&path);
         // header 57 + filemeta 45 + count 4 + desc 35 = 141 offsets start
@@ -497,5 +564,112 @@ mod tests {
         // slot 511 = (7,7,7)).
         let last = f32::from_le_bytes(buf[buf.len() - 4..].try_into().unwrap());
         assert!((last - 5.11).abs() < 1e-5, "last voxel {last}");
+    }
+
+    fn affine_map(buf: &[u8]) -> [f64; 16] {
+        // str_raw writes u32 len + "AffineMap"; 16 f64s follow.
+        let at = buf
+            .windows(9)
+            .position(|w| w == b"AffineMap")
+            .expect("AffineMap present");
+        let start = at + 9;
+        let mut m = [0.0f64; 16];
+        for (i, v) in m.iter_mut().enumerate() {
+            *v = f64::from_le_bytes(buf[start + i * 8..start + i * 8 + 8].try_into().unwrap());
+        }
+        m
+    }
+
+    #[test]
+    fn sanitize_signed_and_threshold() {
+        // Unsigned legacy: negatives die, positives keep.
+        assert_eq!(sanitize_value(-2.0, false, 0.0), 0.0);
+        assert_eq!(sanitize_value(2.0, false, 0.0), 2.0);
+        // Signed (velocity): negatives and sign survive.
+        assert_eq!(sanitize_value(-2.0, true, 0.0), -2.0);
+        assert_eq!(sanitize_value(2.0, true, 0.0), 2.0);
+        // Threshold culls near-empty values on both kinds.
+        assert_eq!(sanitize_value(0.05, false, 0.1), 0.0);
+        assert_eq!(sanitize_value(0.5, false, 0.1), 0.5);
+        assert_eq!(sanitize_value(-0.05, true, 0.1), 0.0);
+        assert_eq!(sanitize_value(-0.5, true, 0.1), -0.5);
+        // Non-finite always dies.
+        assert_eq!(sanitize_value(f32::NAN, true, 0.0), 0.0);
+        assert_eq!(sanitize_value(f32::INFINITY, false, 0.0), 0.0);
+    }
+
+    #[test]
+    fn axis_presets_write_expected_affine_maps() {
+        let grid = GridData {
+            name: "density".into(),
+            dims: (8, 8, 8),
+            values: vec![1.0; 512],
+            signed: false,
+            threshold: 0.0,
+        };
+        let path = std::env::temp_dir().join("spectrum-test-axis.vdb");
+        // Blender Z-up (default): rows [s,0,0,0][0,0,s,0][0,-s,0,0][t..1]
+        write_vdb_with_creator_axis(&path, &[grid], 0.5, "spectrum-gen/1.0", false).unwrap();
+        let buf = std::fs::read(&path).unwrap();
+        let m = affine_map(&buf);
+        assert_eq!(m[0], 0.5);
+        assert_eq!((m[5], m[6]), (0.0, 0.5), "j index -> file z");
+        assert_eq!((m[9], m[10]), (-0.5, 0.0), "k index -> file -y");
+        assert_eq!((m[12], m[13], m[14]), (-2.0, 2.0, -2.0), "centred");
+        // Y-up: identity rotation, same centring.
+        write_vdb_with_creator_axis(&path, &[grid_values_grid()], 0.5, "spectrum-gen/1.0", true)
+            .unwrap();
+        let buf = std::fs::read(&path).unwrap();
+        let m = affine_map(&buf);
+        assert_eq!((m[0], m[5], m[10]), (0.5, 0.5, 0.5));
+        assert_eq!(
+            (m[1], m[2], m[4], m[6], m[8], m[9]),
+            (0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+        );
+        assert_eq!((m[12], m[13], m[14]), (-2.0, -2.0, -2.0), "centred");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    fn grid_values_grid() -> GridData {
+        GridData {
+            name: "density".into(),
+            dims: (8, 8, 8),
+            values: vec![1.0; 512],
+            signed: false,
+            threshold: 0.0,
+        }
+    }
+
+    #[test]
+    fn signed_velocity_and_threshold_reach_leaf_bytes() {
+        // Last voxel written is (7,7,7). Signed grid keeps its negative
+        // value; a threshold above its magnitude zeroes it.
+        let mut values = vec![0.0f32; 512];
+        values[511] = -3.25;
+        let signed_grid = GridData {
+            name: "velocity_y".into(),
+            dims: (8, 8, 8),
+            values: values.clone(),
+            signed: true,
+            threshold: 0.0,
+        };
+        let path = std::env::temp_dir().join("spectrum-test-signed.vdb");
+        write_vdb_with_creator_axis(&path, &[signed_grid], 1.0, "spectrum-gen/1.0", false).unwrap();
+        let buf = std::fs::read(&path).unwrap();
+        let last = f32::from_le_bytes(buf[buf.len() - 4..].try_into().unwrap());
+        assert_eq!(last, -3.25, "negative velocity survives");
+
+        let culled_grid = GridData {
+            name: "velocity_y".into(),
+            dims: (8, 8, 8),
+            values,
+            signed: true,
+            threshold: 4.0,
+        };
+        write_vdb_with_creator_axis(&path, &[culled_grid], 1.0, "spectrum-gen/1.0", false).unwrap();
+        let buf = std::fs::read(&path).unwrap();
+        let last = f32::from_le_bytes(buf[buf.len() - 4..].try_into().unwrap());
+        assert_eq!(last, 0.0, "below-threshold velocity culled");
+        let _ = std::fs::remove_file(&path);
     }
 }

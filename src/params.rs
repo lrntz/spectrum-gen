@@ -542,6 +542,26 @@ pub struct Params {
     // ---- point lights (issue #15 phase 2; empty = sun-only, as before) ----
     #[serde(default)]
     pub point_lights: Vec<PointLight>,
+    // ---- OpenVDB export options (issue #20 phase 1; defaults = legacy) ----
+    /// Axis preset baked into the VDB transform: "blender_zup" (default,
+    /// Y-up sim rotated to Blender Z-up) or "yup" (identity rotation for
+    /// Y-up DCCs such as Houdini/Maya). Unknown values clamp to the default.
+    #[serde(default = "default_vdb_axis")]
+    pub vdb_axis: String,
+    /// Also export velocity as three scalar grids (velocity_x/y/z in the
+    /// file's axis convention). Default off (legacy grid set).
+    #[serde(default)]
+    pub vdb_velocity: bool,
+    /// Length-unit scale applied to the VDB voxel size: 1.0 = metres
+    /// (default), 0.01 = centimetres. The writer stays dense; this only
+    /// rescales the transform, not the voxel data.
+    #[serde(default = "default_vdb_unit_scale")]
+    pub vdb_unit_scale: f32,
+    /// Near-empty threshold (0..=1): scalar-grid values below this and
+    /// velocity components with |v| below this are written as 0.
+    /// Default 0 reproduces the legacy keep-all-positive behaviour.
+    #[serde(default)]
+    pub vdb_threshold: f32,
 }
 
 fn v3(x: f32, y: f32, z: f32) -> [f32; 3] {
@@ -566,6 +586,14 @@ fn default_domain_size() -> f32 {
 
 fn default_sun_direction() -> [f32; 3] {
     [-0.45, 0.75, -0.40]
+}
+
+fn default_vdb_axis() -> String {
+    "blender_zup".to_string()
+}
+
+fn default_vdb_unit_scale() -> f32 {
+    1.0
 }
 
 fn default_custom_fire_colors() -> [[f32; 3]; 5] {
@@ -634,6 +662,10 @@ impl Default for Params {
             forces: Vec::new(),
             colliders: Vec::new(),
             point_lights: Vec::new(),
+            vdb_axis: default_vdb_axis(),
+            vdb_velocity: false,
+            vdb_unit_scale: default_vdb_unit_scale(),
+            vdb_threshold: 0.0,
         }
     }
 }
@@ -759,6 +791,35 @@ impl Params {
             }
             l.intensity = l.intensity.clamp(0.0, 8.0);
             l.range = l.range.clamp(0.25, 16.0);
+        }
+        // VDB export options (issue #20): unknown axis strings fall back
+        // to the legacy Blender preset; degenerate scales reset to 1.
+        if self.vdb_axis != "yup" && self.vdb_axis != "blender_zup" {
+            self.vdb_axis = default_vdb_axis();
+        }
+        if !self.vdb_unit_scale.is_finite() || self.vdb_unit_scale <= 0.0 {
+            self.vdb_unit_scale = 1.0;
+        }
+        self.vdb_unit_scale = self.vdb_unit_scale.clamp(0.001, 100.0);
+        if !self.vdb_threshold.is_finite() {
+            self.vdb_threshold = 0.0;
+        }
+        self.vdb_threshold = self.vdb_threshold.clamp(0.0, 1.0);
+    }
+
+    /// True when the VDB export transform is the identity-rotation
+    /// Y-up preset (issue #20); anything else is the legacy Blender one.
+    pub fn vdb_y_up(&self) -> bool {
+        self.vdb_axis == "yup"
+    }
+
+    /// `vdb_unit_scale` with the `clamp()` sanitization applied (GUI
+    /// edits bypass `clamp()`); degenerate values mean metres.
+    pub fn vdb_unit_scale_sanitized(&self) -> f32 {
+        if self.vdb_unit_scale.is_finite() && self.vdb_unit_scale > 0.0 {
+            self.vdb_unit_scale.clamp(0.001, 100.0)
+        } else {
+            1.0
         }
     }
 
@@ -1602,6 +1663,44 @@ mod tests {
         p.emitters[0].position = [99.0, 99.0, 99.0];
         p.clamp();
         assert_eq!(p.emitters[0].position, [5.0, 4.0, 5.0]);
+    }
+
+    #[test]
+    fn vdb_options_roundtrip_legacy_and_clamp() {
+        // Round-trip non-defaults.
+        let mut p = Params::default();
+        p.vdb_axis = "yup".into();
+        p.vdb_velocity = true;
+        p.vdb_unit_scale = 0.01;
+        p.vdb_threshold = 0.25;
+        let back = Params::from_json(&p.to_json()).expect("vdb options JSON");
+        assert!(back.vdb_y_up());
+        assert!(back.vdb_velocity);
+        assert_eq!(back.vdb_unit_scale, 0.01);
+        assert_eq!(back.vdb_threshold, 0.25);
+        // Legacy JSON without the fields loads the v0.9 defaults.
+        let mut value: serde_json::Value = serde_json::from_str(&p.to_json()).unwrap();
+        let obj = value.as_object_mut().unwrap();
+        obj.remove("vdb_axis");
+        obj.remove("vdb_velocity");
+        obj.remove("vdb_unit_scale");
+        obj.remove("vdb_threshold");
+        let back = Params::from_json(&value.to_string()).expect("legacy JSON");
+        assert_eq!(back.vdb_axis, "blender_zup");
+        assert!(!back.vdb_velocity);
+        assert_eq!(back.vdb_unit_scale, 1.0);
+        assert_eq!(back.vdb_threshold, 0.0);
+        // Clamp normalization: unknown axis, degenerate scale/threshold.
+        let mut q = Params::default();
+        q.vdb_axis = "maya".into();
+        q.vdb_unit_scale = 0.0;
+        q.vdb_threshold = 5.0;
+        q.clamp();
+        assert_eq!(q.vdb_axis, "blender_zup");
+        assert_eq!(q.vdb_unit_scale, 1.0);
+        assert_eq!(q.vdb_threshold, 1.0);
+        q.vdb_unit_scale = f32::NAN;
+        assert_eq!(q.vdb_unit_scale_sanitized(), 1.0);
     }
 
     #[test]

@@ -1541,6 +1541,53 @@ pub fn draw(
                             .color(TEXT_MUTED)
                             .size(11.0),
                     );
+                    // OpenVDB export options (issue #20 phase 1).
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("VDB axis").color(TEXT_MAIN).size(12.5));
+                        egui::ComboBox::from_id_salt("vdb_axis")
+                            .selected_text(if state.params.vdb_y_up() {
+                                "Y-up (Houdini/Maya)"
+                            } else {
+                                "Blender Z-up"
+                            })
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(
+                                    &mut state.params.vdb_axis,
+                                    "blender_zup".to_string(),
+                                    "Blender Z-up",
+                                );
+                                ui.selectable_value(
+                                    &mut state.params.vdb_axis,
+                                    "yup".to_string(),
+                                    "Y-up (Houdini/Maya)",
+                                );
+                            });
+                    });
+                    ui.checkbox(
+                        &mut state.params.vdb_velocity,
+                        RichText::new("VDB velocity grids (x/y/z)")
+                            .color(TEXT_MAIN)
+                            .size(12.5),
+                    );
+                    slider_f32(
+                        ui,
+                        "VDB unit scale",
+                        &mut state.params.vdb_unit_scale,
+                        (0.01, 2.0),
+                        " ×",
+                    );
+                    slider_f32(
+                        ui,
+                        "VDB threshold",
+                        &mut state.params.vdb_threshold,
+                        (0.0, 1.0),
+                        "",
+                    );
+                    ui.label(
+                        RichText::new("Unit scale 0.01 = centimetres. Threshold zeroes near-empty values (writer stays dense).")
+                            .color(TEXT_MUTED)
+                            .size(11.0),
+                    );
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
                         ui.add(

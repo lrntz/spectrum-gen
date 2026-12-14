@@ -1686,6 +1686,93 @@ impl Engine {
         Some((smoke, fuel, temp))
     }
 
+    /// Read back the current velocity field (vx, vy, vz), each a dense
+    /// `grid_res³` array with index `x + nx*(y + ny*z)` in sim
+    /// coordinates (y-up). Used by the OpenVDB exporter (issue #20);
+    /// axis swizzling for the file convention happens at the call site.
+    pub fn readback_velocity(&self) -> Option<(Vec<f32>, Vec<f32>, Vec<f32>)> {
+        let g = self.grid_res as usize;
+        let texture = &self.vel[self.cur_vel];
+        let raw_row = (g * 8) as u32;
+        let bpr = align_up(raw_row, 256);
+        let size = bpr as u64 * (g * g) as u64;
+        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("velocity readback"),
+            size,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("velocity readback"),
+            });
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture,
+                mip_level: 0,
+                origin: Default::default(),
+                aspect: Default::default(),
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(bpr),
+                    rows_per_image: Some(g as u32),
+                },
+            },
+            wgpu::Extent3d {
+                width: g as u32,
+                height: g as u32,
+                depth_or_array_layers: g as u32,
+            },
+        );
+        self.queue.submit([encoder.finish()]);
+        let (tx, rx) = mpsc::channel();
+        buffer.slice(..).map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        loop {
+            self.device.poll(wgpu::PollType::Poll).ok();
+            match rx.try_recv() {
+                Ok(Ok(())) => break,
+                Ok(Err(_)) => return None,
+                Err(mpsc::TryRecvError::Empty) => {
+                    self.device.poll(wgpu::PollType::wait_indefinitely()).ok();
+                }
+                Err(mpsc::TryRecvError::Disconnected) => return None,
+            }
+        }
+        let slice = buffer.slice(..);
+        let mapped = slice.get_mapped_range().ok()?;
+        let (mut vx, mut vy, mut vz) = (
+            Vec::with_capacity(g * g * g),
+            Vec::with_capacity(g * g * g),
+            Vec::with_capacity(g * g * g),
+        );
+        for z in 0..g {
+            for y in 0..g {
+                let row_start = (z * g + y) * bpr as usize;
+                for x in 0..g {
+                    let o = row_start + x * 8;
+                    vx.push(decode_f16(u16::from_le_bytes([mapped[o], mapped[o + 1]])));
+                    vy.push(decode_f16(u16::from_le_bytes([
+                        mapped[o + 2],
+                        mapped[o + 3],
+                    ])));
+                    vz.push(decode_f16(u16::from_le_bytes([
+                        mapped[o + 4],
+                        mapped[o + 5],
+                    ])));
+                }
+            }
+        }
+        drop(mapped);
+        buffer.unmap();
+        Some((vx, vy, vz))
+    }
+
     /// Issue a resolve+copy of the frame timestamps (call after the
     /// frame's submits).  No-op if timestamps are unavailable or a
     /// previous resolve is still in flight.

@@ -57,6 +57,10 @@ struct Cli {
     sets: Vec<String>,
     transparent: bool,
     vdb_out: Option<PathBuf>,
+    vdb_axis: Option<String>,
+    vdb_velocity: bool,
+    vdb_unit_scale: Option<f32>,
+    vdb_threshold: Option<f32>,
 }
 
 impl Default for Cli {
@@ -89,6 +93,10 @@ impl Default for Cli {
             sets: Vec::new(),
             transparent: false,
             vdb_out: None,
+            vdb_axis: None,
+            vdb_velocity: false,
+            vdb_unit_scale: None,
+            vdb_threshold: None,
         }
     }
 }
@@ -151,6 +159,13 @@ OPTIONS:
                                    density/fuel/temperature grids).  A .vdb
                                    path writes one file (single frame); a
                                    directory writes frame_%04d.vdb per frame
+  --vdb-axis <AXIS>                VDB axis preset: blender_zup (default)
+                                   or yup (Houdini/Maya Y-up)
+  --vdb-velocity                   Also export velocity_x/y/z grids
+  --vdb-unit-scale <F>             VDB length-unit scale (1 = metres,
+                                   0.01 = centimetres; default 1)
+  --vdb-threshold <F>              VDB near-empty threshold 0..1 (values
+                                   below are written as 0; default 0)
   -h, --help                       Show this help
 ";
 
@@ -285,6 +300,30 @@ fn parse_cli() -> Result<Cli, String> {
             "--set" => cli.sets.push(next_val(&args, &mut i, a)?),
             "--transparent" => cli.transparent = true,
             "--vdb-out" => cli.vdb_out = Some(PathBuf::from(next_val(&args, &mut i, a)?)),
+            "--vdb-axis" => {
+                let v = next_val(&args, &mut i, a)?;
+                if v != "blender_zup" && v != "yup" {
+                    return Err(format!(
+                        "bad --vdb-axis '{v}' (expected blender_zup or yup)"
+                    ));
+                }
+                cli.vdb_axis = Some(v);
+            }
+            "--vdb-velocity" => cli.vdb_velocity = true,
+            "--vdb-unit-scale" => {
+                cli.vdb_unit_scale = Some(
+                    next_val(&args, &mut i, a)?
+                        .parse()
+                        .map_err(|_| "bad --vdb-unit-scale".to_string())?,
+                )
+            }
+            "--vdb-threshold" => {
+                cli.vdb_threshold = Some(
+                    next_val(&args, &mut i, a)?
+                        .parse()
+                        .map_err(|_| "bad --vdb-threshold".to_string())?,
+                )
+            }
             other => {
                 if other.starts_with("--") {
                     return Err(format!("unknown option: {other}\n\n{HELP}"));
@@ -990,16 +1029,25 @@ fn vdb_frame_path(out: &Path, frame: u32, frames: u32) -> PathBuf {
     }
 }
 
+/// Re-express a sim-space (y-up) velocity vector in the VDB file's
+/// axis convention (issue #20). The Blender Z-up transform maps sim
+/// (x, y, z) to file (x, -z, y), so components become (vx, -vz, vy);
+/// the Y-up preset is the identity. Scalar grids need no swizzle
+/// (values attach to voxels); only vector components do.
+fn swizzle_velocity(vx: f32, vy: f32, vz: f32, y_up: bool) -> (f32, f32, f32) {
+    if y_up { (vx, vy, vz) } else { (vx, -vz, vy) }
+}
+
 /// Export the current simulation fields as an OpenVDB file.
 /// Grids: `density` = smoke + flame density (so flames show by default
 /// in Blender/Houdini viewers), `smoke`, `fuel`, `flame` (for Volume
-/// Info emission wiring) and `temperature` (Kelvin/1000, fuel-gated).
-fn write_vdb_from_engine(
-    engine: &Engine,
-    path: &Path,
-    flame_threshold: f32,
-    domain_size: f32,
-) -> Result<(), String> {
+/// Info emission wiring) and `temperature` (Kelvin/1000, fuel-gated),
+/// plus optional signed `velocity_x/y/z` components (issue #20).
+/// Axis preset and length-unit scale come from `params` (defaults
+/// reproduce the legacy Blender file exactly, modulo the file UUID).
+fn write_vdb_from_engine(engine: &Engine, path: &Path, params: &Params) -> Result<(), String> {
+    let flame_threshold = params.flame_threshold;
+    let domain_size = params.domain();
     let (smoke, fuel, temp) = engine
         .readback_scalars()
         .ok_or("scalar field readback failed")?;
@@ -1024,39 +1072,90 @@ fn write_vdb_from_engine(
         .zip(fuel.iter())
         .map(|(t, f)| t * (f * 1.3).clamp(0.0, 1.0) * 1.2)
         .collect();
-    let grids = vec![
+    let threshold = params.vdb_threshold;
+    let mut grids = vec![
         vdb::GridData {
             name: "density".into(),
             dims: (g, g, g),
             values: density,
+            signed: false,
+            threshold,
         },
         vdb::GridData {
             name: "smoke".into(),
             dims: (g, g, g),
             values: smoke,
+            signed: false,
+            threshold,
         },
         vdb::GridData {
             name: "fuel".into(),
             dims: (g, g, g),
             values: fuel,
+            signed: false,
+            threshold,
         },
         vdb::GridData {
             name: "flame".into(),
             dims: (g, g, g),
             values: flame,
+            signed: false,
+            threshold,
         },
         vdb::GridData {
             name: "temperature".into(),
             dims: (g, g, g),
             values: temp_scaled,
+            signed: false,
+            threshold,
         },
     ];
+    if params.vdb_velocity {
+        let (vx, vy, vz) = engine
+            .readback_velocity()
+            .ok_or("velocity field readback failed")?;
+        let y_up = params.vdb_y_up();
+        let (mut fx, mut fy, mut fz) = (
+            Vec::with_capacity(vx.len()),
+            Vec::with_capacity(vx.len()),
+            Vec::with_capacity(vx.len()),
+        );
+        for i in 0..vx.len() {
+            let (x, y, z) = swizzle_velocity(vx[i], vy[i], vz[i], y_up);
+            fx.push(x);
+            fy.push(y);
+            fz.push(z);
+        }
+        grids.push(vdb::GridData {
+            name: "velocity_x".into(),
+            dims: (g, g, g),
+            values: fx,
+            signed: true,
+            threshold,
+        });
+        grids.push(vdb::GridData {
+            name: "velocity_y".into(),
+            dims: (g, g, g),
+            values: fy,
+            signed: true,
+            threshold,
+        });
+        grids.push(vdb::GridData {
+            name: "velocity_z".into(),
+            dims: (g, g, g),
+            values: fz,
+            signed: true,
+            threshold,
+        });
+    }
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    vdb::write_vdb(path, &grids, domain_size / g as f32).map_err(|e| e.to_string())
+    // Unit scale multiplies the voxel size only (issue #20).
+    let cell = domain_size / g as f32 * params.vdb_unit_scale_sanitized();
+    vdb::write_vdb_axis(path, &grids, cell, params.vdb_y_up()).map_err(|e| e.to_string())
 }
 
 fn run_headless(cli: Cli) -> Result<(), String> {
@@ -1095,6 +1194,19 @@ fn run_headless(cli: Cli) -> Result<(), String> {
     }
     if cli.transparent {
         par.transparent_background = true;
+    }
+    // Explicit VDB flags win over preset and --set (issue #20).
+    if let Some(axis) = &cli.vdb_axis {
+        par.vdb_axis = axis.clone();
+    }
+    if cli.vdb_velocity {
+        par.vdb_velocity = true;
+    }
+    if let Some(s) = cli.vdb_unit_scale {
+        par.vdb_unit_scale = s;
+    }
+    if let Some(t) = cli.vdb_threshold {
+        par.vdb_threshold = t;
     }
     par.clamp();
     let steps_override = cli.steps.map(|s| s.clamp(16, 384));
@@ -1189,7 +1301,7 @@ fn run_headless(cli: Cli) -> Result<(), String> {
         eprintln!("snapshot saved: {}", snap_path.display());
         if let Some(vdb_out) = &cli.vdb_out {
             let path = vdb_frame_path(vdb_out, 0, 1);
-            write_vdb_from_engine(&engine, &path, par.flame_threshold, par.domain())?;
+            write_vdb_from_engine(&engine, &path, &par)?;
             eprintln!("vdb saved: {}", path.display());
         }
         return Ok(());
@@ -1214,7 +1326,7 @@ fn run_headless(cli: Cli) -> Result<(), String> {
         if let Some(vdb_out) = &cli.vdb_out {
             // VDB mode: export fields per frame (no raster render needed).
             let path = vdb_frame_path(vdb_out, f, cli.frames);
-            write_vdb_from_engine(&engine, &path, par.flame_threshold, par.domain())?;
+            write_vdb_from_engine(&engine, &path, &par)?;
             if f % 20 == 0 || f + 1 == cli.frames {
                 eprintln!(
                     "vdb frame {}/{} -> {} ({:.1}s elapsed)",
@@ -1849,12 +1961,7 @@ impl Runtime {
             let dir = params::user_exports_dir();
             let _ = std::fs::create_dir_all(&dir);
             let path = dir.join(format!("volumetric_{}.vdb", stamp()));
-            match write_vdb_from_engine(
-                &self.engine,
-                &path,
-                self.app.params.flame_threshold,
-                self.app.params.domain(),
-            ) {
+            match write_vdb_from_engine(&self.engine, &path, &self.app.params) {
                 Ok(()) => {
                     self.app.status = format!("OpenVDB exported: {}", path.display());
                 }
@@ -2496,7 +2603,7 @@ fn main() {
 mod tests {
     use super::{
         Cli, adaptive_scale_floor, apply_set_overrides, camera_from_cli, encode_tga,
-        load_camera_file,
+        load_camera_file, swizzle_velocity,
     };
     use crate::camera::{Camera, CameraFile};
     use crate::params::Params;
@@ -2536,6 +2643,17 @@ mod tests {
         let mut p = Params::default();
         apply_set_overrides(&mut p, &["loop_frames=90".to_string()]).expect("loop override");
         assert_eq!(p.loop_frames, 90);
+    }
+
+    #[test]
+    fn velocity_swizzle_matches_axis_presets() {
+        // Pure up-draught in sim space (vy dominant, as in a plume):
+        // Blender Z-up file must show it as +velocity_z with ~no y;
+        // Y-up keeps it as +velocity_y. Sign of z flips into file y.
+        assert_eq!(swizzle_velocity(0.0, 3.0, 0.0, false), (0.0, 0.0, 3.0));
+        assert_eq!(swizzle_velocity(0.0, 3.0, 0.0, true), (0.0, 3.0, 0.0));
+        assert_eq!(swizzle_velocity(1.0, 2.0, 3.0, false), (1.0, -3.0, 2.0));
+        assert_eq!(swizzle_velocity(1.0, 2.0, 3.0, true), (1.0, 2.0, 3.0));
     }
 
     #[test]
