@@ -562,6 +562,69 @@ pub struct Params {
     /// Default 0 reproduces the legacy keep-all-positive behaviour.
     #[serde(default)]
     pub vdb_threshold: f32,
+    // ---- render passes & channel packing (issue #16) ----
+    /// Render pass selector: "beauty" (default, legacy tonemapped
+    /// output), "depth" (transmittance-weighted mean distance,
+    /// normalised by the domain intersection segment), "smoke_mask"
+    /// / "flame_mask" (1 − exp(−channel optical depth)), "emissive"
+    /// (flame-only radiance through the beauty exposure/ACES path),
+    /// or "temperature" (absorption-weighted mean temperature / 2).
+    /// Scalar passes bypass exposure/tonemap; unknown names clamp to
+    /// "beauty".
+    #[serde(default = "default_render_pass")]
+    pub render_pass: String,
+    /// RGBA channel packing (phase 2): per-channel source names —
+    /// "off", "depth", "smoke_mask", "flame_mask", "temperature" or
+    /// "alpha" (volume coverage). Missing entries are off (rgb = 0,
+    /// alpha = 1). Empty = packing off. At most 4 entries.
+    #[serde(default)]
+    pub pass_pack: Vec<String>,
+}
+
+/// Selectable render pass names (issue #16), beauty first.
+pub const RENDER_PASSES: [&str; 6] = [
+    "beauty",
+    "depth",
+    "smoke_mask",
+    "flame_mask",
+    "emissive",
+    "temperature",
+];
+
+/// Packable scalar channel source names (issue #16 phase 2).
+pub const PASS_CHANNELS: [&str; 6] = [
+    "off",
+    "depth",
+    "smoke_mask",
+    "flame_mask",
+    "temperature",
+    "alpha",
+];
+
+/// Numeric pass id for the render uniform (mirrors render.wgsl).
+pub fn render_pass_id_for(name: &str) -> u32 {
+    match name {
+        "depth" => 1,
+        "smoke_mask" => 2,
+        "flame_mask" => 3,
+        "emissive" => 4,
+        "temperature" => 5,
+        _ => 0,
+    }
+}
+
+/// Numeric channel-source id for the render uniform (mirrors
+/// render.wgsl `pickChannel`): 0 off, 1 depth, 2 smoke, 3 flame,
+/// 4 temperature, 5 alpha. Unknown names are off.
+pub fn pass_channel_id_for(name: &str) -> u32 {
+    match name {
+        "depth" => 1,
+        "smoke_mask" => 2,
+        "flame_mask" => 3,
+        "temperature" => 4,
+        "alpha" => 5,
+        _ => 0,
+    }
 }
 
 fn v3(x: f32, y: f32, z: f32) -> [f32; 3] {
@@ -594,6 +657,10 @@ fn default_vdb_axis() -> String {
 
 fn default_vdb_unit_scale() -> f32 {
     1.0
+}
+
+fn default_render_pass() -> String {
+    "beauty".to_string()
 }
 
 fn default_custom_fire_colors() -> [[f32; 3]; 5] {
@@ -666,6 +733,8 @@ impl Default for Params {
             vdb_velocity: false,
             vdb_unit_scale: default_vdb_unit_scale(),
             vdb_threshold: 0.0,
+            render_pass: default_render_pass(),
+            pass_pack: Vec::new(),
         }
     }
 }
@@ -805,6 +874,20 @@ impl Params {
             self.vdb_threshold = 0.0;
         }
         self.vdb_threshold = self.vdb_threshold.clamp(0.0, 1.0);
+        // Render pass / packing (issue #16): unknown pass falls back
+        // to beauty; packing keeps only known channel names (max 4).
+        if !RENDER_PASSES.contains(&self.render_pass.as_str()) {
+            self.render_pass = default_render_pass();
+        }
+        self.pass_pack
+            .retain(|c| PASS_CHANNELS.contains(&c.as_str()));
+        self.pass_pack.truncate(4);
+    }
+
+    /// Numeric id of the selected render pass for the render uniform
+    /// (issue #16); sanitized like `domain()` for GUI edits.
+    pub fn render_pass_id(&self) -> u32 {
+        render_pass_id_for(&self.render_pass)
     }
 
     /// True when the VDB export transform is the identity-rotation
@@ -1701,6 +1784,68 @@ mod tests {
         assert_eq!(q.vdb_threshold, 1.0);
         q.vdb_unit_scale = f32::NAN;
         assert_eq!(q.vdb_unit_scale_sanitized(), 1.0);
+    }
+
+    #[test]
+    fn render_pass_and_pack_roundtrip_legacy_and_clamp() {
+        // Id mapping mirrors render.wgsl.
+        assert_eq!(render_pass_id_for("beauty"), 0);
+        assert_eq!(render_pass_id_for("depth"), 1);
+        assert_eq!(render_pass_id_for("smoke_mask"), 2);
+        assert_eq!(render_pass_id_for("flame_mask"), 3);
+        assert_eq!(render_pass_id_for("emissive"), 4);
+        assert_eq!(render_pass_id_for("temperature"), 5);
+        assert_eq!(render_pass_id_for("banana"), 0);
+        assert_eq!(pass_channel_id_for("off"), 0);
+        assert_eq!(pass_channel_id_for("depth"), 1);
+        assert_eq!(pass_channel_id_for("alpha"), 5);
+        assert_eq!(
+            pass_channel_id_for("emissive"),
+            0,
+            "emissive is not packable"
+        );
+        // Round-trip.
+        let mut p = Params::default();
+        p.render_pass = "depth".into();
+        p.pass_pack = vec![
+            "depth".into(),
+            "flame_mask".into(),
+            "smoke_mask".into(),
+            "alpha".into(),
+        ];
+        let back = Params::from_json(&p.to_json()).expect("pass JSON");
+        assert_eq!(back.render_pass_id(), 1);
+        assert_eq!(back.pass_pack.len(), 4);
+        // Legacy JSON without the fields defaults to beauty/unpacked.
+        let mut value: serde_json::Value = serde_json::from_str(&p.to_json()).unwrap();
+        let obj = value.as_object_mut().unwrap();
+        obj.remove("render_pass");
+        obj.remove("pass_pack");
+        let back = Params::from_json(&value.to_string()).expect("legacy JSON");
+        assert_eq!(back.render_pass, "beauty");
+        assert!(back.pass_pack.is_empty());
+        // Clamp: unknown pass -> beauty; pack filters unknowns, max 4.
+        let mut q = Params::default();
+        q.render_pass = "banana".into();
+        q.pass_pack = vec![
+            "depth".into(),
+            "banana".into(),
+            "alpha".into(),
+            "off".into(),
+            "temperature".into(),
+            "flame_mask".into(),
+        ];
+        q.clamp();
+        assert_eq!(q.render_pass, "beauty");
+        assert_eq!(
+            q.pass_pack,
+            vec![
+                "depth".to_string(),
+                "alpha".to_string(),
+                "off".to_string(),
+                "temperature".to_string()
+            ]
+        );
     }
 
     #[test]

@@ -61,6 +61,8 @@ struct Cli {
     vdb_velocity: bool,
     vdb_unit_scale: Option<f32>,
     vdb_threshold: Option<f32>,
+    pass: Option<String>,
+    pack: Option<Vec<String>>,
 }
 
 impl Default for Cli {
@@ -97,6 +99,8 @@ impl Default for Cli {
             vdb_velocity: false,
             vdb_unit_scale: None,
             vdb_threshold: None,
+            pass: None,
+            pack: None,
         }
     }
 }
@@ -166,6 +170,15 @@ OPTIONS:
                                    0.01 = centimetres; default 1)
   --vdb-threshold <F>              VDB near-empty threshold 0..1 (values
                                    below are written as 0; default 0)
+  --pass <NAME>                    Render pass: beauty (default), depth,
+                                   smoke_mask, flame_mask, emissive or
+                                   temperature (scalar passes are raw
+                                   0..1, no tonemap)
+  --pack <LIST>                    Pack scalar channels into RGBA,
+                                   comma-separated (max 4), e.g.
+                                   --pack depth,flame_mask,smoke_mask,alpha;
+                                   channels: off, depth, smoke_mask,
+                                   flame_mask, temperature, alpha
   -h, --help                       Show this help
 ";
 
@@ -299,6 +312,30 @@ fn parse_cli() -> Result<Cli, String> {
             }
             "--set" => cli.sets.push(next_val(&args, &mut i, a)?),
             "--transparent" => cli.transparent = true,
+            "--pass" => {
+                let v = next_val(&args, &mut i, a)?;
+                if !params::RENDER_PASSES.contains(&v.as_str()) {
+                    return Err(format!(
+                        "bad --pass '{v}' (expected beauty, depth, smoke_mask, flame_mask, emissive or temperature)"
+                    ));
+                }
+                cli.pass = Some(v);
+            }
+            "--pack" => {
+                let v = next_val(&args, &mut i, a)?;
+                let channels: Vec<String> = v.split(',').map(|s| s.trim().to_string()).collect();
+                if channels.len() > 4
+                    || channels
+                        .iter()
+                        .any(|c| !params::PASS_CHANNELS.contains(&c.as_str()))
+                {
+                    return Err(format!(
+                        "bad --pack '{v}' (expected up to 4 of: {})",
+                        params::PASS_CHANNELS.join(", ")
+                    ));
+                }
+                cli.pack = Some(channels);
+            }
             "--vdb-out" => cli.vdb_out = Some(PathBuf::from(next_val(&args, &mut i, a)?)),
             "--vdb-axis" => {
                 let v = next_val(&args, &mut i, a)?;
@@ -1207,6 +1244,13 @@ fn run_headless(cli: Cli) -> Result<(), String> {
     }
     if let Some(t) = cli.vdb_threshold {
         par.vdb_threshold = t;
+    }
+    // Explicit pass/pack win over preset and --set (issue #16).
+    if let Some(p) = &cli.pass {
+        par.render_pass = p.clone();
+    }
+    if let Some(pack) = &cli.pack {
+        par.pass_pack = pack.clone();
     }
     par.clamp();
     let steps_override = cli.steps.map(|s| s.clamp(16, 384));

@@ -305,6 +305,8 @@ impl AppState {
                 self.params.fps,
                 self.params.loop_frames,
                 self.params.show_object_outlines,
+                self.params.render_pass.clone(),
+                self.params.pass_pack.clone(),
             );
             self.params = p.params.clone();
             self.params.transparent_background = prefs.0;
@@ -318,6 +320,8 @@ impl AppState {
             self.params.fps = prefs.8;
             self.params.loop_frames = prefs.9;
             self.params.show_object_outlines = prefs.10;
+            self.params.render_pass = prefs.11;
+            self.params.pass_pack = prefs.12;
             self.seed_input = self.params.seed.to_string();
             self.active_preset = p.name.clone();
             self.pending_reset = true;
@@ -344,6 +348,20 @@ fn section(ui: &mut egui::Ui, title: &str, sub: &str, add: impl FnOnce(&mut egui
     add(ui);
     ui.add_space(6.0);
     ui.separator();
+}
+
+/// Display label for render-pass / pack-channel names (issue #16).
+fn pass_label(name: &str) -> &'static str {
+    match name {
+        "depth" => "Depth",
+        "smoke_mask" => "Smoke mask",
+        "flame_mask" => "Flame mask",
+        "emissive" => "Emissive",
+        "temperature" => "Temperature",
+        "alpha" => "Alpha (coverage)",
+        "off" => "Off",
+        _ => "Beauty",
+    }
 }
 
 fn slider_f32(ui: &mut egui::Ui, label: &str, value: &mut f32, range: (f32, f32), suffix: &str) {
@@ -2043,6 +2061,59 @@ pub fn draw(
                                 &mut state.params.camera_fov_deg,
                                 (10.0, 120.0),
                                 "°",
+                            );
+                            // Render pass + channel packing (issue #16):
+                            // pack overrides the pass when active.
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("Render pass")
+                                        .color(TEXT_MAIN)
+                                        .size(12.5),
+                                );
+                                egui::ComboBox::from_id_salt("render_pass")
+                                    .selected_text(pass_label(&state.params.render_pass))
+                                    .show_ui(ui, |ui| {
+                                        for p in crate::params::RENDER_PASSES {
+                                            ui.selectable_value(
+                                                &mut state.params.render_pass,
+                                                p.to_string(),
+                                                pass_label(p),
+                                            );
+                                        }
+                                    });
+                            });
+                            while state.params.pass_pack.len() < 4 {
+                                state.params.pass_pack.push("off".to_string());
+                            }
+                            for (i, ch) in ["R", "G", "B", "A"].iter().enumerate() {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(format!("Pack {ch}"))
+                                            .color(TEXT_MAIN)
+                                            .size(12.5),
+                                    );
+                                    egui::ComboBox::from_id_salt(format!("pass_pack_{i}"))
+                                        .selected_text(pass_label(
+                                            &state.params.pass_pack[i].clone(),
+                                        ))
+                                        .show_ui(ui, |ui| {
+                                            for c in crate::params::PASS_CHANNELS {
+                                                ui.selectable_value(
+                                                    &mut state.params.pass_pack[i],
+                                                    c.to_string(),
+                                                    pass_label(c),
+                                                );
+                                            }
+                                        });
+                                });
+                            }
+                            while state.params.pass_pack.last().is_some_and(|c| c == "off") {
+                                state.params.pass_pack.pop();
+                            }
+                            ui.label(
+                                RichText::new("Scalar passes/packed channels are raw 0..1 (no tonemap); packing overrides the pass. All off = beauty.")
+                                    .color(TEXT_MUTED)
+                                    .size(11.0),
                             );
                             // Camera file import/export (issue #19 phase 2):
                             // direct IO in draw — camera + params in scope.

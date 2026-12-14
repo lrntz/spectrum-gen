@@ -68,6 +68,14 @@ struct RenderUniform {
     point_meta: [f32; 4],
     /// 2 vec4 rows per point light: [pos.xyz, intensity] [color.rgb, range].
     point_lights: [[f32; 4]; MAX_POINT_LIGHTS * 2],
+    /// Render pass / packing output selector (issue #16/#17), trailing
+    /// append: x = pass id (0 beauty, 1 depth, 2 smoke mask, 3 flame
+    /// mask, 4 emissive, 5 temperature), y = pack mode (0/1),
+    /// z = linear HDR pre-tonemap (issue #17 EXR), w spare.
+    pass_cfg: [f32; 4],
+    /// Packed channel sources (issue #16 phase 2): pass_channel_id
+    /// per output channel r/g/b/a (0 = off). All zero when unpacked.
+    pack_ch: [f32; 4],
 }
 
 fn write_uniform<T>(queue: &wgpu::Queue, buffer: &wgpu::Buffer, value: &T) {
@@ -1283,6 +1291,40 @@ impl Engine {
             sun_dir: [sun_unit[0], sun_unit[1], sun_unit[2], 0.0],
             point_meta: [point_count as f32, 0.0, 0.0, 0.0],
             point_lights: point_rows,
+            // Issue #16/#17: pass id + pack mode; linear_hdr (z) is
+            // packed by the EXR path (encode_volume_exr), 0 here.
+            pass_cfg: [
+                params.render_pass_id() as f32,
+                if params.pass_pack.is_empty() {
+                    0.0
+                } else {
+                    1.0
+                },
+                0.0,
+                0.0,
+            ],
+            pack_ch: [
+                params
+                    .pass_pack
+                    .first()
+                    .map(|c| crate::params::pass_channel_id_for(c) as f32)
+                    .unwrap_or(0.0),
+                params
+                    .pass_pack
+                    .get(1)
+                    .map(|c| crate::params::pass_channel_id_for(c) as f32)
+                    .unwrap_or(0.0),
+                params
+                    .pass_pack
+                    .get(2)
+                    .map(|c| crate::params::pass_channel_id_for(c) as f32)
+                    .unwrap_or(0.0),
+                params
+                    .pass_pack
+                    .get(3)
+                    .map(|c| crate::params::pass_channel_id_for(c) as f32)
+                    .unwrap_or(0.0),
+            ],
         };
         write_uniform(&self.queue, &self.render_uniform, &uniform);
         self.frame_index = self.frame_index.wrapping_add(1);
@@ -2183,11 +2225,14 @@ mod tests {
     /// so existing offsets stay.
     #[test]
     fn render_uniform_layout_matches_wgsl() {
-        assert_eq!(std::mem::size_of::<RenderUniform>(), 416);
+        assert_eq!(std::mem::size_of::<RenderUniform>(), 448);
         assert_eq!(std::mem::offset_of!(RenderUniform, sun_dir), 256);
         assert_eq!(std::mem::offset_of!(RenderUniform, misc), 160);
         assert_eq!(std::mem::offset_of!(RenderUniform, point_meta), 272);
         assert_eq!(std::mem::offset_of!(RenderUniform, point_lights), 288);
+        // Trailing append (issue #16): pass_cfg then pack_ch.
+        assert_eq!(std::mem::offset_of!(RenderUniform, pass_cfg), 416);
+        assert_eq!(std::mem::offset_of!(RenderUniform, pack_ch), 432);
     }
 
     #[test]

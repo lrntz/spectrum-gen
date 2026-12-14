@@ -25,6 +25,13 @@ struct RenderU {
     pointMeta: vec4<f32>,  // x: active point-light count, yzw spare
     // 4 point lights x 2 rows: [pos.xyz, intensity] [color.rgb, range]
     pointLights: array<vec4<f32>, 8>,
+    // Issue #16/#17 (trailing append): x pass id (0 beauty, 1 depth,
+    // 2 smoke mask, 3 flame mask, 4 emissive, 5 temperature),
+    // y pack mode, z linear HDR (pre-tonemap, EXR), w spare.
+    passCfg: vec4<f32>,
+    // Packed channel sources r/g/b/a (0 off, 1 depth, 2 smoke mask,
+    // 3 flame mask, 4 temperature, 5 alpha coverage).
+    packCh: vec4<f32>,
 }
 
 @group(0) @binding(0) var<uniform> u: RenderU;
@@ -189,6 +196,18 @@ fn sort3(v: vec3<f32>) -> vec3<f32> {
 }
 fn uvwDist(x: f32) -> f32 { return min(x, 1.0 - x); }
 
+// Packed-channel source pick (issue #16 phase 2). Scalar values only;
+// emissive is a standalone pass, not a pack source.
+fn pickChannel(id: f32, depth: f32, smoke: f32, flame: f32, temp: f32, alpha: f32) -> f32 {
+    let i = u32(id + 0.5);
+    if (i == 1u) { return depth; }
+    if (i == 2u) { return smoke; }
+    if (i == 3u) { return flame; }
+    if (i == 4u) { return temp; }
+    if (i == 5u) { return alpha; }
+    return 0.0;
+}
+
 @fragment
 fn fs_main(@builtin(position) fragPos: vec4<f32>) -> @location(0) vec4<f32> {
     let res = u.viewport.xy;
@@ -212,6 +231,15 @@ fn fs_main(@builtin(position) fragPos: vec4<f32>) -> @location(0) vec4<f32> {
 
     var col = vec3<f32>(0.0);
     var trans = 1.0;
+    // Pass accumulators (issue #16). Only fed when a non-beauty pass
+    // or packing is selected, so the beauty path is bit-identical.
+    let wantPass = u.passCfg.x > 0.5 || u.passCfg.y > 0.5;
+    var wSum = 0.0;
+    var wDist = 0.0;
+    var wTemp = 0.0;
+    var tauSmoke = 0.0;
+    var tauFlame = 0.0;
+    var flameCol = vec3<f32>(0.0);
 
     let hit = boxIntersect(ro, rd, domain);
     var tNear = max(hit.x, 0.0);
@@ -303,6 +331,20 @@ fn fs_main(@builtin(position) fragPos: vec4<f32>) -> @location(0) vec4<f32> {
                         + fc * (u.fireB.y * clamp(tempF, 0.0, 1.0) * 0.85);
                     emission += lit * dSmoke * 1.05;
                     col += trans * emission * segLen * exp(-sigma * segLen * 0.5);
+                    if (wantPass) {
+                        // Absorbed-fraction weight at this segment,
+                        // per-channel optical depths (sigma split as
+                        // composed above), weighted distance/temp, and
+                        // the flame-only radiance (emissive pass).
+                        let wgt = trans * (1.0 - exp(-sigma * segLen));
+                        wSum += wgt;
+                        wDist += wgt * (t + segLen * 0.5);
+                        wTemp += wgt * tempF;
+                        tauSmoke += dSmoke * u.fireB.x * 1.7 * segLen;
+                        tauFlame += dFlame * 2.6 * segLen;
+                        let flameEmission = fc * dFlame * u.fireA.x * 1.15;
+                        flameCol += trans * flameEmission * segLen * exp(-sigma * segLen * 0.5);
+                    }
                     trans *= exp(-sigma * segLen);
                 }
             }
@@ -328,6 +370,50 @@ fn fs_main(@builtin(position) fragPos: vec4<f32>) -> @location(0) vec4<f32> {
         let eOut = clamp((ro + rd * tFar) / domain, vec3<f32>(0.0), vec3<f32>(1.0));
         let g = max(edgeGlow(eIn), edgeGlow(eOut));
         out += vec3<f32>(0.10, 0.35, 0.55) * g * 0.7 * trans;
+    }
+
+    // Render passes & channel packing (issue #16). Beauty (passCfg.x
+    // = 0, pack off) falls through to the legacy exposure/ACES path
+    // below untouched. Scalar passes/packed channels are raw 0..1
+    // values (no exposure/tonemap), alpha = 1 except a packed alpha
+    // channel, which carries coverage. Depth is the absorbed-fraction
+    // weighted mean distance along the ray, normalised by the domain
+    // intersection segment (0 at the entry face, 1 at exit; 0 where
+    // the ray absorbs nothing). Masks saturate where the marcher's
+    // early exit (trans < 0.02) truncates the optical-depth sums.
+    {
+        let segRange = max(tFar - tNear, 1e-4);
+        let depthVal = select(0.0, clamp((wDist / wSum - tNear) / segRange, 0.0, 1.0), wSum > 1e-6);
+        let tempVal = select(0.0, clamp((wTemp / wSum) * 0.5, 0.0, 1.0), wSum > 1e-6);
+        let smokeVal = 1.0 - exp(-tauSmoke);
+        let flameVal = 1.0 - exp(-tauFlame);
+        let alphaVal = clamp(1.0 - trans, 0.0, 1.0);
+        if (u.passCfg.y > 0.5) {
+            let aOut = select(1.0, pickChannel(u.packCh.w, depthVal, smokeVal, flameVal, tempVal, alphaVal), u32(u.packCh.w + 0.5) != 0u);
+            return vec4<f32>(
+                pickChannel(u.packCh.x, depthVal, smokeVal, flameVal, tempVal, alphaVal),
+                pickChannel(u.packCh.y, depthVal, smokeVal, flameVal, tempVal, alphaVal),
+                pickChannel(u.packCh.z, depthVal, smokeVal, flameVal, tempVal, alphaVal),
+                aOut,
+            );
+        }
+        let passId = u32(u.passCfg.x + 0.5);
+        if (passId == 1u) { return vec4<f32>(depthVal); }
+        if (passId == 2u) { return vec4<f32>(smokeVal); }
+        if (passId == 3u) { return vec4<f32>(flameVal); }
+        if (passId == 5u) { return vec4<f32>(tempVal); }
+        if (passId == 4u) {
+            // Emissive: flame-only radiance, beauty exposure + ACES,
+            // no background/floor/bounds. Alpha = 1 (opaque pass).
+            var eo = flameCol * u.detailBg.y;
+            let a = 2.51;
+            let b = 0.03;
+            let c = 2.43;
+            let d = 0.59;
+            let e = 0.14;
+            eo = clamp((eo * (a * eo + b)) / (eo * (c * eo + d) + e), vec3<f32>(0.0), vec3<f32>(1.0));
+            return vec4<f32>(eo, 1.0);
+        }
     }
 
     // Exposure + ACES-ish filmic tonemap + gentle vignette (SKIPPED when
