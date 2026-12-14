@@ -7,9 +7,9 @@
 > Current status, proof, and perf numbers live only in `DEVELOPMENT_LOG.md`.
 > All items below are `[planned]` until ticked by a verified log entry.
 
-- **Status:** [in-progress] - v0.11.0 on main (M0-M2 done, M3-M5
-  partial with timeline authoring, M6 in progress; release pending owner
-  review); proof in `DEVELOPMENT_LOG.md`
+- **Status:** [in-progress] - v0.11.0 shipped 2026-12-14 (M0-M2 done,
+  M3-M5 partial with timeline authoring, M6 in progress); proof in
+  `DEVELOPMENT_LOG.md`
 - **Started:** 2026-12-11
 - **Stack (target):** Rust · wgpu (Vulkan/Metal/DX12) · winit + egui · WGSL compute
 - **Audience:** future agents/models and human contributors. Read this first,

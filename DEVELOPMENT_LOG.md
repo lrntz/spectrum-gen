@@ -5,7 +5,7 @@ Newest first. Each entry: what changed, why, and how it was verified.
 
 ---
 
-## 2026-12-14 — v0.11.0 follow-up (unreleased): every numeric property keyframeable
+## 2026-12-14 — v0.11.0 follow-up (included in v0.11.0): every numeric property keyframeable
 
 Owner follow-up on #12: keyframing was reachable from the Animation
 panel but K buttons only existed on emitter Rate and Flame intensity.
@@ -62,7 +62,7 @@ default and static scenes are unchanged.
   Default all-8 preset hash gate is unchanged by construction (empty
   tracks) and will be re-run with the final package.
 
-## 2026-12-14 — v0.11.0 (on main, release pending owner review): timeline authoring — path emitters, keyframes, seamless looping
+## 2026-12-14 — v0.11.0 (shipped 2026-12-14): timeline authoring — path emitters, keyframes, seamless looping
 
 Batch from #8, #11, #12 and the #34 bug. All defaults (including
 all 8 shipped preset files) render byte-identically to v0.10.0:
@@ -127,8 +127,8 @@ SHA256 for every preset snapshot (warmup 300, 640×360, same GPU).
   `--path-key` documented in `--help`; `--set loop_mode=...` works;
   preset-switch preservation tuple now includes loop mode/blend.
   Presets regenerated with `--dump-preset all` (new fields
-  explicit; no scene changes). Version 0.11.0; tag withheld pending
-  owner review.
+  explicit; no scene changes). Version 0.11.0 tagged and published to
+  GitHub Releases with Windows/Linux/macOS artifacts.
 
 **Verified**: `cargo test` 99/99 (87 baseline + 12 new), `cargo fmt
 --all -- --check` clean, `cargo clippy --all-targets --all-features
