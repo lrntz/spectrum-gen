@@ -5,7 +5,7 @@ Newest first. Each entry: what changed, why, and how it was verified.
 
 ---
 
-## 2026-12-14 — v0.11.1 follow-up (pending owner review): inspector border follows the panel edge
+## 2026-12-14 — v0.11.1 follow-up (included in v0.11.1): inspector border follows the panel edge
 
 Owner follow-up with a screenshot crop: a vertical border line
 ran ~26 logical px inside the inspector, slicing the first
@@ -51,9 +51,10 @@ partially-eaten glyphs at the scroll bottom (status bar now
 tiles below the panel). `cargo test` 100/101 (same
 pre-existing CRLF preset-index failure); fmt/clippy clean.
 Package rebuilt: `builds/spectrum-v0.11.1-windows-x64.zip`.
-Still no tag/release pending owner test.
+Tagged v0.11.1 and published to GitHub Releases with
+Windows/Linux/macOS artifacts after owner test.
 
-## 2026-12-14 — v0.11.1 (on main, release pending owner review): compact inspector
+## 2026-12-14 — v0.11.1 (shipped 2026-12-14): compact inspector
 
 Owner report: the properties (right inspector) panel was too wide
 and crowded the viewport. After fetching v0.11.0 (49 commits),
