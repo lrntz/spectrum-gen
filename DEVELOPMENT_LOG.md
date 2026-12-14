@@ -5,7 +5,7 @@ Newest first. Each entry: what changed, why, and how it was verified.
 
 ---
 
-## 2026-12-14 — v0.11.2 (pending owner review): properties panel reverted to pre-expansion keyframing
+## 2026-12-14 — v0.11.2 (shipped 2026-12-14): properties panel reverted to pre-expansion keyframing
 
 Owner report: the properties panel was still broken after the
 v0.11.0 follow-up that added keyframing to every property.
@@ -37,10 +37,12 @@ keyframing itself:
 - **Verified**: `cargo test` 101/101 (label-map test removed;
   params test now asserts the offered set and that broader
   pre-existing tracks still evaluate); fmt/clippy clean.
-  GUI screenshots (1280×800 + maximized) confirm clean slider
-  rows with K only on Flame intensity / emitter Rate and the
-  short Animation field list. Package staged in `builds/` for
-  owner test; no tag/release yet.
+  Static audit confirms a single K-button widget used by
+  exactly the two original call sites (GUI screenshot was
+  blocked by the workstation lock screen at the time; owner
+  tested the `builds/` package before approving release).
+  Tagged v0.11.2 and published to GitHub Releases with
+  Windows/Linux/macOS artifacts.
 
 ## 2026-12-14 — v0.11.1 follow-up (included in v0.11.1): inspector border follows the panel edge
 

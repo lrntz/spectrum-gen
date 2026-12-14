@@ -7,7 +7,7 @@
 > Current status, proof, and perf numbers live only in `DEVELOPMENT_LOG.md`.
 > All items below are `[planned]` until ticked by a verified log entry.
 
-- **Status:** [in-progress] - v0.11.1 shipped 2026-12-14 (M0-M2 done,
+- **Status:** [in-progress] - v0.11.2 shipped 2026-12-14 (M0-M2 done,
   M3-M5 partial with timeline authoring, M6 in progress); proof in
   `DEVELOPMENT_LOG.md`
 - **Started:** 2026-12-11
