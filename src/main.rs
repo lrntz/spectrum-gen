@@ -2881,13 +2881,16 @@ impl Runtime {
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
 
-        // Viewport rect in physical pixels.
+        // Viewport rect in physical pixels, snapped by edges (not by
+        // origin+size): min edges round, max edges floor, so the blit
+        // can never spill past the inspector border at any scale
+        // factor and the engine scissor truncations become exact.
         let ppp = self.window.scale_factor() as f32;
         let vr = self.app.viewport_rect;
-        let vx = (vr.min.x * ppp).max(0.0);
-        let vy = (vr.min.y * ppp).max(0.0);
-        let vw = (vr.width() * ppp).max(1.0);
-        let vh = (vr.height() * ppp).max(1.0);
+        let vx = (vr.min.x * ppp).round().max(0.0);
+        let vy = (vr.min.y * ppp).round().max(0.0);
+        let vw = ((vr.max.x * ppp).floor() - vx).max(1.0);
+        let vh = ((vr.max.y * ppp).floor() - vy).max(1.0);
         let scale = self.effective_scale.clamp(0.25, 2.5);
         let ow = ((vw * scale) as u32).max(1);
         let oh = ((vh * scale) as u32).max(1);

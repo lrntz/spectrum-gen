@@ -150,10 +150,11 @@ pub struct AppState {
     pub pending_reset: bool,
     /// Logical-pixel rect of the central viewport (from last egui frame).
     pub viewport_rect: egui::Rect,
-    /// Content rect of the right inspector this frame. The central
-    /// viewport is clamped to its left edge so overlays (view gizmo)
-    /// can never paint over the inspector.
-    pub inspector_rect: egui::Rect,
+    /// Allocated outer left edge (logical px) of the right inspector
+    /// this frame, captured at panel entry. The central viewport is
+    /// clamped to it so the volume blit and overlays (view gizmo)
+    /// end exactly where the panel begins, for the full height.
+    pub inspector_panel_left: f32,
     pub frame_times: Vec<f32>,
     pub status: String,
     pub sequence_frames: u32,
@@ -238,6 +239,10 @@ pub fn apply_style(ctx: &egui::Context) {
     visuals.widgets.open.bg_fill = Color32::from_rgb(0x2A, 0x33, 0x45);
     visuals.menu_corner_radius = CornerRadius::same(8);
     visuals.window_corner_radius = CornerRadius::same(10);
+    // No inset indent-guide lines: in the narrow inspector they sit
+    // right against label first letters and read as a stray border
+    // slicing the text. The panel separator is the only border.
+    visuals.indent_has_left_vline = false;
     ctx.set_visuals(visuals);
 
     let mut style = (*ctx.style_of(egui::Theme::Dark)).clone();
@@ -247,6 +252,9 @@ pub fn apply_style(ctx: &egui::Context) {
     // Compact slider rail (egui default 100) so the inspector can be
     // narrower without squeezing the value readout or the K button.
     style.spacing.slider_width = 64.0;
+    // No scroll-area edge fades: the gradient washes out the
+    // partially-visible row at the panel's bottom edge.
+    style.spacing.scroll.fade.strength = 0.0;
     style
         .text_styles
         .insert(egui::TextStyle::Heading, egui::FontId::proportional(20.0));
@@ -287,7 +295,7 @@ impl AppState {
             playing: true,
             pending_reset: false,
             viewport_rect: egui::Rect::from_min_size(egui::pos2(0.0, 0.0), Vec2::new(800.0, 500.0)),
-            inspector_rect: egui::Rect::NOTHING,
+            inspector_panel_left: f32::NAN,
             frame_times: Vec::with_capacity(180),
             status: "Ready".to_string(),
             sequence_frames: 120,
@@ -1542,6 +1550,107 @@ pub fn draw(
             });
         });
 
+    // ---------- bottom status bar ----------
+    // Shown before the side panels on purpose: egui allocates panels
+    // in show order, so bars first means the side panels tile against
+    // the status bar instead of this frame's fill overshooting into
+    // them (it covered the inspector's bottom-row first letters).
+    egui::Panel::bottom("statusbar")
+        .frame(
+            egui::Frame::new()
+                .fill(PANEL_BG)
+                .inner_margin(egui::Margin::symmetric(14, 6)),
+        )
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                // FPS graph
+                let (rect, _resp) =
+                    ui.allocate_exact_size(Vec2::new(150.0, 22.0), egui::Sense::hover());
+                let painter = ui.painter();
+                painter.rect_filled(
+                    rect,
+                    CornerRadius::same(4),
+                    Color32::from_rgb(0x0B, 0x0E, 0x14),
+                );
+                let n = state.frame_times.len();
+                if n > 1 {
+                    let mut pts = Vec::with_capacity(n);
+                    for (i, dt) in state.frame_times.iter().enumerate() {
+                        let x = rect.left() + rect.width() * (i as f32 / (n - 1) as f32);
+                        let y = rect.bottom() - (dt * 240.0).clamp(1.0, rect.height() - 2.0);
+                        pts.push(egui::pos2(x, y));
+                    }
+                    painter.add(egui::Shape::line(pts, egui::Stroke::new(1.5, ACCENT)));
+                    // 60fps guide line (16.7ms)
+                    let gy = rect.bottom() - (0.0167f32 * 240.0f32).clamp(1.0, rect.height() - 2.0);
+                    painter.line_segment(
+                        [egui::pos2(rect.left(), gy), egui::pos2(rect.right(), gy)],
+                        egui::Stroke::new(1.0, Color32::from_rgb(0x3A, 0x44, 0x55)),
+                    );
+                }
+                // Status messages (export progress/errors, saves) —
+                // always visible here; previously buried at the bottom
+                // of the scrolling left panel (#21 follow-up).
+                if !state.status.is_empty() && state.status != "Ready" {
+                    ui.label(
+                        RichText::new(&state.status)
+                            .color(Color32::from_rgb(0x9F, 0xC8, 0x8F))
+                            .size(12.0),
+                    );
+                    ui.separator();
+                }
+                ui.label(
+                    RichText::new(format!("{:.0} fps · {:.1} ms", perf.fps, perf.frame_ms))
+                        .color(TEXT_MAIN)
+                        .size(12.0),
+                );
+                ui.label(
+                    RichText::new(format!("sim {:.1} ms cpu", perf.sim_cpu_ms))
+                        .color(TEXT_MUTED)
+                        .size(12.0),
+                );
+                ui.label(
+                    RichText::new(format!(
+                        "grid {}³ · {} steps",
+                        perf.grid_res, perf.effective_steps
+                    ))
+                    .color(TEXT_MUTED)
+                    .size(12.0),
+                );
+                match (perf.gpu_sim_ms, perf.gpu_render_ms) {
+                    (Some(s), Some(r)) => {
+                        ui.label(
+                            RichText::new(format!("GPU sim {s:.1}ms · render {r:.1}ms"))
+                                .color(TEXT_MUTED)
+                                .size(12.0),
+                        );
+                    }
+                    _ => {
+                        ui.label(RichText::new("GPU —").color(TEXT_MUTED).size(12.0));
+                    }
+                }
+                if perf.cpu_percent > 0.0 || perf.ram_mb > 0.0 {
+                    ui.label(
+                        RichText::new(format!(
+                            "CPU {:.0}% · RAM {:.0}MB · VRAM ~{:.0}MB",
+                            perf.cpu_percent, perf.ram_mb, perf.vram_mb_est
+                        ))
+                        .color(TEXT_MUTED)
+                        .size(12.0),
+                    );
+                } else {
+                    ui.label(
+                        RichText::new(format!("VRAM ~{:.0}MB", perf.vram_mb_est))
+                            .color(TEXT_MUTED)
+                            .size(12.0),
+                    );
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(RichText::new(&perf.gpu_name).color(TEXT_MUTED).size(12.0));
+                });
+            });
+        });
+
     // ---------- left panel: presets + transport + export ----------
     egui::Panel::left("left")
         .resizable(true)
@@ -1916,7 +2025,10 @@ pub fn draw(
         });
 
     // ---------- right inspector ----------
+    // show_separator_line(false): egui draws this panel's separator
+    // displaced inside the panel (see border draw in the closure).
     egui::Panel::right("inspector")
+        .show_separator_line(false)
         .resizable(true)
         .default_size(264.0)
         .min_size(232.0)
@@ -1927,7 +2039,23 @@ pub fn draw(
                 .inner_margin(egui::Margin::symmetric(8, 10)),
         )
         .show(ui, |ui| {
-            state.inspector_rect = ui.max_rect();
+            // Allocated outer edge (clip rect at panel entry), NOT the
+            // content rect: the viewport clamp must follow the panel
+            // border itself, independent of inner margin/stroke.
+            state.inspector_panel_left = ui.clip_rect().min.x;
+            // egui's own separator line lands ~26 logical px inside
+            // this panel (response-rect path), slicing label text, so
+            // it is disabled above and the border is drawn here,
+            // exactly on the allocated edge, for the full height.
+            let clip = ui.clip_rect();
+            let stroke = ui.visuals().widgets.noninteractive.bg_stroke;
+            ui.painter().line_segment(
+                [
+                    egui::pos2(clip.min.x + 0.5, clip.min.y),
+                    egui::pos2(clip.min.x + 0.5, clip.max.y),
+                ],
+                stroke,
+            );
             ScrollArea::vertical()
                 .id_salt("right_scroll")
                 .show(ui, |ui| {
@@ -3219,117 +3347,21 @@ pub fn draw(
         state.params.clamp();
     }
 
-    // ---------- bottom status bar ----------
-    egui::Panel::bottom("statusbar")
-        .frame(
-            egui::Frame::new()
-                .fill(PANEL_BG)
-                .inner_margin(egui::Margin::symmetric(14, 6)),
-        )
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                // FPS graph
-                let (rect, _resp) =
-                    ui.allocate_exact_size(Vec2::new(150.0, 22.0), egui::Sense::hover());
-                let painter = ui.painter();
-                painter.rect_filled(
-                    rect,
-                    CornerRadius::same(4),
-                    Color32::from_rgb(0x0B, 0x0E, 0x14),
-                );
-                let n = state.frame_times.len();
-                if n > 1 {
-                    let mut pts = Vec::with_capacity(n);
-                    for (i, dt) in state.frame_times.iter().enumerate() {
-                        let x = rect.left() + rect.width() * (i as f32 / (n - 1) as f32);
-                        let y = rect.bottom() - (dt * 240.0).clamp(1.0, rect.height() - 2.0);
-                        pts.push(egui::pos2(x, y));
-                    }
-                    painter.add(egui::Shape::line(pts, egui::Stroke::new(1.5, ACCENT)));
-                    // 60fps guide line (16.7ms)
-                    let gy = rect.bottom() - (0.0167f32 * 240.0f32).clamp(1.0, rect.height() - 2.0);
-                    painter.line_segment(
-                        [egui::pos2(rect.left(), gy), egui::pos2(rect.right(), gy)],
-                        egui::Stroke::new(1.0, Color32::from_rgb(0x3A, 0x44, 0x55)),
-                    );
-                }
-                // Status messages (export progress/errors, saves) —
-                // always visible here; previously buried at the bottom
-                // of the scrolling left panel (#21 follow-up).
-                if !state.status.is_empty() && state.status != "Ready" {
-                    ui.label(
-                        RichText::new(&state.status)
-                            .color(Color32::from_rgb(0x9F, 0xC8, 0x8F))
-                            .size(12.0),
-                    );
-                    ui.separator();
-                }
-                ui.label(
-                    RichText::new(format!("{:.0} fps · {:.1} ms", perf.fps, perf.frame_ms))
-                        .color(TEXT_MAIN)
-                        .size(12.0),
-                );
-                ui.label(
-                    RichText::new(format!("sim {:.1} ms cpu", perf.sim_cpu_ms))
-                        .color(TEXT_MUTED)
-                        .size(12.0),
-                );
-                ui.label(
-                    RichText::new(format!(
-                        "grid {}³ · {} steps",
-                        perf.grid_res, perf.effective_steps
-                    ))
-                    .color(TEXT_MUTED)
-                    .size(12.0),
-                );
-                match (perf.gpu_sim_ms, perf.gpu_render_ms) {
-                    (Some(s), Some(r)) => {
-                        ui.label(
-                            RichText::new(format!("GPU sim {s:.1}ms · render {r:.1}ms"))
-                                .color(TEXT_MUTED)
-                                .size(12.0),
-                        );
-                    }
-                    _ => {
-                        ui.label(RichText::new("GPU —").color(TEXT_MUTED).size(12.0));
-                    }
-                }
-                if perf.cpu_percent > 0.0 || perf.ram_mb > 0.0 {
-                    ui.label(
-                        RichText::new(format!(
-                            "CPU {:.0}% · RAM {:.0}MB · VRAM ~{:.0}MB",
-                            perf.cpu_percent, perf.ram_mb, perf.vram_mb_est
-                        ))
-                        .color(TEXT_MUTED)
-                        .size(12.0),
-                    );
-                } else {
-                    ui.label(
-                        RichText::new(format!("VRAM ~{:.0}MB", perf.vram_mb_est))
-                            .color(TEXT_MUTED)
-                            .size(12.0),
-                    );
-                }
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(RichText::new(&perf.gpu_name).color(TEXT_MUTED).size(12.0));
-                });
-            });
-        });
-
     // ---------- central viewport ----------
     egui::CentralPanel::default()
         // Transparent: the GPU volume render is blitted into this area
         // underneath egui; an opaque fill here would cover it.
         .frame(egui::Frame::new().fill(Color32::TRANSPARENT))
         .show(ui, |ui| {
-            // egui can let the resizable inspector grow slightly past
-            // its allocated slot; clamp the viewport to the inspector's
-            // actual content edge so the gizmo/volume never overlap it.
+            // egui can let the central rect extend under the inspector
+            // when panel content overflows wide; clamp the viewport to
+            // the inspector's allocated outer left edge so the volume
+            // blit, gizmo and outlines stop exactly at the panel border.
             let mut rect = ui.max_rect();
-            if state.inspector_rect.min.x > rect.min.x + 1.0
-                && state.inspector_rect.min.x < rect.max.x
+            if state.inspector_panel_left.is_finite()
+                && state.inspector_panel_left > rect.min.x + 1.0
             {
-                rect.max.x = (state.inspector_rect.min.x - 8.0).max(rect.min.x + 1.0);
+                rect.max.x = rect.max.x.min(state.inspector_panel_left);
             }
             state.viewport_rect = rect;
             // Camera buttons (top left) + Blender-style view gizmo (top right).

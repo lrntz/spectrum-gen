@@ -5,6 +5,54 @@ Newest first. Each entry: what changed, why, and how it was verified.
 
 ---
 
+## 2026-12-14 — v0.11.1 follow-up (pending owner review): inspector border follows the panel edge
+
+Owner follow-up with a screenshot crop: a vertical border line
+ran ~26 logical px inside the inspector, slicing the first
+letters of labels ("Crid", "omain", "urn rate"), and did not
+track the panel edge. Pixel scans plus egui 0.38 source found
+three stacked causes, all fixed:
+
+- **Displaced egui separator**: `Panel::right`'s separator is
+  positioned from its response rect and landed inside the panel
+  instead of on its outer edge. The inspector now uses
+  `show_separator_line(false)` and draws its own 1 px border
+  exactly on the allocated outer edge (`ui.clip_rect().min.x`
+  at panel entry), full panel height, same grey as egui's idle
+  separator.
+- **Viewport clamp keyed to content rect**: the clamp used
+  `inspector_rect.min.x - 8.0` (content edge minus a magic
+  offset tuned for the old 12 px margin; after the margin
+  change to 8 it landed on the fill edge and drifted with any
+  future margin change, and missed 1–9 px overshoots). It now
+  captures the allocated outer left edge and clamps
+  `viewport.max.x` to it directly. The wgpu blit rect in
+  `main.rs` is snapped by edges (min round, max floor) so it
+  can never spill past the border at any scale factor.
+- **Status bar drawn after the side panels**: its frame fill
+  overshot ~34 px into the inspector (and left panel),
+  painting over the bottom row's first glyph ("Burn rate" →
+  "urn rate"; proven by temporarily tinting the fill red).
+  Panels are now shown outermost-first (top → bottom → left →
+  right → central) so they tile without overlap; the status
+  bar spans the full bottom width as a side effect.
+- Also: CollapsingHeader indent-guide lines disabled
+  (`indent_has_left_vline = false`) and scroll-area edge fades
+  disabled (`scroll.fade.strength = 0.0`) — both drew grey
+  lines/washout right against inspector text.
+
+Verified by pixel scans of screenshots at 1280×800 windowed
+and 1920×1080 maximized: viewport gradient … | border 1 px |
+panel fill … are exactly adjacent at every sampled row
+(border column continuous over the full panel height), no
+other vertical lines inside the panel, label first glyphs
+intact, gizmo right edge clear of the border, and no
+partially-eaten glyphs at the scroll bottom (status bar now
+tiles below the panel). `cargo test` 100/101 (same
+pre-existing CRLF preset-index failure); fmt/clippy clean.
+Package rebuilt: `builds/spectrum-v0.11.1-windows-x64.zip`.
+Still no tag/release pending owner test.
+
 ## 2026-12-14 — v0.11.1 (on main, release pending owner review): compact inspector
 
 Owner report: the properties (right inspector) panel was too wide
