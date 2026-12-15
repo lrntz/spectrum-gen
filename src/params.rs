@@ -32,6 +32,49 @@ pub const MAX_TRACKS: usize = 64;
 /// Maximum keys per keyframe track (issue #12).
 pub const MAX_TRACK_KEYS: usize = 256;
 
+/// Per-face domain boundary mode (issue #10). `Wall` is the legacy
+/// behaviour for every face (soft damping + Neumann pressure +
+/// clamped sampling — stock shaders, bit-identical). `Reflect` and
+/// `Open` engage the gated variant pass set in `boundary.wgsl`
+/// (ghost-texel divergence, Dirichlet pressure for Open, mirror-fold
+/// advection for Reflect, scalar sponge at Open faces).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DomainFace {
+    #[default]
+    Wall,
+    Open,
+    Reflect,
+}
+
+impl DomainFace {
+    pub const ALL: [DomainFace; 3] = [DomainFace::Wall, DomainFace::Open, DomainFace::Reflect];
+
+    pub fn code(self) -> f32 {
+        match self {
+            DomainFace::Wall => 0.0,
+            DomainFace::Open => 1.0,
+            DomainFace::Reflect => 2.0,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            DomainFace::Wall => "Wall",
+            DomainFace::Open => "Open",
+            DomainFace::Reflect => "Reflect",
+        }
+    }
+}
+
+fn default_domain_faces() -> [DomainFace; 6] {
+    [DomainFace::Wall; 6]
+}
+
+fn all_faces_wall(faces: &[DomainFace; 6]) -> bool {
+    faces.iter().all(|f| *f == DomainFace::Wall)
+}
+
 /// Playback loop behaviour when `Params.loop_frames > 0` (issue #11).
 /// `Repeat` is the legacy hard reset; `Seamless` crossfades the last
 /// `loop_blend_frames` frames into the saved loop-start state so the
@@ -938,6 +981,15 @@ pub struct Params {
     // ---- explosions (issue #35; empty = no dispatch, stock path) ----
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub explosions: Vec<Explosion>,
+    // ---- per-face domain boundaries (issue #10; all-Wall = legacy) ----
+    /// Boundary mode per face, order [x-, x+, y-, y+, z-, z-].
+    /// All-Wall (the default) is omitted from preset JSON and runs
+    /// the stock pass set bit-identically.
+    #[serde(
+        default = "default_domain_faces",
+        skip_serializing_if = "all_faces_wall"
+    )]
+    pub domain_faces: [DomainFace; 6],
     // ---- OpenVDB export options (issue #20 phase 1; defaults = legacy) ----
     /// Axis preset baked into the VDB transform: "blender_zup" (default,
     /// Y-up sim rotated to Blender Z-up) or "yup" (identity rotation for
@@ -1136,6 +1188,7 @@ impl Default for Params {
             colliders: Vec::new(),
             point_lights: Vec::new(),
             explosions: Vec::new(),
+            domain_faces: default_domain_faces(),
             vdb_axis: default_vdb_axis(),
             vdb_velocity: false,
             vdb_unit_scale: default_vdb_unit_scale(),
@@ -1358,6 +1411,12 @@ impl Params {
         self.pass_pack
             .retain(|c| PASS_CHANNELS.contains(&c.as_str()));
         self.pass_pack.truncate(4);
+    }
+
+    /// Whether any domain face departs from the legacy Wall (issue
+    /// #10): gates the variant boundary pass set in the engine.
+    pub fn bc_active(&self) -> bool {
+        !all_faces_wall(&self.domain_faces)
     }
 
     /// Explosion state at `sim_time_mid` (issue #35 v2), or `None`
@@ -3078,6 +3137,34 @@ mod tests {
         assert!(p.set_field_value("explosion0.shock_decay", 0.9));
         assert!(!p.is_animatable_field("explosion0.shock_decay"));
         assert!(!p.set_field_value("explosion0.ignition_frame", 3.0));
+    }
+
+    #[test]
+    fn domain_faces_default_omitted_and_roundtrip() {
+        // Issue #10: all-Wall is the default and serializes away so
+        // shipped preset files stay byte-identical.
+        let p = Params::default();
+        assert!(!p.bc_active());
+        let text = p.to_json();
+        assert!(!text.contains("domain_faces"));
+        let back = Params::from_json(&text).expect("legacy JSON");
+        assert_eq!(back.domain_faces, [DomainFace::Wall; 6]);
+        // Non-default faces round-trip and activate BC mode.
+        let mut p = Params::default();
+        p.domain_faces = [
+            DomainFace::Wall,
+            DomainFace::Open,
+            DomainFace::Reflect,
+            DomainFace::Open,
+            DomainFace::Wall,
+            DomainFace::Reflect,
+        ];
+        assert!(p.bc_active());
+        let back = Params::from_json(&p.to_json()).expect("bc JSON");
+        assert_eq!(back.domain_faces, p.domain_faces);
+        assert_eq!(DomainFace::Wall.code(), 0.0);
+        assert_eq!(DomainFace::Open.code(), 1.0);
+        assert_eq!(DomainFace::Reflect.code(), 2.0);
     }
 
     #[test]

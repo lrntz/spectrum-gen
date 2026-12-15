@@ -61,6 +61,22 @@ struct ExplosionUniform {
     rows: [[f32; 4]; MAX_EXPLOSIONS * 4],
 }
 
+/// Per-face boundary uniform (issue #10), mirrors boundary.wgsl.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct BcUniform {
+    grid_dt: [f32; 4],
+    grid_dim: [u32; 4],
+    /// [x-, x+, y-, y+] face codes (0 wall, 1 open, 2 reflect).
+    faces: [f32; 4],
+    /// [z-, z+, spare, spare].
+    faces2: [f32; 4],
+    /// [smoke diss, fuel diss, temp cooling, spare].
+    decay_burn: [f32; 4],
+    /// [burn rate, heat release, smoke yield, spare].
+    burn_row: [f32; 4],
+}
+
 /// Colored-smoke tint uniform (issue #25), mirrors color.wgsl.
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -332,6 +348,20 @@ pub struct Engine {
     color_bg: Vec<wgpu::BindGroup>,
     col: [Option<wgpu::Texture>; 2],
     cur_col: usize,
+    // ---- per-face boundaries (issue #10; variant pass set) ----
+    pipe_bc_boundary_vel: wgpu::ComputePipeline,
+    pipe_bc_divergence: wgpu::ComputePipeline,
+    pipe_bc_pressure: wgpu::ComputePipeline,
+    pipe_bc_gradient: wgpu::ComputePipeline,
+    pipe_bc_advect_vel: wgpu::ComputePipeline,
+    pipe_bc_advect_scal: wgpu::ComputePipeline,
+    pipe_bc_clear_pressure: wgpu::ComputePipeline,
+    bc_layout: wgpu::BindGroupLayout,
+    bc_uniform: wgpu::Buffer,
+    /// 16 bind groups, same indexing as sim_bg; rebuilt in alloc_grid.
+    bc_bg: Vec<wgpu::BindGroup>,
+    /// BC mode last stepped with (pressure zeroed on toggle).
+    bc_was_active: bool,
     // ---- explosions (issue #35; gated dispatches, own layout) ----
     pipe_explosion_vel: wgpu::ComputePipeline,
     pipe_explosion_scal: wgpu::ComputePipeline,
@@ -595,6 +625,57 @@ impl Engine {
             std::mem::size_of::<ExplosionUniform>() as u64,
         );
 
+        // ---- per-face boundary variant pipelines (issue #10) ----
+        // One superset layout (like the sim layout); unused slots are
+        // dummy-bound per entry. Dispatched only when any face is
+        // non-Wall, leaving the stock pass set bit-identical.
+        let bc_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("boundary layout"),
+            entries: &[
+                uniform_entry(0),
+                tex_entry(1, true),
+                tex_entry(2, true),
+                tex_entry(3, true),
+                tex_entry(4, true),
+                samp_entry(5),
+                tex_entry(6, false),
+                tex_entry(7, false),
+                tex_entry(8, false),
+                tex_entry(9, false),
+            ],
+        });
+        let bc_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("domain boundaries"),
+            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(include_str!("shaders/boundary.wgsl"))),
+        });
+        let bc_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("boundary pipeline layout"),
+            bind_group_layouts: &[Some(&bc_layout)],
+            immediate_size: 0,
+        });
+        let make_bc_pipe = |label: &str, entry: &str| {
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some(label),
+                layout: Some(&bc_pipeline_layout),
+                module: &bc_module,
+                entry_point: Some(entry),
+                compilation_options: Default::default(),
+                cache: None,
+            })
+        };
+        let pipe_bc_boundary_vel = make_bc_pipe("boundary vel", "boundaryVel");
+        let pipe_bc_divergence = make_bc_pipe("boundary divergence", "divergenceBc");
+        let pipe_bc_pressure = make_bc_pipe("boundary pressure", "pressureBc");
+        let pipe_bc_gradient = make_bc_pipe("boundary gradient", "gradientBc");
+        let pipe_bc_advect_vel = make_bc_pipe("boundary advect vel", "advectVelBc");
+        let pipe_bc_advect_scal = make_bc_pipe("boundary advect scal", "advectScalarsBc");
+        let pipe_bc_clear_pressure = make_bc_pipe("boundary clear pressure", "clearPressureBc");
+        let bc_uniform = make_buffer(
+            &device,
+            "boundary uniform",
+            std::mem::size_of::<BcUniform>() as u64,
+        );
+
         // ---------- samplers ----------
         let clamp_samp = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("clamp sampler"),
@@ -715,6 +796,17 @@ impl Engine {
             explosion_layout,
             explosion_uniform,
             explosion_bg: Vec::new(),
+            pipe_bc_boundary_vel,
+            pipe_bc_divergence,
+            pipe_bc_pressure,
+            pipe_bc_gradient,
+            pipe_bc_advect_vel,
+            pipe_bc_advect_scal,
+            pipe_bc_clear_pressure,
+            bc_layout,
+            bc_uniform,
+            bc_bg: Vec::new(),
+            bc_was_active: false,
             loop_vel: None,
             loop_scal: None,
             loop_press: None,
@@ -924,6 +1016,69 @@ impl Engine {
             })
             .collect();
 
+        // Boundary variant bind groups (issue #10): same 16-combo
+        // indexing as sim_bg (div_mode selects sampled/stored div).
+        self.bc_bg = (0..16)
+            .map(|idx| {
+                let div_storage = idx & 1;
+                let p = (idx >> 1) & 1;
+                let s = (idx >> 2) & 1;
+                let v = (idx >> 3) & 1;
+                let (div_sampled, div_stored) = if div_storage == 1 {
+                    (&dummy_view, &div_view)
+                } else {
+                    (&div_view, &dummy_view)
+                };
+                self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("boundary bind group"),
+                    layout: &self.bc_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: self.bc_uniform.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::TextureView(&vel_views[v]),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: wgpu::BindingResource::TextureView(&scal_views[s]),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: wgpu::BindingResource::TextureView(&press_views[p]),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 4,
+                            resource: wgpu::BindingResource::TextureView(div_sampled),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 5,
+                            resource: wgpu::BindingResource::Sampler(&self.clamp_samp),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 6,
+                            resource: wgpu::BindingResource::TextureView(&vel_views[1 - v]),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 7,
+                            resource: wgpu::BindingResource::TextureView(&scal_views[1 - s]),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 8,
+                            resource: wgpu::BindingResource::TextureView(&press_views[1 - p]),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 9,
+                            resource: wgpu::BindingResource::TextureView(div_stored),
+                        },
+                    ],
+                })
+            })
+            .collect();
+        self.bc_was_active = false;
+
         // Renderer bind groups per scalar slot (layout ensured by caller format).
         self.rebuild_render_bg();
         self.reset();
@@ -1090,6 +1245,38 @@ impl Engine {
             },
             active,
         )
+    }
+
+    fn pack_bc_uniform(&self, params: &Params, dt: f32) -> BcUniform {
+        let grid = self.grid_res;
+        let f = &params.domain_faces;
+        BcUniform {
+            grid_dt: [
+                dt,
+                self.sim_time,
+                params.domain() / grid as f32,
+                params.domain(),
+            ],
+            grid_dim: [grid, grid, grid, 0],
+            faces: [f[0].code(), f[1].code(), f[2].code(), f[3].code()],
+            faces2: [f[4].code(), f[5].code(), 0.0, 0.0],
+            decay_burn: [
+                params.smoke_dissipation,
+                params.fuel_dissipation,
+                params.temp_cooling,
+                0.0,
+            ],
+            burn_row: [
+                params.burn_rate,
+                params.heat_release,
+                params.smoke_yield,
+                0.0,
+            ],
+        }
+    }
+
+    fn bc_bg(&self, vel: usize, scal: usize, press: usize, div_storage: bool) -> &wgpu::BindGroup {
+        &self.bc_bg[((vel * 2 + scal) * 2 + press) * 2 + div_storage as usize]
     }
 
     fn pack_color_uniform(&self, params: &Params, dt: f32) -> ColorUniform {
@@ -1819,7 +2006,29 @@ impl Engine {
             self.color_live = false;
         }
         let colored = params.colored_smoke && self.color_allocated();
+        // Per-face boundaries (issue #10): variant pass set engages
+        // only when any face is non-Wall. On a mode toggle the warm-
+        // start pressure field is zeroed (its BCs changed).
+        let bc_active = params.bc_active();
         let (gx, gy, gz) = self.dispatch_groups();
+        if bc_active != self.bc_was_active {
+            let mut encoder = self
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("bc pressure clear"),
+                });
+            for p in 0..2 {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("clear pressure bc"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(&self.pipe_bc_clear_pressure);
+                pass.set_bind_group(0, self.bc_bg(0, 0, p, false), &[]);
+                pass.dispatch_workgroups(gx, gy, gz);
+            }
+            self.queue.submit([encoder.finish()]);
+            self.bc_was_active = bc_active;
+        }
         for sub in 0..substeps {
             let uniform = self.pack_sim_uniform(params, dt);
             write_uniform(&self.queue, &self.sim_uniform, &uniform);
@@ -1836,6 +2045,10 @@ impl Engine {
                 write_uniform(&self.queue, &self.explosion_uniform, &eu);
                 active
             };
+            if bc_active {
+                let bu = self.pack_bc_uniform(params, dt);
+                write_uniform(&self.queue, &self.bc_uniform, &bu);
+            }
 
             let mut encoder = self
                 .device
@@ -1870,6 +2083,24 @@ impl Engine {
             }
             self.cur_vel = 1 - self.cur_vel;
 
+            // 1a) per-face boundary velocity restoration (issue #10):
+            // undoes the legacy soft-wall damping for non-Wall faces
+            // so the BC-aware projection/advection below govern.
+            if bc_active {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("boundary vel"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(&self.pipe_bc_boundary_vel);
+                pass.set_bind_group(
+                    0,
+                    self.bc_bg(self.cur_vel, self.cur_scal, self.cur_press, false),
+                    &[],
+                );
+                pass.dispatch_workgroups(gx, gy, gz);
+                self.cur_vel = 1 - self.cur_vel;
+            }
+
             // 1b) collider velocity enforcement (issue #10; own pass
             // so stock shaders stay bit-identical — identity copy
             // when no collider is enabled)
@@ -1888,47 +2119,77 @@ impl Engine {
             }
             self.cur_vel = 1 - self.cur_vel;
 
-            // 2) divergence of the new velocity
+            // 2) divergence of the new velocity (BC variant when any
+            // face is non-Wall, issue #10)
             {
                 let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some("divergence"),
                     timestamp_writes: None,
                 });
-                pass.set_pipeline(&self.pipe_divergence);
-                pass.set_bind_group(
-                    0,
-                    self.bg(self.cur_vel, self.cur_scal, self.cur_press, true),
-                    &[],
-                );
+                if bc_active {
+                    pass.set_pipeline(&self.pipe_bc_divergence);
+                    pass.set_bind_group(
+                        0,
+                        self.bc_bg(self.cur_vel, self.cur_scal, self.cur_press, true),
+                        &[],
+                    );
+                } else {
+                    pass.set_pipeline(&self.pipe_divergence);
+                    pass.set_bind_group(
+                        0,
+                        self.bg(self.cur_vel, self.cur_scal, self.cur_press, true),
+                        &[],
+                    );
+                }
                 pass.dispatch_workgroups(gx, gy, gz);
             }
 
-            // 3) pressure Jacobi iterations (warm-started)
+            // 3) pressure Jacobi iterations (warm-started; BC variant
+            // carries Dirichlet ghosts at Open faces, issue #10)
             let mut p_in = self.cur_press;
             for _ in 0..params.pressure_iters {
                 let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some("pressure"),
                     timestamp_writes: None,
                 });
-                pass.set_pipeline(&self.pipe_pressure);
-                pass.set_bind_group(0, self.bg(self.cur_vel, self.cur_scal, p_in, false), &[]);
+                if bc_active {
+                    pass.set_pipeline(&self.pipe_bc_pressure);
+                    pass.set_bind_group(
+                        0,
+                        self.bc_bg(self.cur_vel, self.cur_scal, p_in, false),
+                        &[],
+                    );
+                } else {
+                    pass.set_pipeline(&self.pipe_pressure);
+                    pass.set_bind_group(0, self.bg(self.cur_vel, self.cur_scal, p_in, false), &[]);
+                }
                 pass.dispatch_workgroups(gx, gy, gz);
                 p_in = 1 - p_in;
             }
             self.cur_press = p_in;
 
-            // 4) gradient subtract: velocity -> other slot
+            // 4) gradient subtract: velocity -> other slot (BC variant
+            // when active, issue #10)
             {
                 let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some("gradient"),
                     timestamp_writes: None,
                 });
-                pass.set_pipeline(&self.pipe_gradient);
-                pass.set_bind_group(
-                    0,
-                    self.bg(self.cur_vel, self.cur_scal, self.cur_press, false),
-                    &[],
-                );
+                if bc_active {
+                    pass.set_pipeline(&self.pipe_bc_gradient);
+                    pass.set_bind_group(
+                        0,
+                        self.bc_bg(self.cur_vel, self.cur_scal, self.cur_press, false),
+                        &[],
+                    );
+                } else {
+                    pass.set_pipeline(&self.pipe_gradient);
+                    pass.set_bind_group(
+                        0,
+                        self.bg(self.cur_vel, self.cur_scal, self.cur_press, false),
+                        &[],
+                    );
+                }
                 pass.dispatch_workgroups(gx, gy, gz);
             }
             self.cur_vel = 1 - self.cur_vel;
@@ -1970,18 +2231,28 @@ impl Engine {
                 self.cur_vel = 1 - self.cur_vel;
             }
 
-            // 5) advect velocity by itself
+            // 5) advect velocity by itself (BC variant folds the
+            // backtrace at Reflect faces, issue #10)
             {
                 let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some("advect vel"),
                     timestamp_writes: None,
                 });
-                pass.set_pipeline(&self.pipe_advect_vel);
-                pass.set_bind_group(
-                    0,
-                    self.bg(self.cur_vel, self.cur_scal, self.cur_press, false),
-                    &[],
-                );
+                if bc_active {
+                    pass.set_pipeline(&self.pipe_bc_advect_vel);
+                    pass.set_bind_group(
+                        0,
+                        self.bc_bg(self.cur_vel, self.cur_scal, self.cur_press, false),
+                        &[],
+                    );
+                } else {
+                    pass.set_pipeline(&self.pipe_advect_vel);
+                    pass.set_bind_group(
+                        0,
+                        self.bg(self.cur_vel, self.cur_scal, self.cur_press, false),
+                        &[],
+                    );
+                }
                 pass.dispatch_workgroups(gx, gy, gz);
             }
             self.cur_vel = 1 - self.cur_vel;
@@ -2003,18 +2274,28 @@ impl Engine {
             }
             self.cur_vel = 1 - self.cur_vel;
 
-            // 6) advect scalars with the new velocity (velIn = cur_vel)
+            // 6) advect scalars with the new velocity (velIn = cur_vel;
+            // BC variant folds + sponges at Open faces, issue #10)
             {
                 let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some("advect scalars"),
                     timestamp_writes: None,
                 });
-                pass.set_pipeline(&self.pipe_advect_scal);
-                pass.set_bind_group(
-                    0,
-                    self.bg(self.cur_vel, self.cur_scal, self.cur_press, false),
-                    &[],
-                );
+                if bc_active {
+                    pass.set_pipeline(&self.pipe_bc_advect_scal);
+                    pass.set_bind_group(
+                        0,
+                        self.bc_bg(self.cur_vel, self.cur_scal, self.cur_press, false),
+                        &[],
+                    );
+                } else {
+                    pass.set_pipeline(&self.pipe_advect_scal);
+                    pass.set_bind_group(
+                        0,
+                        self.bg(self.cur_vel, self.cur_scal, self.cur_press, false),
+                        &[],
+                    );
+                }
                 pass.dispatch_workgroups(gx, gy, gz);
             }
             self.cur_scal = 1 - self.cur_scal;
@@ -3778,6 +4059,14 @@ mod tests {
         assert_eq!(std::mem::offset_of!(super::SimUniform, forces), 352);
         assert_eq!(std::mem::offset_of!(super::SimUniform, colliders), 736);
         assert_eq!(std::mem::offset_of!(super::SimUniform, collider_flags), 928);
+    }
+
+    /// BcU (boundary.wgsl): 6 vec4 rows = 96 B; faces at offset 32.
+    #[test]
+    fn bc_uniform_layout_matches_wgsl() {
+        assert_eq!(std::mem::size_of::<super::BcUniform>(), 96);
+        assert_eq!(std::mem::offset_of!(super::BcUniform, faces), 32);
+        assert_eq!(std::mem::offset_of!(super::BcUniform, decay_burn), 64);
     }
 
     #[test]

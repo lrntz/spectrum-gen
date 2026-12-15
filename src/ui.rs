@@ -6,7 +6,7 @@
 //! export) are returned in `UiActions`.
 
 use crate::params::{
-    ColliderKind, DOMAIN_MAX, DOMAIN_MIN, EmitterShape, ForceKind, KeyInterp, LoopMode,
+    ColliderKind, DOMAIN_MAX, DOMAIN_MIN, DomainFace, EmitterShape, ForceKind, KeyInterp, LoopMode,
     MAX_COLLIDERS, MAX_EMITTERS, MAX_EXPLOSIONS, MAX_FORCES, MAX_POINT_LIGHTS, Params, PathKey,
     Preset, category_label, filter_preset_indices, user_exports_dir,
 };
@@ -2319,6 +2319,45 @@ pub fn draw(
                             .color(TEXT_MUTED)
                             .size(11.0),
                         );
+                        // Per-face boundaries (issue #10): Wall = legacy
+                        // soft wall; Open lets flow leave (Dirichlet
+                        // pressure + exit sponge); Reflect mirrors.
+                        {
+                            let face_names = [
+                                "X- face", "X+ face", "Floor (Y-)", "Ceiling (Y+)", "Z- face",
+                                "Z+ face",
+                            ];
+                            for (fi, name) in face_names.iter().enumerate() {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(*name)
+                                            .color(TEXT_MAIN)
+                                            .size(12.5),
+                                    );
+                                    egui::ComboBox::from_id_salt(format!("domain_face_{fi}"))
+                                        .selected_text(state.params.domain_faces[fi].label())
+                                        .show_ui(ui, |ui| {
+                                            for m in DomainFace::ALL {
+                                                ui.selectable_value(
+                                                    &mut state.params.domain_faces[fi],
+                                                    m,
+                                                    m.label(),
+                                                );
+                                            }
+                                        });
+                                });
+                            }
+                            if state.params.bc_active() {
+                                ui.label(
+                                    RichText::new(
+                                        "Non-Wall faces engage the boundary pass set \
+                                         (pressure is re-zeroed on toggle).",
+                                    )
+                                    .color(TEXT_MUTED)
+                                    .size(11.0),
+                                );
+                            }
+                        }
                         if state.params.grid_res >= 128 {
                             // 7 field textures (vel×2, scalars×2, pressure×2, div)
                             // of res^3 × 8 bytes (rgba16float).

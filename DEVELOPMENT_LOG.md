@@ -5,6 +5,32 @@ Newest first. Each entry: what changed, why, and how it was verified.
 
 ---
 
+## 2026-12-15 — Per-face domain boundaries (#10): Reflect/Open variant pass set
+
+The reverted v1 pass only undid soft-wall damping while pressure
+and advection kept enforcing walls, so "Open" mostly didn't open.
+v2 applies the boundary condition where the solver enforces it,
+as a gated variant pass set (`src/shaders/boundary.wgsl`, own
+superset layout; stock shaders untouched):
+
+- `boundaryVel` (slot 1a) undoes legacy damping for non-Wall faces;
+  `divergenceBc` uses ghost texels (Reflect: negated normal;
+  Open: extrapolated); `pressureBc`/`gradientBc` make Open faces
+  Dirichlet (p=0 at the face — the only way an incompressible
+  projection lets flux leave) and keep Neumann elsewhere;
+  `advect*Bc` triangle-folds backtraces at Reflect faces and
+  sponges scalars at Open faces. Pressure is re-zeroed on BC-mode
+  toggle (warm-start discontinuity).
+- **Params**: `domain_faces: [DomainFace; 6]` ([x-,x+,y-,y+,z-,z-],
+  serde-default all-Wall, omitted from JSON while all-Wall). GUI:
+  six face combo boxes in the Simulation panel.
+- **Verified**: `cargo test` 115/115 (BcUniform layout, faces
+  round-trip/omission); fmt/clippy clean; 8 preset snapshots
+  byte-identical; headless: Open ceiling on a 900-frame Chimney
+  run vents ~12% of smoke mass vs Wall (thinner cap visible);
+  mixed Open/Reflect faces stable over 400 frames with finite
+  stats; Reflect floor changes near-floor flow stats on Campfire.
+
 ## 2026-12-15 — Simulation cache phase 2 (#23): RAM ring + GUI timeline scrubber
 
 - **RAM ring cache** (`cache::RamFrameCache`): byte-capped

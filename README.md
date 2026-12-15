@@ -39,9 +39,12 @@ changes the result instantly, with no baking.
   solids. Colliders can also be *subtractive*: flagged smoke/flame
   (separate toggles) flows through and is removed on contact — the
   collider turns non-solid instead of deflecting the flow.
-- **Resizable domain & object outlines** — the cubic domain edge is
-  a preset field (2–32 world units, Simulation panel; object
-  positions stay absolute world units). Viewport outlines for
+- **Resizable domain, per-face boundaries & object outlines** — the
+  cubic domain edge is a preset field (2–32 world units, Simulation
+  panel; object positions stay absolute world units), and each of
+  the 6 faces can be Wall (legacy), Open (flow exits — Dirichlet
+  pressure + exit sponge) or Reflect (mirror-fold advection).
+  Viewport outlines for
   emitters, forces, colliders, point lights and the domain box —
   with arrows showing up-draughts, swirl, force directions and
   plane normals — overlay the volume (editor-only, never exported)
