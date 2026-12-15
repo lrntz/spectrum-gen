@@ -36,6 +36,10 @@ struct Cli {
     preset: Option<String>,
     frames: u32,
     warmup: u32,
+    /// Whether `--warmup` was passed explicitly (issue #23): resume
+    /// modes (`--import-vdb`/`--cache-resume`) default warmup to 0
+    /// unless the user asked for steps.
+    warmup_explicit: bool,
     width: u32,
     height: u32,
     out: PathBuf,
@@ -91,6 +95,7 @@ impl Default for Cli {
             preset: None,
             frames: 60,
             warmup: 120,
+            warmup_explicit: false,
             width: 1280,
             height: 720,
             out: PathBuf::from("exports/sequence"),
@@ -232,7 +237,7 @@ OPTIONS:
   --import-vdb <FILE.vdb>          Import a Spectrum-written VDB into the
                                    sim fields before warmup (smoke/fuel/
                                    temperature + velocity_x/y/z if present;
-                                   use --warmup 0 to resume from it)
+                                   warmup defaults to 0 here)
   --import-frame <N>               Timeline frame recorded with the imported
                                    VDB (default 0; sim_time = N * frame_dt)
   --cache-out <DIR>                Record per-frame field snapshots while
@@ -245,6 +250,8 @@ OPTIONS:
                                    inclusive into --out (no simulation)
   --cache-resume <N>               With --cache-in: restore cached frame N
                                    and continue stepping from it
+                                   (warmup defaults to 0 in resume modes
+                                   unless --warmup is given)
   --cache-max-mb <F>               Disk cap for --cache-out recordings (MiB;
                                    default 512; recording stops at the cap)
   --pass <NAME>                    Render pass: beauty (default), depth,
@@ -297,7 +304,8 @@ fn parse_cli() -> Result<Cli, String> {
             "--warmup" => {
                 cli.warmup = next_val(&args, &mut i, a)?
                     .parse()
-                    .map_err(|_| "bad --warmup".to_string())?
+                    .map_err(|_| "bad --warmup".to_string())?;
+                cli.warmup_explicit = true;
             }
             "--width" => {
                 cli.width = next_val(&args, &mut i, a)?
@@ -1542,6 +1550,22 @@ fn parse_emitter_color_spec(spec: &str) -> Result<(usize, [f32; 3]), String> {
     Ok((emitter, tint))
 }
 
+/// Adopt a cache manifest's recorded noise seed for exact scrub/
+/// resume reproduction (issue #23 follow-up): the turbulence/detail
+/// noise texture is engine state, so a preset seed mismatch would
+/// otherwise silently diverge. Warns once per adoption.
+fn adopt_cache_seed(engine: &mut Engine, par: &mut Params, manifest: &cache::CacheManifest) {
+    if manifest.seed != par.seed {
+        eprintln!(
+            "warning: cache recorded with seed {}; adopting it for exact reproduction \
+             (preset seed {})",
+            manifest.seed, par.seed
+        );
+        engine.set_noise_seed(manifest.seed);
+        par.seed = manifest.seed;
+    }
+}
+
 fn apply_set_overrides(par: &mut Params, sets: &[String]) -> Result<(), String> {
     if sets.is_empty() {
         return Ok(());
@@ -2283,7 +2307,7 @@ fn run_headless(cli: Cli) -> Result<(), String> {
     let variations = build_variations(&par, &cli)?;
     let multi = variations.len() > 1;
     for (vi, vpar) in variations.iter().enumerate() {
-        let par = vpar.clone();
+        let mut par = vpar.clone();
         if engine.grid_res != par.grid_res {
             engine.alloc_grid(par.grid_res);
         }
@@ -2349,6 +2373,7 @@ fn run_headless(cli: Cli) -> Result<(), String> {
             if engine.grid_res != manifest.grid_res {
                 engine.alloc_grid(manifest.grid_res);
             }
+            adopt_cache_seed(&mut engine, &mut par, &manifest);
             let indices: Vec<u32> = match (cli.cache_frame, cli.cache_range) {
                 (Some(n), _) => vec![n],
                 (_, Some((a, b))) => (a..=b).collect(),
@@ -2418,6 +2443,7 @@ fn run_headless(cli: Cli) -> Result<(), String> {
             if engine.grid_res != manifest.grid_res {
                 engine.alloc_grid(manifest.grid_res);
             }
+            adopt_cache_seed(&mut engine, &mut par, &manifest);
             let snap = cache::load_snapshot_frame(cache_dir, &manifest, resume_idx)?;
             engine.restore_frame_snapshot(&snap)?;
             eprintln!(
@@ -2469,15 +2495,24 @@ fn run_headless(cli: Cli) -> Result<(), String> {
             }
         };
 
+        // Resume modes restore fields BEFORE warmup; silently
+        // stepping the default 120 warmup frames would destroy the
+        // resumed state (issue #23 follow-up). Explicit --warmup wins.
+        let effective_warmup =
+            if (cli.import_vdb.is_some() || cli.cache_resume.is_some()) && !cli.warmup_explicit {
+                0
+            } else {
+                cli.warmup
+            };
         eprintln!(
             "preset '{preset_name}' grid {} warmup {} frames {} -> {}",
             par.grid_res,
-            cli.warmup,
+            effective_warmup,
             cli.frames,
             out_dir.display()
         );
         let t0 = Instant::now();
-        for _ in 0..cli.warmup {
+        for _ in 0..effective_warmup {
             // Keyframe tracks are evaluated for the frame being produced
             // (issue #12); warmup is a normal forward run, but loop
             // resets stay off until the export loop starts.
@@ -2774,6 +2809,12 @@ struct Runtime {
     export_counter: u32,
     /// Optional snapshot-cache recorder for the active GUI export (issue #23).
     cache_recorder: Option<cache::CacheRecorder>,
+    /// RAM ring of recently recorded snapshots (issue #23 phase 2):
+    /// scrub loads hit this first, disk second.
+    cache_ram: cache::RamFrameCache,
+    /// Last loaded disk manifest (+ its dir), so scrub ticks do not
+    /// re-read/re-verify manifest.json on every drag step.
+    cache_manifest: Option<(PathBuf, cache::CacheManifest)>,
     modifiers: ModifiersState,
     cam_debug: bool,
     perf_debug: bool,
@@ -2910,6 +2951,8 @@ impl Runtime {
             export_dir: params::user_exports_dir().join("sequence"),
             export_counter: 0,
             cache_recorder: None,
+            cache_ram: cache::RamFrameCache::new(cache::DEFAULT_RAM_CACHE_MAX_MB),
+            cache_manifest: None,
             modifiers: ModifiersState::default(),
             cam_debug: std::env::var_os("SPECTRUM_DEBUG_CAMERA").is_some(),
             perf_debug: std::env::var_os("SPECTRUM_DEBUG_PERF").is_some(),
@@ -3267,6 +3310,12 @@ impl Runtime {
             ram_mb: self.metrics_ram,
             vram_mb_est: vram_estimate_mb(self.engine.grid_res, self.engine.color_allocated()),
         };
+        self.app.cache_ram_info = format!(
+            "RAM ring: {} frames · {:.1} / {:.0} MB",
+            self.cache_ram.len(),
+            self.cache_ram.total_mb(),
+            self.cache_ram.max_mb()
+        );
         let (output, clipped, mut textures_delta) = {
             let out = self.egui_ctx.run_ui(raw_input, |ui| {
                 ui::draw(ui, &mut self.app, &perf, &mut self.camera);
@@ -3472,41 +3521,91 @@ impl Runtime {
                 Err(e) => self.app.status = format!("VDB import failed: {e}"),
             }
         }
-        // Issue #23 phase 1: GUI cache scrub-load.
+        // Issue #23 phases 1+2: GUI cache scrub-load. RAM ring first,
+        // disk second (manifest cached across scrub ticks).
         if self.app.want_cache_load {
             self.app.want_cache_load = false;
-            let dir = PathBuf::from(self.app.cache_dir.clone());
+            // Apply the editor RAM cap pref before serving loads.
+            self.cache_ram.set_max_mb(self.app.cache_ram_mb);
             let idx = self.app.cache_scrub;
-            match cache::load_manifest(&dir) {
-                Ok(manifest) => {
-                    self.app.cache_count = manifest.frames.len() as u32;
-                    self.app.cache_info = format!(
-                        "{} frames · {:.1} MB (cap {:.0} MB)",
-                        manifest.frames.len(),
-                        manifest.total_bytes as f32 / (1024.0 * 1024.0),
-                        manifest.max_bytes as f32 / (1024.0 * 1024.0)
-                    );
-                    match cache::load_snapshot_frame(&dir, &manifest, idx) {
-                        Ok(snap) => {
-                            if self.engine.grid_res != snap.grid_res {
-                                self.engine.alloc_grid(snap.grid_res);
-                                self.app.params.grid_res = snap.grid_res;
-                            }
-                            match self.engine.restore_frame_snapshot(&snap) {
-                                Ok(()) => {
-                                    self.app.playing = false;
-                                    self.app.status = format!(
-                                        "Cache frame {idx} loaded (sim_frame {} t={:.2}s)",
-                                        snap.sim_frame, snap.sim_time
-                                    );
-                                }
-                                Err(e) => self.app.status = format!("Cache load failed: {e}"),
-                            }
-                        }
-                        Err(e) => self.app.status = format!("Cache load failed: {e}"),
-                    }
+            let dir = PathBuf::from(self.app.cache_dir.clone());
+            // Resolve (snapshot, seed/domain notes, source label).
+            let mut resolved: Option<(cache::FrameSnapshot, String, String)> = None;
+            if let Some(snap) = self.cache_ram.get(idx) {
+                // Keep the Transport slider list in sync with the ring.
+                self.app.cache_indices = self.cache_ram.indices();
+                if let Some(pos) = self.app.cache_indices.iter().position(|&i| i == idx) {
+                    self.app.cache_scrub_pos = pos;
                 }
-                Err(e) => self.app.status = format!("Cache load failed: {e}"),
+                resolved = Some((snap.clone(), String::new(), "RAM".to_string()));
+            } else {
+                let manifest_ok = match &self.cache_manifest {
+                    Some((cached_dir, m)) if *cached_dir == dir => Ok(m.clone()),
+                    _ => match cache::load_manifest(&dir) {
+                        Ok(m) => {
+                            self.cache_manifest = Some((dir.clone(), m.clone()));
+                            Ok(m)
+                        }
+                        Err(e) => Err(e),
+                    },
+                };
+                match manifest_ok {
+                    Ok(manifest) => {
+                        self.app.cache_count = manifest.frames.len() as u32;
+                        self.app.cache_indices = manifest.frames.iter().map(|f| f.index).collect();
+                        self.app.cache_info = format!(
+                            "{} frames · {:.1} MB (cap {:.0} MB)",
+                            manifest.frames.len(),
+                            manifest.total_bytes as f32 / (1024.0 * 1024.0),
+                            manifest.max_bytes as f32 / (1024.0 * 1024.0)
+                        );
+                        match cache::load_snapshot_frame(&dir, &manifest, idx) {
+                            Ok(snap) => {
+                                let mut notes = String::new();
+                                // Seed adoption: the redraw seed check
+                                // would otherwise reset() and wipe the
+                                // just-loaded frame. Adopt visibly.
+                                if manifest.seed != self.app.params.seed {
+                                    self.engine.set_noise_seed(manifest.seed);
+                                    self.app.params.seed = manifest.seed;
+                                    notes.push_str(&format!(
+                                        " · noise seed {} adopted from cache",
+                                        manifest.seed
+                                    ));
+                                }
+                                let want_domain = self.app.params.domain();
+                                if (manifest.domain_size - want_domain).abs() > 1e-6 {
+                                    notes.push_str(&format!(
+                                        " · warning: cache domain {:.1} ≠ current {:.1} \
+                                         (fields shown at current domain)",
+                                        manifest.domain_size, want_domain
+                                    ));
+                                }
+                                resolved = Some((snap, notes, "disk".to_string()));
+                            }
+                            Err(e) => self.app.status = format!("Cache load failed: {e}"),
+                        }
+                    }
+                    Err(e) => self.app.status = format!("Cache load failed: {e}"),
+                }
+            }
+            if let Some((snap, notes, source)) = resolved {
+                if self.engine.grid_res != snap.grid_res {
+                    self.engine.alloc_grid(snap.grid_res);
+                    self.app.params.grid_res = snap.grid_res;
+                }
+                match self.engine.restore_frame_snapshot(&snap) {
+                    Ok(()) => {
+                        self.app.playing = false;
+                        self.app.cache_loaded_index = Some(idx);
+                        self.app.status = format!(
+                            "Cache frame {idx} loaded from {source} \
+                             (sim_frame {} t={:.2}s){notes}",
+                            snap.sim_frame, snap.sim_time
+                        );
+                    }
+                    Err(e) => self.app.status = format!("Cache load failed: {e}"),
+                }
             }
         }
 
@@ -3713,7 +3812,13 @@ impl Runtime {
         let idx = self.export_counter;
         let fi = self.engine.frame_index.wrapping_sub(1);
         match rec.record(&self.engine, idx, Some(fi)) {
-            Ok(true) => {}
+            Ok(true) => {
+                // Feed the RAM ring (issue #23 phase 2) from the
+                // recorder's captured snapshot — no second readback.
+                if let Some(snap) = rec.last_snapshot.clone() {
+                    self.cache_ram.insert(idx, snap);
+                }
+            }
             Ok(false) => {
                 self.app.cache_info = format!(
                     "recording stopped at cap {:.0} MB (frame {idx})",
@@ -3734,6 +3839,7 @@ impl Runtime {
             return base_status;
         };
         let dir_disp = rec.dir.display().to_string();
+        let dir_path = rec.dir.clone();
         let cap = rec.cap_mb();
         let truncated = rec.manifest.truncated;
         match rec.finish() {
@@ -3746,6 +3852,10 @@ impl Runtime {
                 );
                 self.app.cache_count = m.frames.len() as u32;
                 self.app.cache_info = info.clone();
+                // Timeline scrubber source list (issue #23 phase 2):
+                // sparse-manifest-safe indices in recorded order.
+                self.app.cache_indices = m.frames.iter().map(|f| f.index).collect();
+                self.cache_manifest = Some((dir_path, m));
                 format!(
                     "{base_status} · cache: {info} -> {dir_disp}{}",
                     if truncated { " (cap reached)" } else { "" }

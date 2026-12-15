@@ -5,6 +5,37 @@ Newest first. Each entry: what changed, why, and how it was verified.
 
 ---
 
+## 2026-12-15 — Simulation cache phase 2 (#23): RAM ring + GUI timeline scrubber
+
+- **RAM ring cache** (`cache::RamFrameCache`): byte-capped
+  (default 256 MiB, GUI "RAM MB" editor pref), oldest-first
+  eviction, grid-guarded. Fed from the recorder's captured
+  snapshot during GUI record-while-exporting (no second readback).
+- **GUI timeline scrubber**: Transport gains a position-based
+  slider + prev/next over the recorded frame indices (sparse-
+  manifest safe — indices come from the manifest/RAM key set, not
+  `0..count`), loading on change (RAM first, disk second, manifest
+  cached across ticks). Loading pauses on the cached frame;
+  Play/Step resumes stepping from it. Cache section shows ring
+  occupancy. Live-play capture into the ring remains deferred
+  (blocking readbacks need a perf study).
+- **Seed/domain correctness**: GUI cache load adopts a mismatched
+  recorded seed visibly (status note) instead of the redraw seed
+  check wiping the loaded frame via `reset()`; domain mismatches
+  warn. CLI scrub/resume adopt the manifest seed with a warning.
+- **CLI traps fixed**: `--import-vdb`/`--cache-resume` now default
+  warmup to 0 unless `--warmup` is explicit (previously a silent
+  120-step warmup destroyed resumed state); `--cache-max-mb`
+  honors small positive caps instead of silently defaulting to
+  512 MiB.
+- **Verified**: `cargo test` 113/113 (RAM eviction/replace/grid
+  guard, small-cap honoring); fmt/clippy clean; 8 preset snapshot
+  hashes identical; headless: `--cache-resume 5` without
+  `--warmup` resumes at sim_frame 65 with fields intact through
+  the (now zero) warmup; seed-mismatch adoption warning fires;
+  `--cache-max-mb 0.5` records 0 frames with `truncated: true`.
+  GUI scrubber is compile-verified only (owner test in builds/).
+
 ## 2026-12-15 — Explosions v2 (#35): impulse model replacing the reverted batch
 
 The `d0abe78` batch (reverted at owner request) had sound plumbing

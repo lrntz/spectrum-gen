@@ -34,6 +34,9 @@ pub const CACHE_VERSION: u32 = 1;
 /// Default disk cap for recorded caches (MiB). Overridable via
 /// `--cache-max-mb` (CLI) / the Cache controls (GUI).
 pub const DEFAULT_CACHE_MAX_MB: f32 = 512.0;
+/// Default RAM ring-cache cap (MiB, issue #23 phase 2). Editor pref
+/// in the GUI (machine-local, like the disk cap — not a Params field).
+pub const DEFAULT_RAM_CACHE_MAX_MB: f32 = 256.0;
 pub const MANIFEST_FILE: &str = "manifest.json";
 
 /// Header bytes before field payload: magic(8) + version(4) + grid(4)
@@ -369,6 +372,9 @@ pub struct CacheRecorder {
     pub manifest: CacheManifest,
     pub max_bytes: u64,
     pub stopped: bool,
+    /// Most recently recorded snapshot (issue #23 phase 2), so the
+    /// caller can feed the RAM ring without a second readback.
+    pub last_snapshot: Option<FrameSnapshot>,
 }
 
 impl CacheRecorder {
@@ -396,12 +402,14 @@ impl CacheRecorder {
                 }
             }
         }
-        let max_mb = if max_mb.is_finite() && max_mb >= 1.0 {
+        // Small positive caps are honored (tests/tools); only
+        // zero/negative/non-finite fall back to the default.
+        let max_mb = if max_mb.is_finite() && max_mb > 0.0 {
             max_mb
         } else {
             DEFAULT_CACHE_MAX_MB
         };
-        let max_bytes = (max_mb as f64 * 1024.0 * 1024.0) as u64;
+        let max_bytes = ((max_mb as f64 * 1024.0 * 1024.0) as u64).max(1);
         let manifest = CacheManifest {
             format: CACHE_FORMAT.to_string(),
             version: CACHE_VERSION,
@@ -420,6 +428,7 @@ impl CacheRecorder {
             manifest,
             max_bytes,
             stopped: false,
+            last_snapshot: None,
         };
         save_manifest(&rec.dir, &rec.manifest)?;
         Ok(rec)
@@ -478,12 +487,113 @@ impl CacheRecorder {
             stats,
         });
         save_manifest(&self.dir, &self.manifest)?;
+        self.last_snapshot = Some(snap);
         Ok(true)
     }
 
     pub fn finish(self) -> Result<CacheManifest, String> {
         save_manifest(&self.dir, &self.manifest)?;
         Ok(self.manifest)
+    }
+}
+
+/// In-memory ring of recent snapshots (issue #23 phase 2), fed while
+/// a GUI sequence export records to disk. Keyed by output frame
+/// index; byte-capped with oldest-first (smallest index) eviction.
+/// Grid-specific: inserting a snapshot at a different grid clears
+/// the ring first (fields from two grids are never mixed).
+#[derive(Debug)]
+pub struct RamFrameCache {
+    frames: std::collections::BTreeMap<u32, FrameSnapshot>,
+    total_bytes: u64,
+    max_bytes: u64,
+    grid_res: Option<u32>,
+}
+
+impl RamFrameCache {
+    pub fn new(max_mb: f32) -> Self {
+        Self {
+            frames: std::collections::BTreeMap::new(),
+            total_bytes: 0,
+            max_bytes: Self::cap_bytes(max_mb),
+            grid_res: None,
+        }
+    }
+
+    fn cap_bytes(max_mb: f32) -> u64 {
+        let mb = if max_mb.is_finite() && max_mb > 0.0 {
+            max_mb
+        } else {
+            DEFAULT_RAM_CACHE_MAX_MB
+        };
+        ((mb as f64 * 1024.0 * 1024.0) as u64).max(1)
+    }
+
+    /// Resize the cap, evicting oldest frames until within it.
+    pub fn set_max_mb(&mut self, max_mb: f32) {
+        self.max_bytes = Self::cap_bytes(max_mb);
+        self.evict();
+    }
+
+    pub fn max_mb(&self) -> f32 {
+        self.max_bytes as f32 / (1024.0 * 1024.0)
+    }
+
+    pub fn total_mb(&self) -> f32 {
+        self.total_bytes as f32 / (1024.0 * 1024.0)
+    }
+
+    pub fn len(&self) -> usize {
+        self.frames.len()
+    }
+
+    pub fn clear(&mut self) {
+        self.frames.clear();
+        self.total_bytes = 0;
+        self.grid_res = None;
+    }
+
+    /// Frame indices currently held, ascending (sparse-safe scrub list).
+    pub fn indices(&self) -> Vec<u32> {
+        self.frames.keys().copied().collect()
+    }
+
+    pub fn get(&self, index: u32) -> Option<&FrameSnapshot> {
+        self.frames.get(&index)
+    }
+
+    fn evict(&mut self) {
+        while self.total_bytes > self.max_bytes {
+            let Some((&oldest, snap)) = self.frames.iter().next() else {
+                break;
+            };
+            let bytes = snap.byte_len() as u64;
+            self.frames.remove(&oldest);
+            self.total_bytes = self.total_bytes.saturating_sub(bytes);
+        }
+        if self.frames.is_empty() {
+            self.grid_res = None;
+        }
+    }
+
+    /// Insert (or replace) a snapshot under its recorded output
+    /// `index`. Returns false when the single frame itself exceeds
+    /// the cap (ring left unchanged).
+    pub fn insert(&mut self, index: u32, snap: FrameSnapshot) -> bool {
+        let bytes = snap.byte_len() as u64;
+        if bytes > self.max_bytes {
+            return false;
+        }
+        if self.grid_res.is_some_and(|g| g != snap.grid_res) {
+            self.clear();
+        }
+        if let Some(old) = self.frames.insert(index, snap) {
+            self.total_bytes = self.total_bytes.saturating_sub(old.byte_len() as u64);
+        }
+        self.grid_res = self.frames.values().next().map(|s| s.grid_res);
+        self.total_bytes += bytes;
+        self.evict();
+        true
     }
 }
 
@@ -666,5 +776,39 @@ mod tests {
         // Missing manifest directory -> clean error.
         let e = load_manifest(&dir).unwrap_err();
         assert!(e.contains("no snapshot cache"), "{e}");
+        // Small positive caps are honored (not silently defaulted).
+        let rec2 = CacheRecorder::create(&dir, 8, 60.0, 1.0 / 60.0, 0, 8.0, 20.0 / 1024.0).unwrap();
+        assert_eq!(rec2.max_bytes, 20 * 1024);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ram_cache_eviction_replace_and_grid_guard() {
+        // 8^3 snapshot = 8228 bytes; cap ~20 KiB fits two frames.
+        let mut ram = RamFrameCache::new(20.0 / 1024.0);
+        for i in 0..4u32 {
+            assert!(ram.insert(i, sample_snapshot(8)));
+        }
+        assert_eq!(ram.indices(), vec![2, 3], "oldest evicted first");
+        assert!(ram.get(0).is_none() && ram.get(3).is_some());
+        // Replacing an index keeps byte accounting exact.
+        let before = ram.total_mb();
+        assert!(ram.insert(3, sample_snapshot(8)));
+        assert_eq!(ram.total_mb(), before);
+        assert_eq!(ram.len(), 2);
+        // Shrinking the cap evicts immediately.
+        ram.set_max_mb((8228.0 * 1.5) / (1024.0 * 1024.0));
+        assert_eq!(ram.indices(), vec![3]);
+        // A single oversized frame is refused, ring unchanged.
+        assert!(!ram.insert(9, sample_snapshot(16)));
+        assert_eq!(ram.indices(), vec![3]);
+        // Grid change clears first, then accepts.
+        ram.set_max_mb(64.0);
+        assert!(ram.insert(0, sample_snapshot(16)));
+        assert_eq!(ram.indices(), vec![0]);
+        assert_eq!(ram.get(0).unwrap().grid_res, 16);
+        ram.clear();
+        assert_eq!(ram.len(), 0);
+        assert!(ram.indices().is_empty());
     }
 }

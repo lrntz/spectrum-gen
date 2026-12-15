@@ -98,9 +98,11 @@ changes the result instantly, with no baking.
   from smoke/fuel/temperature/velocity fields; record per-frame field
   snapshots while exporting (`--cache-out` / GUI "Record while
   exporting sequence"), export cached frame ranges without
-  re-simulating (`--cache-in --cache-frame/--cache-range`), and resume
-  stepping from any cached frame (`--cache-resume`). Caches are capped
-  by a configurable MB limit and verified on load.
+  re-simulating (`--cache-in --cache-frame/--cache-range`), resume
+  stepping from any cached frame (`--cache-resume`), and scrub
+  recorded frames in the GUI Transport timeline (RAM ring first,
+  disk second; Step/Play resumes from the loaded frame). Caches are
+  capped by a configurable MB limit and verified on load.
 - **Explosions** — one-shot blasts (up to 2) with impulse/shock
   front, flash core, seeded vortex ring (mushroom) and delayed
   afterburn, all as total doses in preset JSON; GUI Ignite-now

@@ -204,6 +204,17 @@ pub struct AppState {
     pub cache_scrub: u32,
     pub cache_count: u32,
     pub cache_info: String,
+    /// Scrubbable frame indices (issue #23 phase 2): recorded-order
+    /// manifest indices (sparse-safe) or RAM-ring indices.
+    pub cache_indices: Vec<u32>,
+    /// Position within `cache_indices` shown by the Transport slider.
+    pub cache_scrub_pos: usize,
+    /// Frame index currently loaded from cache, if any.
+    pub cache_loaded_index: Option<u32>,
+    /// RAM ring cap in MiB (editor pref, like `cache_max_mb`).
+    pub cache_ram_mb: f32,
+    /// RAM ring occupancy text (frames · MiB), refreshed by Runtime.
+    pub cache_ram_info: String,
     pub want_cache_load: bool,
     /// Explosion "Ignite now" (issue #35): consumed by the Runtime to
     /// stamp `ignition_frame` from the live sim clock.
@@ -345,6 +356,11 @@ impl AppState {
             cache_scrub: 0,
             cache_count: 0,
             cache_info: String::new(),
+            cache_indices: Vec::new(),
+            cache_scrub_pos: 0,
+            cache_loaded_index: None,
+            cache_ram_mb: crate::cache::DEFAULT_RAM_CACHE_MAX_MB,
+            cache_ram_info: String::new(),
             want_cache_load: false,
             want_ignite_explosion: None,
             want_frame_camera: false,
@@ -1733,6 +1749,54 @@ pub fn draw(
                             actions.reset_sim = true;
                         }
                     });
+                    // Cache timeline scrubber (issue #23 phase 2):
+                    // position-based over the recorded frame indices;
+                    // loading pauses playback on the cached frame —
+                    // Play/Step then resumes stepping from it.
+                    if !state.cache_indices.is_empty() {
+                        let last = state.cache_indices.len() - 1;
+                        state.cache_scrub_pos = state.cache_scrub_pos.min(last);
+                        let mut pos = state.cache_scrub_pos as u32;
+                        let mut load_frame: Option<u32> = None;
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("Cache")
+                                    .color(TEXT_MAIN)
+                                    .size(12.5),
+                            );
+                            if ui.small_button("<").clicked() && pos > 0 {
+                                pos -= 1;
+                                load_frame =
+                                    Some(state.cache_indices[pos as usize]);
+                            }
+                            let resp =
+                                ui.add(Slider::new(&mut pos, 0..=last as u32).text(""));
+                            if resp.changed() {
+                                load_frame =
+                                    Some(state.cache_indices[pos as usize]);
+                            }
+                            if ui.small_button(">").clicked() && (pos as usize) < last {
+                                pos += 1;
+                                load_frame =
+                                    Some(state.cache_indices[pos as usize]);
+                            }
+                        });
+                        if let Some(frame_idx) = load_frame {
+                            state.cache_scrub_pos = pos as usize;
+                            state.cache_scrub = frame_idx;
+                            state.want_cache_load = true;
+                        }
+                        let shown = state
+                            .cache_loaded_index
+                            .map(|i| format!("frame {i} loaded — Step/Play resumes from it"))
+                            .unwrap_or_else(|| {
+                                format!(
+                                    "frame {}",
+                                    state.cache_indices[state.cache_scrub_pos]
+                                )
+                            });
+                        ui.label(RichText::new(shown).color(TEXT_MUTED).size(11.0));
+                    }
                     slider_f32(
                         ui,
                         "Time scale",
@@ -1974,6 +2038,21 @@ pub fn draw(
                             );
                         });
                         ui.horizontal(|ui| {
+                            ui.label(RichText::new("RAM MB").color(TEXT_MAIN).size(12.5));
+                            ui.add(
+                                egui::DragValue::new(&mut state.cache_ram_mb)
+                                    .range(1.0..=4096.0)
+                                    .speed(8.0),
+                            );
+                        });
+                        if !state.cache_ram_info.is_empty() {
+                            ui.label(
+                                RichText::new(state.cache_ram_info.clone())
+                                    .color(TEXT_MUTED)
+                                    .size(11.0),
+                            );
+                        }
+                        ui.horizontal(|ui| {
                             ui.label(RichText::new("Frame").color(TEXT_MAIN).size(12.5));
                             let max_frame = state.cache_count.saturating_sub(1);
                             ui.add(
@@ -1990,6 +2069,14 @@ pub fn draw(
                                 )) {
                                     Ok(m) => {
                                         state.cache_count = m.frames.len() as u32;
+                                        state.cache_indices =
+                                            m.frames.iter().map(|f| f.index).collect();
+                                        if state.cache_scrub_pos >= state.cache_indices.len() {
+                                            state.cache_scrub_pos = state
+                                                .cache_indices
+                                                .len()
+                                                .saturating_sub(1);
+                                        }
                                         state.cache_info = format!(
                                             "{} frames · {:.1} MB (cap {:.0} MB)",
                                             m.frames.len(),
