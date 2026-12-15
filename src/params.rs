@@ -23,6 +23,8 @@ pub const MAX_FORCES: usize = 8;
 pub const MAX_COLLIDERS: usize = 4;
 /// Maximum point lights the render shaders accept (issue #15 phase 2).
 pub const MAX_POINT_LIGHTS: usize = 4;
+/// Maximum explosions the GPU shaders accept (issue #35).
+pub const MAX_EXPLOSIONS: usize = 2;
 /// Maximum path keys per emitter (issue #8).
 pub const MAX_PATH_KEYS: usize = 64;
 /// Maximum keyframe tracks per preset (issue #12).
@@ -634,6 +636,152 @@ fn catmull_rom(
     (pos, der)
 }
 
+/// One-shot explosion (issue #35 v2): a fixed total impulse + total
+/// scalar doses delivered over short, separate envelopes — flash
+/// core (fuel/smoke/temp), shock shell (thin radial Δv + dust ring),
+/// seeded vortex ring (mushroom), delayed afterburn reignition.
+/// All doses are TOTALS (not per-second rates), front-loaded, with
+/// compact-support profiles; see `Params::explosion_state`.
+/// The v1 model (reverted `d0abe78`) sustained a radial acceleration
+/// with a delayed-peaking envelope and a ballooning filled ball,
+/// which read as a slow fog dome; v2 replaces the model, keeping
+/// the gated-pass plumbing.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Explosion {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Blast centre in world units (required, like `Emitter.position`).
+    pub position: [f32; 3],
+    /// Timeline frame of ignition (converted via `Params.fps`).
+    #[serde(default)]
+    pub ignition_frame: u32,
+    /// Core radius at ignition in metres.
+    #[serde(default = "explosion_default_radius")]
+    pub radius: f32,
+    /// Total peak-shell radial Δv in m/s (integrated over the
+    /// impulse envelope, independent of fps/substeps).
+    #[serde(default = "explosion_default_impulse")]
+    pub impulse: f32,
+    /// Initial shock-front speed in m/s (front decelerates
+    /// exponentially with `shock_decay`).
+    #[serde(default = "explosion_default_shock_speed")]
+    pub shock_speed: f32,
+    /// Front deceleration time constant in seconds.
+    #[serde(default = "explosion_default_shock_decay")]
+    pub shock_decay: f32,
+    /// Duration over which the impulse is delivered (seconds);
+    /// front-loaded exponential, most Δv in the first third.
+    #[serde(default = "explosion_default_impulse_duration")]
+    pub impulse_duration: f32,
+    /// Vortex-ring strength in m/s peak Δv (the mushroom mechanism).
+    #[serde(default = "explosion_default_ring")]
+    pub ring_strength: f32,
+    /// Total fuel dose deposited in the flash core.
+    #[serde(default = "explosion_default_fuel")]
+    pub fuel: f32,
+    /// Total smoke dose deposited in the flash core.
+    #[serde(default = "explosion_default_smoke")]
+    pub smoke: f32,
+    /// Total temperature dose deposited in the flash core.
+    #[serde(default = "explosion_default_temp")]
+    pub temp: f32,
+    /// Flash-core deposition duration in seconds.
+    #[serde(default = "explosion_default_core_duration")]
+    pub core_duration: f32,
+    /// Total smoke dose deposited in the vortex-ring torus (the
+    /// dust halo the ring velocity then expands). Deposited over a
+    /// short window while the ring forms.
+    #[serde(default = "explosion_default_shell")]
+    pub ring_smoke: f32,
+    /// Extra fuel dose reignited at the risen core after the delay.
+    #[serde(default = "explosion_default_afterburn")]
+    pub afterburn: f32,
+    /// Delay before afterburn reignition, in seconds.
+    #[serde(default = "explosion_default_afterburn_delay")]
+    pub afterburn_delay: f32,
+}
+
+fn explosion_default_radius() -> f32 {
+    0.55
+}
+fn explosion_default_impulse() -> f32 {
+    7.0
+}
+fn explosion_default_shock_speed() -> f32 {
+    5.0
+}
+fn explosion_default_shock_decay() -> f32 {
+    0.45
+}
+fn explosion_default_impulse_duration() -> f32 {
+    0.14
+}
+fn explosion_default_ring() -> f32 {
+    3.0
+}
+fn explosion_default_fuel() -> f32 {
+    2.6
+}
+fn explosion_default_smoke() -> f32 {
+    1.3
+}
+fn explosion_default_temp() -> f32 {
+    1.35
+}
+fn explosion_default_core_duration() -> f32 {
+    0.16
+}
+fn explosion_default_shell() -> f32 {
+    0.5
+}
+fn explosion_default_afterburn() -> f32 {
+    0.6
+}
+fn explosion_default_afterburn_delay() -> f32 {
+    0.40
+}
+
+impl Default for Explosion {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            position: [DOMAIN_SIZE * 0.5, 1.0, DOMAIN_SIZE * 0.5],
+            ignition_frame: 0,
+            radius: explosion_default_radius(),
+            impulse: explosion_default_impulse(),
+            shock_speed: explosion_default_shock_speed(),
+            shock_decay: explosion_default_shock_decay(),
+            impulse_duration: explosion_default_impulse_duration(),
+            ring_strength: explosion_default_ring(),
+            fuel: explosion_default_fuel(),
+            smoke: explosion_default_smoke(),
+            temp: explosion_default_temp(),
+            core_duration: explosion_default_core_duration(),
+            ring_smoke: explosion_default_shell(),
+            afterburn: explosion_default_afterburn(),
+            afterburn_delay: explosion_default_afterburn_delay(),
+        }
+    }
+}
+
+/// Per-substep explosion state packed for the GPU (issue #35):
+/// all `*_step`/Δv values already include this substep's `dt`
+/// weight, so their time integrals equal the configured totals.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ExplosionState {
+    pub position: [f32; 3],
+    pub front_radius: f32,
+    pub core_position: [f32; 3],
+    pub core_radius: f32,
+    pub dv_shell: f32,
+    pub dv_ring: f32,
+    pub ring_radius: f32,
+    pub fuel_step: f32,
+    pub smoke_step: f32,
+    pub temp_step: f32,
+    pub ring_step: f32,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Params {
     // ---- simulation (GPU stable-fluids grid) ----
@@ -787,6 +935,9 @@ pub struct Params {
     // ---- point lights (issue #15 phase 2; empty = sun-only, as before) ----
     #[serde(default)]
     pub point_lights: Vec<PointLight>,
+    // ---- explosions (issue #35; empty = no dispatch, stock path) ----
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub explosions: Vec<Explosion>,
     // ---- OpenVDB export options (issue #20 phase 1; defaults = legacy) ----
     /// Axis preset baked into the VDB transform: "blender_zup" (default,
     /// Y-up sim rotated to Blender Z-up) or "yup" (identity rotation for
@@ -984,6 +1135,7 @@ impl Default for Params {
             forces: Vec::new(),
             colliders: Vec::new(),
             point_lights: Vec::new(),
+            explosions: Vec::new(),
             vdb_axis: default_vdb_axis(),
             vdb_velocity: false,
             vdb_unit_scale: default_vdb_unit_scale(),
@@ -1164,6 +1316,27 @@ impl Params {
             l.intensity = l.intensity.clamp(0.0, 8.0);
             l.range = l.range.clamp(0.25, 16.0);
         }
+        // Explosions (issue #35): dose/impulse envelopes clamp to the
+        // stable ranges documented on the fields.
+        self.explosions.truncate(MAX_EXPLOSIONS);
+        for e in &mut self.explosions {
+            e.position[0] = e.position[0].clamp(-1.0, self.domain_size + 1.0);
+            e.position[2] = e.position[2].clamp(-1.0, self.domain_size + 1.0);
+            e.position[1] = e.position[1].clamp(0.0, self.domain_size);
+            e.radius = e.radius.clamp(0.08, 2.5);
+            e.impulse = e.impulse.clamp(0.0, 20.0);
+            e.shock_speed = e.shock_speed.clamp(0.0, 16.0);
+            e.shock_decay = e.shock_decay.clamp(0.05, 3.0);
+            e.impulse_duration = e.impulse_duration.clamp(0.03, 0.8);
+            e.ring_strength = e.ring_strength.clamp(0.0, 10.0);
+            e.fuel = e.fuel.clamp(0.0, 8.0);
+            e.smoke = e.smoke.clamp(0.0, 8.0);
+            e.temp = e.temp.clamp(0.0, 2.0);
+            e.core_duration = e.core_duration.clamp(0.02, 1.2);
+            e.ring_smoke = e.ring_smoke.clamp(0.0, 4.0);
+            e.afterburn = e.afterburn.clamp(0.0, 3.0);
+            e.afterburn_delay = e.afterburn_delay.clamp(0.0, 2.5);
+        }
         // VDB export options (issue #20): unknown axis strings fall back
         // to the legacy Blender preset; degenerate scales reset to 1.
         if self.vdb_axis != "yup" && self.vdb_axis != "blender_zup" {
@@ -1185,6 +1358,135 @@ impl Params {
         self.pass_pack
             .retain(|c| PASS_CHANNELS.contains(&c.as_str()));
         self.pass_pack.truncate(4);
+    }
+
+    /// Explosion state at `sim_time_mid` (issue #35 v2), or `None`
+    /// when the blast is disabled, not yet ignited, finished, or has
+    /// nothing to deliver this substep. Pure function of
+    /// (params, time, dt): the same fn drives GPU packing and the
+    /// dispatch gate, so live/export/cache-restore all integrate
+    /// the same totals. Age comes from accumulated `sim_time`
+    /// (restored by cache/VDB/reset), not from the frame counter.
+    pub fn explosion_state(
+        &self,
+        idx: usize,
+        sim_time_mid: f32,
+        dt: f32,
+    ) -> Option<ExplosionState> {
+        let e = self.explosions.get(idx)?;
+        if !e.enabled || !dt.is_finite() || dt <= 0.0 || !sim_time_mid.is_finite() {
+            return None;
+        }
+        let finite = e.position.iter().all(|v| v.is_finite())
+            && e.radius.is_finite()
+            && e.impulse.is_finite()
+            && e.shock_speed.is_finite()
+            && e.shock_decay.is_finite()
+            && e.impulse_duration.is_finite()
+            && e.ring_strength.is_finite()
+            && e.fuel.is_finite()
+            && e.smoke.is_finite()
+            && e.temp.is_finite()
+            && e.core_duration.is_finite()
+            && e.ring_smoke.is_finite()
+            && e.afterburn.is_finite()
+            && e.afterburn_delay.is_finite();
+        if !finite {
+            return None;
+        }
+        if e.impulse <= 0.0
+            && e.ring_strength <= 0.0
+            && e.fuel <= 0.0
+            && e.smoke <= 0.0
+            && e.temp <= 0.0
+            && e.ring_smoke <= 0.0
+            && e.afterburn <= 0.0
+        {
+            return None;
+        }
+        let fps = if self.fps.is_finite() && self.fps > 0.0 {
+            self.fps
+        } else {
+            60.0
+        };
+        let mut age = sim_time_mid - e.ignition_frame as f32 / fps;
+        if self.loop_frames > 0 && self.loop_mode == LoopMode::Seamless {
+            let len = self.loop_frames as f32 / fps;
+            if len > 0.0 {
+                age = age.rem_euclid(len);
+            }
+        }
+        if age < 0.0 {
+            return None;
+        }
+        let radius = e.radius.max(0.01);
+        let decay = e.shock_decay.max(0.01);
+        // Decelerating front: saturating exponential radius.
+        let front_radius = radius + e.shock_speed * decay * (1.0 - (-age / decay).exp());
+        // Impulse: front-loaded exponential with a short smooth rise;
+        // integral normalised to ~1 so substeps deliver `impulse` total.
+        let tau = (e.impulse_duration.max(0.01)) / 3.0;
+        let w_imp = if age < 5.0 * tau {
+            let rise_t = (age / (0.3 * tau)).clamp(0.0, 1.0);
+            let rise = rise_t * rise_t * (3.0 - 2.0 * rise_t);
+            (-age / tau).exp() * rise * dt / (0.93 * tau)
+        } else {
+            0.0
+        };
+        // Flash core: sin^2 bump, integral = duration/2.
+        let core_dur = e.core_duration.max(0.01);
+        let u_core = age / core_dur;
+        let w_core = if u_core < 1.0 {
+            let s = (std::f32::consts::PI * u_core).sin();
+            s * s * dt / (core_dur * 0.5)
+        } else {
+            0.0
+        };
+        let core_pos = [
+            e.position[0],
+            e.position[1] + 0.9 * age.min(2.0 * core_dur + e.afterburn_delay),
+            e.position[2],
+        ];
+        let core_radius = (radius * (1.0 + 0.6 * u_core)).min(2.2 * radius);
+        // Shock-shell smoke: short exponential window (0.85 s) so the
+        // deposits form a thin shell the front carries outward,
+        // rather than filling the swept volume into a fog ball.
+        let w_shell = if age < 0.85 {
+            (-age / 0.28).exp() * dt / (0.28 * (1.0 - (-3.0f32).exp()))
+        } else {
+            0.0
+        };
+        // Afterburn: delayed sin^2 reignition at the risen core.
+        let u_ab = (age - e.afterburn_delay) / 0.8;
+        let w_ab = if (0.0..1.0).contains(&u_ab) {
+            let s = (std::f32::consts::PI * u_ab).sin();
+            s * s * dt / 0.4
+        } else {
+            0.0
+        };
+        let st = ExplosionState {
+            position: e.position,
+            front_radius,
+            core_position: core_pos,
+            core_radius,
+            dv_shell: e.impulse * w_imp,
+            dv_ring: e.ring_strength * w_imp,
+            ring_radius: 0.72 * front_radius,
+            fuel_step: e.fuel * w_core + e.afterburn * w_ab,
+            smoke_step: e.smoke * w_core,
+            temp_step: e.temp * w_core + 0.55 * e.afterburn * w_ab,
+            ring_step: e.ring_smoke * w_shell,
+        };
+        if st.dv_shell == 0.0
+            && st.dv_ring == 0.0
+            && st.fuel_step == 0.0
+            && st.smoke_step == 0.0
+            && st.temp_step == 0.0
+            && st.ring_step == 0.0
+        {
+            return None;
+        }
+        Some(st)
     }
 
     /// Emitter properties addressable as `emitter<N>.<prop>`.
@@ -1251,6 +1553,28 @@ impl Params {
         "range",
     ];
 
+    /// Explosion properties addressable as `explosion<N>.<prop>`
+    /// (issue #35). `ignition_frame` is deliberately not animatable.
+    pub const ANIMATABLE_EXPLOSION_FIELDS: &'static [&'static str] = &[
+        "enabled",
+        "position.x",
+        "position.y",
+        "position.z",
+        "radius",
+        "impulse",
+        "shock_speed",
+        "shock_decay",
+        "impulse_duration",
+        "ring_strength",
+        "fuel",
+        "smoke",
+        "temp",
+        "core_duration",
+        "ring_smoke",
+        "afterburn",
+        "afterburn_delay",
+    ];
+
     /// Field names offered for NEW keyframes (Animation panel picker
     /// and CLI `--keyframe`): the original target set of global
     /// scalars plus per-emitter rate/fuel/smoke/temp/swirl/radius/
@@ -1289,6 +1613,22 @@ impl Params {
         for i in 0..self.emitters.len() {
             for prop in OFFERED_EMITTER {
                 out.push(format!("emitter{i}.{prop}"));
+            }
+        }
+        // Explosions (issue #35): the energy subset is offered like
+        // the emitter set; the rest stays evaluatable-only.
+        const OFFERED_EXPLOSION: [&str; 7] = [
+            "radius",
+            "impulse",
+            "shock_speed",
+            "ring_strength",
+            "fuel",
+            "smoke",
+            "temp",
+        ];
+        for i in 0..self.explosions.len() {
+            for prop in OFFERED_EXPLOSION {
+                out.push(format!("explosion{i}.{prop}"));
             }
         }
         out
@@ -1468,6 +1808,30 @@ impl Params {
                         "range" => l.range,
                         _ => return None,
                     }
+                } else if let Some((idx, prop)) =
+                    Self::parse_indexed_field(other, "explosion", Self::ANIMATABLE_EXPLOSION_FIELDS)
+                {
+                    let e = self.explosions.get(idx)?;
+                    match prop {
+                        "enabled" => e.enabled as u8 as f32,
+                        "position.x" => e.position[0],
+                        "position.y" => e.position[1],
+                        "position.z" => e.position[2],
+                        "radius" => e.radius,
+                        "impulse" => e.impulse,
+                        "shock_speed" => e.shock_speed,
+                        "shock_decay" => e.shock_decay,
+                        "impulse_duration" => e.impulse_duration,
+                        "ring_strength" => e.ring_strength,
+                        "fuel" => e.fuel,
+                        "smoke" => e.smoke,
+                        "temp" => e.temp,
+                        "core_duration" => e.core_duration,
+                        "ring_smoke" => e.ring_smoke,
+                        "afterburn" => e.afterburn,
+                        "afterburn_delay" => e.afterburn_delay,
+                        _ => return None,
+                    }
                 } else {
                     return None;
                 }
@@ -1615,6 +1979,32 @@ impl Params {
                         "color.b" => l.color[2] = value,
                         "intensity" => l.intensity = value,
                         "range" => l.range = value,
+                        _ => return false,
+                    }
+                } else if let Some((idx, prop)) =
+                    Self::parse_indexed_field(other, "explosion", Self::ANIMATABLE_EXPLOSION_FIELDS)
+                {
+                    let Some(e) = self.explosions.get_mut(idx) else {
+                        return false;
+                    };
+                    match prop {
+                        "enabled" => e.enabled = b,
+                        "position.x" => e.position[0] = value,
+                        "position.y" => e.position[1] = value,
+                        "position.z" => e.position[2] = value,
+                        "radius" => e.radius = value,
+                        "impulse" => e.impulse = value,
+                        "shock_speed" => e.shock_speed = value,
+                        "shock_decay" => e.shock_decay = value,
+                        "impulse_duration" => e.impulse_duration = value,
+                        "ring_strength" => e.ring_strength = value,
+                        "fuel" => e.fuel = value,
+                        "smoke" => e.smoke = value,
+                        "temp" => e.temp = value,
+                        "core_duration" => e.core_duration = value,
+                        "ring_smoke" => e.ring_smoke = value,
+                        "afterburn" => e.afterburn = value,
+                        "afterburn_delay" => e.afterburn_delay = value,
                         _ => return false,
                     }
                 } else {
@@ -2092,6 +2482,174 @@ pub fn builtin_presets() -> Vec<Preset> {
         },
     ));
 
+    // Fireball — airburst explosion, no steady emitter (issue #35).
+    // One-shot Δv + flash core + seeded vortex ring; a point-light
+    // track flashes with the blast (lights shade smoke only).
+    out.push(Preset::new(
+        "Fireball",
+        "Airburst fireball: flash, shockwave and rising mushroom cap.",
+        &["explosion", "fireball", "shockwave", "airburst"],
+        "Explosion",
+        {
+            let mut p = Params::default();
+            p.grid_res = 96;
+            p.pressure_iters = 12;
+            p.substeps = 3;
+            p.emitters = Vec::new();
+            p.explosions = vec![Explosion {
+                position: [c, 1.9, c],
+                ignition_frame: 30,
+                radius: 0.8,
+                impulse: 11.0,
+                shock_speed: 7.0,
+                shock_decay: 0.5,
+                impulse_duration: 0.13,
+                ring_strength: 5.5,
+                fuel: 3.2,
+                smoke: 1.9,
+                temp: 1.6,
+                core_duration: 0.18,
+                ring_smoke: 0.7,
+                afterburn: 1.1,
+                afterburn_delay: 0.45,
+                ..Explosion::default()
+            }];
+            p.point_lights = vec![PointLight {
+                position: [c, 1.9, c],
+                color: [1.0, 0.8, 0.55],
+                intensity: 0.0,
+                range: 9.0,
+                ..PointLight::default()
+            }];
+            p.tracks.push(ParamTrack {
+                field: "light0.intensity".to_string(),
+                keys: [(29, 0.0), (31, 6.0), (45, 1.2), (90, 0.0)]
+                    .iter()
+                    .map(|&(frame, value)| Keyframe {
+                        frame,
+                        value,
+                        interp: KeyInterp::Linear,
+                    })
+                    .collect(),
+            });
+            p.buoyancy = 6.5;
+            p.vorticity = 2.2;
+            p.drag = 0.22;
+            p.turbulence = 2.2;
+            p.turbulence_scale = 2.6;
+            p.turbulence_speed = 0.9;
+            p.smoke_dissipation = 0.10;
+            p.fuel_dissipation = 0.06;
+            p.temp_cooling = 0.9;
+            p.burn_rate = 1.25;
+            p.heat_release = 1.6;
+            p.smoke_yield = 0.75;
+            p.flame_intensity = 2.8;
+            p.loop_frames = 300;
+            p
+        },
+    ));
+
+    // Ground Blast — established plume blown out at the base, then
+    // the emitter reignites underneath (real afterburn column).
+    out.push(Preset::new(
+        "Ground Blast",
+        "Ground burst through a live plume, then reignition.",
+        &["explosion", "ground", "plume", "afterburn"],
+        "Explosion",
+        {
+            let mut p = Params::default();
+            p.grid_res = 96;
+            p.pressure_iters = 12;
+            p.substeps = 3;
+            p.emitters = vec![Emitter::new([c, 0.15, c], 1.0, 0.85, 2.4, 1.0, 1.05, 0.7)];
+            p.add_key("emitter0.rate", 0, 0.85);
+            p.add_key("emitter0.rate", 50, 0.85);
+            p.add_key("emitter0.rate", 70, 0.25);
+            p.add_key("emitter0.rate", 115, 0.85);
+            p.explosions = vec![Explosion {
+                position: [c, 1.0, c],
+                ignition_frame: 55,
+                radius: 0.7,
+                impulse: 10.0,
+                shock_speed: 7.0,
+                shock_decay: 0.4,
+                impulse_duration: 0.12,
+                ring_strength: 4.0,
+                fuel: 2.2,
+                smoke: 1.6,
+                temp: 1.45,
+                core_duration: 0.15,
+                ring_smoke: 0.8,
+                afterburn: 0.5,
+                afterburn_delay: 0.35,
+                ..Explosion::default()
+            }];
+            p.buoyancy = 5.8;
+            p.vorticity = 1.9;
+            p.drag = 0.28;
+            p.turbulence = 1.7;
+            p.turbulence_scale = 3.0;
+            p.turbulence_speed = 0.8;
+            p.smoke_dissipation = 0.16;
+            p.fuel_dissipation = 0.12;
+            p.temp_cooling = 1.1;
+            p.burn_rate = 1.15;
+            p.heat_release = 1.4;
+            p.smoke_yield = 0.7;
+            p
+        },
+    ));
+
+    // Shock Ring — weak fire, strong dust ring showcase.
+    out.push(Preset::new(
+        "Shock Ring",
+        "Dust shock ring with a vortex-ring smoke halo.",
+        &["explosion", "ring", "dust", "shockwave"],
+        "Explosion",
+        {
+            let mut p = Params::default();
+            p.grid_res = 96;
+            p.pressure_iters = 12;
+            p.substeps = 3;
+            p.emitters = Vec::new();
+            p.explosions = vec![Explosion {
+                position: [c, 1.3, c],
+                ignition_frame: 30,
+                radius: 0.65,
+                impulse: 13.0,
+                shock_speed: 9.0,
+                shock_decay: 0.3,
+                impulse_duration: 0.10,
+                ring_strength: 6.5,
+                fuel: 0.5,
+                smoke: 0.7,
+                temp: 0.6,
+                core_duration: 0.10,
+                ring_smoke: 2.6,
+                afterburn: 0.1,
+                afterburn_delay: 0.5,
+                ..Explosion::default()
+            }];
+            p.buoyancy = 4.2;
+            p.vorticity = 2.6;
+            p.drag = 0.35;
+            p.turbulence = 1.0;
+            p.turbulence_scale = 2.2;
+            p.turbulence_speed = 0.6;
+            p.smoke_dissipation = 0.10;
+            p.fuel_dissipation = 0.3;
+            p.temp_cooling = 1.8;
+            p.burn_rate = 0.8;
+            p.heat_release = 0.9;
+            p.smoke_yield = 0.5;
+            p.smoke_density = 1.3;
+            p.detail = 0.45;
+            p.loop_frames = 360;
+            p
+        },
+    ));
+
     out
 }
 
@@ -2403,6 +2961,123 @@ mod tests {
         assert!(p.set_field_value("emitter0.smoke_color.r", 0.3));
         assert_eq!(p.field_value("emitter0.smoke_color.r"), Some(0.3));
         assert!(!p.set_field_value("emitter0.smoke_color.x", 0.3));
+    }
+
+    #[test]
+    fn explosion_state_integrals_match_configured_totals() {
+        // Issue #35 v2: per-substep weights integrate to the totals
+        // (impulse/dv, core doses) independent of dt, and every
+        // envelope is compact (zero outside its window).
+        let mut p = Params::default();
+        p.explosions = vec![Explosion {
+            ignition_frame: 0,
+            ..Explosion::default()
+        }];
+        for dt in [1.0 / 240.0, 1.0 / 60.0, 1.0 / 24.0] {
+            let (mut dv, mut ring, mut fuel, mut smoke, mut temp) = (0.0, 0.0, 0.0, 0.0, 0.0);
+            let mut t = 0.0;
+            while t < 3.0 {
+                if let Some(st) = p.explosion_state(0, t + dt * 0.5, dt) {
+                    dv += st.dv_shell;
+                    ring += st.dv_ring;
+                    fuel += st.fuel_step;
+                    smoke += st.smoke_step;
+                    temp += st.temp_step;
+                }
+                t += dt;
+            }
+            let e = &p.explosions[0];
+            assert!(
+                (dv - e.impulse).abs() < 0.08 * e.impulse + 1e-4,
+                "dt={dt} dv={dv}"
+            );
+            assert!((ring - e.ring_strength).abs() < 0.08 * e.ring_strength + 1e-4);
+            // Fuel includes the afterburn dose on top of the core dose.
+            let fuel_total = e.fuel + e.afterburn;
+            assert!(
+                (fuel - fuel_total).abs() < 0.06 * fuel_total + 1e-4,
+                "dt={dt} fuel={fuel}"
+            );
+            assert!(
+                (smoke - e.smoke).abs() < 0.06 * e.smoke + 1e-4,
+                "dt={dt} smoke={smoke}"
+            );
+            // Temp = core dose + 0.55 * afterburn.
+            let temp_total = e.temp + 0.55 * e.afterburn;
+            assert!(
+                (temp - temp_total).abs() < 0.06 * temp_total + 1e-4,
+                "dt={dt} temp={temp}"
+            );
+        }
+    }
+
+    #[test]
+    fn explosion_state_gating_front_and_legacy_json() {
+        let mut p = Params::default();
+        // Legacy/default Params serialize no explosions key.
+        let text = p.to_json();
+        assert!(!text.contains("explosions"));
+        let back = Params::from_json(&text).expect("legacy JSON");
+        assert!(back.explosions.is_empty());
+        p.explosions = vec![Explosion {
+            ignition_frame: 60,
+            ..Explosion::default()
+        }];
+        // Before ignition (fps default 60 -> ignition at t=1s): off.
+        assert!(p.explosion_state(0, 0.5, 1.0 / 60.0).is_none());
+        // At ignition the front is the core radius, then decelerates:
+        // R(t) grows monotonically with shrinking increments.
+        let r0 = p
+            .explosion_state(0, 1.0 + 1e-6, 1e-4)
+            .expect("active at ignition")
+            .front_radius;
+        assert!((r0 - p.explosions[0].radius).abs() < 0.02, "r0={r0}");
+        let mut p2 = Params::default();
+        p2.explosions = vec![Explosion {
+            ignition_frame: 0,
+            impulse: 0.0,
+            ring_strength: 0.0,
+            fuel: 0.0,
+            smoke: 0.0,
+            temp: 0.0,
+            ring_smoke: 1.0,
+            afterburn: 0.0,
+            ..Explosion::default()
+        }];
+        let times = [0.1, 0.3, 0.5, 0.7];
+        let radii: Vec<f32> = times
+            .iter()
+            .map(|&t| {
+                p2.explosion_state(0, t, 1e-4)
+                    .expect("shell active")
+                    .front_radius
+            })
+            .collect();
+        for w in radii.windows(2) {
+            assert!(w[1] > w[0], "front must expand: {radii:?}");
+        }
+        let steps: Vec<f32> = radii.windows(2).map(|w| w[1] - w[0]).collect();
+        assert!(
+            steps[0] > steps[1] && steps[1] > steps[2],
+            "front must decelerate: {steps:?}"
+        );
+        // Disabled / zero-dose blasts never dispatch.
+        p.explosions[0].enabled = false;
+        assert!(p.explosion_state(0, 1.01, 1.0 / 60.0).is_none());
+        // Clamp ranges.
+        p.explosions[0].enabled = true;
+        p.explosions[0].radius = 99.0;
+        p.explosions[0].impulse = -5.0;
+        p.clamp();
+        assert_eq!(p.explosions[0].radius, 2.5);
+        assert_eq!(p.explosions[0].impulse, 0.0);
+        // Animatable evaluation (offered subset + evaluatable rest).
+        assert!(p.is_animatable_field("explosion0.impulse"));
+        assert!(p.set_field_value("explosion0.impulse", 3.5));
+        assert_eq!(p.field_value("explosion0.impulse"), Some(3.5));
+        assert!(p.set_field_value("explosion0.shock_decay", 0.9));
+        assert!(!p.is_animatable_field("explosion0.shock_decay"));
+        assert!(!p.set_field_value("explosion0.ignition_frame", 3.0));
     }
 
     #[test]
@@ -2814,7 +3489,7 @@ mod tests {
     #[test]
     fn builtin_presets_have_tags_and_categories() {
         let presets = builtin_presets();
-        assert_eq!(presets.len(), 8);
+        assert_eq!(presets.len(), 11);
         for p in &presets {
             assert!(!p.category.is_empty(), "{} needs a category", p.name);
             assert!(!p.tags.is_empty(), "{} needs tags", p.name);
@@ -2854,13 +3529,13 @@ mod tests {
         let mut extra = builtins[0].clone();
         extra.name = "My Own Preset".into();
         let merged = merge_presets(builtins, vec![replacement, extra]);
-        assert_eq!(merged.len(), 9);
+        assert_eq!(merged.len(), 12);
         assert_eq!(
             merged[1].name, original_second,
             "replacement keeps its index"
         );
         assert_eq!(merged[1].description, "replaced");
-        assert_eq!(merged[8].name, "My Own Preset", "new names append");
+        assert_eq!(merged[11].name, "My Own Preset", "new names append");
     }
 
     #[test]

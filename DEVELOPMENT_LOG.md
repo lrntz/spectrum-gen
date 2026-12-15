@@ -5,6 +5,53 @@ Newest first. Each entry: what changed, why, and how it was verified.
 
 ---
 
+## 2026-12-15 — Explosions v2 (#35): impulse model replacing the reverted batch
+
+The `d0abe78` batch (reverted at owner request) had sound plumbing
+(gated passes, trailing packing, serde omission) but a wrong model:
+a sustained radial acceleration with a delayed-peaking envelope
+(zero at ignition, peak at `age == duration`), a ballooning
+filled-ball deposition, and a slow linear front — a fog dome, not
+a blast, with clock skew between live and export. v2 keeps the
+isolation strategy and replaces the model:
+
+- **Model**: one-shot Δv (integrated totals, fps/substep-invariant),
+  front-loaded exponential impulse envelope, saturating-exponential
+  (decelerating) front, compact-support shell profile (exactly zero
+  beyond 1.65·R), flash-core sin² dose at a ballistically rising
+  core, delayed afterburn reignition, and a seeded toroidal vortex
+  ring (up inside, out at the top, down outside) that vorticity
+  confinement grows into a mushroom. Ring smoke is deposited on
+  the ring torus (a spherical shell dose was tried and filled a
+  ball). Age derives from accumulated `sim_time`, so live play,
+  headless export, cache restore and VDB resume integrate the
+  same impulse; seamless loops wrap the age.
+- **Params**: `explosions: Vec<Explosion>` (max 2, serde-default,
+  omitted from JSON while empty) with total-dose fields (impulse
+  m/s, ring m/s, fuel/smoke/temp doses, durations). Pure host fn
+  `Params::explosion_state` drives both packing and the dispatch
+  gate. Keyframes: full field evaluation + the energy subset
+  offered in the picker/CLI. GUI: collapsed-by-default Explosions
+  section with unit-labelled sliders and an "Ignite now" button
+  (stamps `ignition_frame` from the live sim clock).
+- **GPU**: new `explosion.wgsl` with its own layout (stock shaders
+  and `SimUniform` untouched — the `object_forces` compiler-
+  reassociation lesson). Velocity pass post-projection (slot 4c),
+  scalar dose after the collider kill (slot 6c); neither dispatches
+  while no blast is active.
+- **Presets**: Fireball (airburst + point-light flash track),
+  Ground Blast (plume blown out, emitter reignites via a rate
+  track), Shock Ring (dust-ring showcase), all grid-96/12 pressure
+  iters; `--dump-thumbs` now captures explosion presets ~40 frames
+  after ignition.
+- **Verified**: `cargo test` 112/112 (envelope integrals match
+  configured totals at dt = 1/240…1/24, front deceleration,
+  gating/legacy-JSON/clamp/animatable tests); fmt/clippy clean;
+  all 8 original preset snapshots byte-identical; headless
+  snapshots inspected at multiple ages for all three presets
+  (flash → fireball → mushroom cap/stem; ground-blast reignition
+  column; expanding dust ring).
+
 ## 2026-12-15 — Colored smoke (#25 phase 1): per-emitter advected tint field
 
 Design per the #25 issue's "colored smoke first" iteration (option

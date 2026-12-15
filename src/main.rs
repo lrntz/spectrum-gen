@@ -1926,7 +1926,14 @@ fn dump_thumbs(dir: &Path) -> Result<(), String> {
         engine.set_noise_seed(par.seed);
         engine.reset();
         let dt = par.frame_dt().max(1e-4);
-        for _ in 0..300 {
+        // Explosion presets (issue #35) are captured shortly after
+        // ignition so the thumb shows the blast, not its dissipation;
+        // steady presets keep the legacy 300-step capture.
+        let steps = match par.explosions.iter().map(|e| e.ignition_frame).max() {
+            Some(last_ignition) => last_ignition.saturating_add(40),
+            None => 300,
+        };
+        for _ in 0..steps {
             let eval = par.evaluated_at(engine.sim_frame.wrapping_add(1) as f32);
             engine.step(&eval, dt);
         }
@@ -3500,6 +3507,24 @@ impl Runtime {
                     }
                 }
                 Err(e) => self.app.status = format!("Cache load failed: {e}"),
+            }
+        }
+
+        // Explosion "Ignite now" (issue #35): stamp the ignition
+        // frame from the live sim clock so the blast fires next step.
+        if let Some(idx) = self.app.want_ignite_explosion.take() {
+            let fps = if self.app.params.fps.is_finite() && self.app.params.fps > 0.0 {
+                self.app.params.fps
+            } else {
+                60.0
+            };
+            if let Some(e) = self.app.params.explosions.get_mut(idx) {
+                e.ignition_frame = (self.engine.sim_time.max(0.0) * fps).round() as u32 + 1;
+                self.app.status = format!(
+                    "Explosion {} ignites at frame {}",
+                    idx + 1,
+                    e.ignition_frame
+                );
             }
         }
 

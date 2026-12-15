@@ -7,8 +7,8 @@
 
 use crate::params::{
     ColliderKind, DOMAIN_MAX, DOMAIN_MIN, EmitterShape, ForceKind, KeyInterp, LoopMode,
-    MAX_COLLIDERS, MAX_EMITTERS, MAX_FORCES, MAX_POINT_LIGHTS, Params, PathKey, Preset,
-    category_label, filter_preset_indices, user_exports_dir,
+    MAX_COLLIDERS, MAX_EMITTERS, MAX_EXPLOSIONS, MAX_FORCES, MAX_POINT_LIGHTS, Params, PathKey,
+    Preset, category_label, filter_preset_indices, user_exports_dir,
 };
 use egui::{Align, Color32, CornerRadius, Layout, RichText, ScrollArea, Slider, Vec2};
 
@@ -205,6 +205,9 @@ pub struct AppState {
     pub cache_count: u32,
     pub cache_info: String,
     pub want_cache_load: bool,
+    /// Explosion "Ignite now" (issue #35): consumed by the Runtime to
+    /// stamp `ignition_frame` from the live sim clock.
+    pub want_ignite_explosion: Option<usize>,
     // Flipbook inspector state (issue #21)
     pub flip_sheet: Option<FlipbookSheet>,
     pub flip_frame: u32,
@@ -343,6 +346,7 @@ impl AppState {
             cache_count: 0,
             cache_info: String::new(),
             want_cache_load: false,
+            want_ignite_explosion: None,
             want_frame_camera: false,
             want_save: None,
             anim_field: "flame_intensity".to_string(),
@@ -3277,6 +3281,139 @@ pub fn draw(
                         && i < state.params.colliders.len()
                     {
                         state.params.colliders.remove(i);
+                    }
+
+                    // Explosions (issue #35; empty = stock behaviour).
+                    // Collapsed by default: zero panel noise when unused.
+                    let mut remove_explosion_idx: Option<usize> = None;
+                    egui::CollapsingHeader::new(
+                        RichText::new(format!(
+                            "Explosions ({})",
+                            state.params.explosions.len()
+                        ))
+                        .strong()
+                        .color(TEXT_MAIN),
+                    )
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        for (i, e) in state.params.explosions.iter_mut().enumerate() {
+                            ui.group(|ui| {
+                                ui.horizontal(|ui| {
+                                    ui.checkbox(
+                                        &mut e.enabled,
+                                        RichText::new(format!("Explosion {}", i + 1))
+                                            .strong()
+                                            .color(TEXT_MAIN)
+                                            .size(12.5),
+                                    );
+                                    ui.with_layout(
+                                        Layout::right_to_left(Align::Center),
+                                        |ui| {
+                                            if ui.small_button("Remove").clicked() {
+                                                remove_explosion_idx = Some(i);
+                                            }
+                                        },
+                                    );
+                                });
+                                slider_f32(
+                                    ui,
+                                    "Position X",
+                                    &mut e.position[0],
+                                    (-1.0, domain + 1.0),
+                                    "",
+                                );
+                                slider_f32(ui, "Position Y", &mut e.position[1], (0.0, domain), "");
+                                slider_f32(
+                                    ui,
+                                    "Position Z",
+                                    &mut e.position[2],
+                                    (-1.0, domain + 1.0),
+                                    "",
+                                );
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new("Ignition frame")
+                                            .color(TEXT_MAIN)
+                                            .size(12.5),
+                                    );
+                                    ui.with_layout(
+                                        Layout::right_to_left(Align::Center),
+                                        |ui| {
+                                            if ui.small_button("Ignite now").clicked() {
+                                                state.want_ignite_explosion = Some(i);
+                                            }
+                                        },
+                                    );
+                                    ui.add(
+                                        egui::DragValue::new(&mut e.ignition_frame)
+                                            .range(0..=1_000_000)
+                                            .speed(1.0),
+                                    );
+                                });
+                                slider_f32(ui, "Radius", &mut e.radius, (0.08, 2.5), " m");
+                                slider_f32(ui, "Impulse", &mut e.impulse, (0.0, 20.0), " m/s");
+                                slider_f32(
+                                    ui,
+                                    "Shock speed",
+                                    &mut e.shock_speed,
+                                    (0.0, 16.0),
+                                    " m/s",
+                                );
+                                slider_f32(
+                                    ui,
+                                    "Shock decay",
+                                    &mut e.shock_decay,
+                                    (0.05, 3.0),
+                                    " s",
+                                );
+                                slider_f32(
+                                    ui,
+                                    "Impulse duration",
+                                    &mut e.impulse_duration,
+                                    (0.03, 0.8),
+                                    " s",
+                                );
+                                slider_f32(
+                                    ui,
+                                    "Ring strength",
+                                    &mut e.ring_strength,
+                                    (0.0, 10.0),
+                                    " m/s",
+                                );
+                                slider_f32(ui, "Fuel dose", &mut e.fuel, (0.0, 8.0), "");
+                                slider_f32(ui, "Smoke dose", &mut e.smoke, (0.0, 8.0), "");
+                                slider_f32(ui, "Temp dose", &mut e.temp, (0.0, 2.0), "");
+                                slider_f32(
+                                    ui,
+                                    "Core duration",
+                                    &mut e.core_duration,
+                                    (0.02, 1.2),
+                                    " s",
+                                );
+                                slider_f32(ui, "Ring smoke", &mut e.ring_smoke, (0.0, 4.0), "");
+                                slider_f32(ui, "Afterburn", &mut e.afterburn, (0.0, 3.0), "");
+                                slider_f32(
+                                    ui,
+                                    "Afterburn delay",
+                                    &mut e.afterburn_delay,
+                                    (0.0, 2.5),
+                                    " s",
+                                );
+                            });
+                        }
+                        if ui.button("Add explosion").clicked()
+                            && state.params.explosions.len() < MAX_EXPLOSIONS
+                        {
+                            state.params.explosions.push(crate::params::Explosion {
+                                position: [domain * 0.5, 1.0, domain * 0.5],
+                                ..crate::params::Explosion::default()
+                            });
+                        }
+                    });
+                    if let Some(i) = remove_explosion_idx
+                        && i < state.params.explosions.len()
+                    {
+                        state.params.explosions.remove(i);
                     }
 
                     // Point lights (issue #15 phase 2; empty = sun-only)

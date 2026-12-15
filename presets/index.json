@@ -104,6 +104,42 @@
         "colliding"
       ],
       "thumb": "thumbs/Twin_Jets.png"
+    },
+    {
+      "category": "Explosion",
+      "file": "Fireball.json",
+      "name": "Fireball",
+      "tags": [
+        "explosion",
+        "fireball",
+        "shockwave",
+        "airburst"
+      ],
+      "thumb": "thumbs/Fireball.png"
+    },
+    {
+      "category": "Explosion",
+      "file": "Ground_Blast.json",
+      "name": "Ground Blast",
+      "tags": [
+        "explosion",
+        "ground",
+        "plume",
+        "afterburn"
+      ],
+      "thumb": "thumbs/Ground_Blast.png"
+    },
+    {
+      "category": "Explosion",
+      "file": "Shock_Ring.json",
+      "name": "Shock Ring",
+      "tags": [
+        "explosion",
+        "ring",
+        "dust",
+        "shockwave"
+      ],
+      "thumb": "thumbs/Shock_Ring.png"
     }
   ],
   "version": 1

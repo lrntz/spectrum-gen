@@ -9,7 +9,9 @@
 
 use crate::cache::FrameSnapshot;
 use crate::camera::CameraRig;
-use crate::params::{LoopMode, MAX_COLLIDERS, MAX_EMITTERS, MAX_FORCES, MAX_POINT_LIGHTS, Params};
+use crate::params::{
+    LoopMode, MAX_COLLIDERS, MAX_EMITTERS, MAX_EXPLOSIONS, MAX_FORCES, MAX_POINT_LIGHTS, Params,
+};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::mpsc;
@@ -47,6 +49,16 @@ struct SimUniform {
 struct BlendUniform {
     grid: [u32; 4],
     misc: [f32; 4],
+}
+
+/// Explosion uniform (issue #35), mirrors explosion.wgsl.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ExplosionUniform {
+    grid_dt: [f32; 4],
+    grid_dim: [u32; 4],
+    /// 2 explosions x 4 rows (see shader header).
+    rows: [[f32; 4]; MAX_EXPLOSIONS * 4],
 }
 
 /// Colored-smoke tint uniform (issue #25), mirrors color.wgsl.
@@ -320,6 +332,13 @@ pub struct Engine {
     color_bg: Vec<wgpu::BindGroup>,
     col: [Option<wgpu::Texture>; 2],
     cur_col: usize,
+    // ---- explosions (issue #35; gated dispatches, own layout) ----
+    pipe_explosion_vel: wgpu::ComputePipeline,
+    pipe_explosion_scal: wgpu::ComputePipeline,
+    explosion_layout: wgpu::BindGroupLayout,
+    explosion_uniform: wgpu::Buffer,
+    /// 4 bind groups indexed (velIn<<1)|scalIn; rebuilt in alloc_grid.
+    explosion_bg: Vec<wgpu::BindGroup>,
     /// Tint textures hold a meaningful recorded tint (issue #25):
     /// set on allocation/stepping with the feature on and on
     /// tinted-snapshot restore; cleared by a step with the feature
@@ -537,6 +556,45 @@ impl Engine {
             std::mem::size_of::<ColorUniform>() as u64,
         );
 
+        // ---- explosion pipelines (issue #35, own layout) ----
+        let explosion_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("explosion layout"),
+            entries: &[
+                uniform_entry(0),
+                tex_entry(1, true),
+                tex_entry(2, true),
+                tex_entry(3, false),
+                tex_entry(4, false),
+            ],
+        });
+        let explosion_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("explosions"),
+            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(include_str!("shaders/explosion.wgsl"))),
+        });
+        let explosion_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("explosion pipeline layout"),
+                bind_group_layouts: &[Some(&explosion_layout)],
+                immediate_size: 0,
+            });
+        let make_explosion_pipe = |label: &str, entry: &str| {
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some(label),
+                layout: Some(&explosion_pipeline_layout),
+                module: &explosion_module,
+                entry_point: Some(entry),
+                compilation_options: Default::default(),
+                cache: None,
+            })
+        };
+        let pipe_explosion_vel = make_explosion_pipe("explosion vel", "explosionVel");
+        let pipe_explosion_scal = make_explosion_pipe("explosion scal", "explosionScal");
+        let explosion_uniform = make_buffer(
+            &device,
+            "explosion uniform",
+            std::mem::size_of::<ExplosionUniform>() as u64,
+        );
+
         // ---------- samplers ----------
         let clamp_samp = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("clamp sampler"),
@@ -652,6 +710,11 @@ impl Engine {
             col: [None, None],
             cur_col: 0,
             color_live: false,
+            pipe_explosion_vel,
+            pipe_explosion_scal,
+            explosion_layout,
+            explosion_uniform,
+            explosion_bg: Vec::new(),
             loop_vel: None,
             loop_scal: None,
             loop_press: None,
@@ -826,6 +889,41 @@ impl Engine {
             })
             .collect();
 
+        // Explosion bind groups (issue #35): 4 combos (vel<<1)|scal,
+        // outputs are the other ping-pong slots.
+        self.explosion_bg = (0..4)
+            .map(|idx| {
+                let v = (idx >> 1) & 1;
+                let s = idx & 1;
+                self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("explosion bind group"),
+                    layout: &self.explosion_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: self.explosion_uniform.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::TextureView(&vel_views[v]),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: wgpu::BindingResource::TextureView(&scal_views[s]),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: wgpu::BindingResource::TextureView(&vel_views[1 - v]),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 4,
+                            resource: wgpu::BindingResource::TextureView(&scal_views[1 - s]),
+                        },
+                    ],
+                })
+            })
+            .collect();
+
         // Renderer bind groups per scalar slot (layout ensured by caller format).
         self.rebuild_render_bg();
         self.reset();
@@ -948,6 +1046,50 @@ impl Engine {
 
     fn color_bg(&self, vel: usize, scal: usize, col: usize) -> &wgpu::BindGroup {
         &self.color_bg[(vel << 2) | (scal << 1) | col]
+    }
+
+    /// Pack explosion rows for this substep (issue #35). Returns the
+    /// uniform plus whether any blast is active (the dispatch gate);
+    /// both come from the same `Params::explosion_state` evaluation
+    /// at the substep midpoint, so packing and gating cannot diverge.
+    fn pack_explosion_uniform(&self, params: &Params, dt: f32) -> (ExplosionUniform, bool) {
+        let grid = self.grid_res;
+        let mid = self.sim_time + 0.5 * dt;
+        let mut rows = [[0.0; 4]; MAX_EXPLOSIONS * 4];
+        let mut active = false;
+        for i in 0..MAX_EXPLOSIONS {
+            if let Some(st) = params.explosion_state(i, mid, dt) {
+                active = true;
+                let b = i * 4;
+                rows[b] = [
+                    st.position[0],
+                    st.position[1],
+                    st.position[2],
+                    st.front_radius,
+                ];
+                rows[b + 1] = [
+                    st.core_position[0],
+                    st.core_position[1],
+                    st.core_position[2],
+                    st.core_radius,
+                ];
+                rows[b + 2] = [st.dv_shell, st.dv_ring, st.ring_radius, st.position[1]];
+                rows[b + 3] = [st.fuel_step, st.smoke_step, st.temp_step, st.ring_step];
+            }
+        }
+        (
+            ExplosionUniform {
+                grid_dt: [
+                    dt,
+                    self.sim_time,
+                    params.domain() / grid as f32,
+                    params.domain(),
+                ],
+                grid_dim: [grid, grid, grid, 0],
+                rows,
+            },
+            active,
+        )
     }
 
     fn pack_color_uniform(&self, params: &Params, dt: f32) -> ColorUniform {
@@ -1685,6 +1827,15 @@ impl Engine {
                 let cu = self.pack_color_uniform(params, dt);
                 write_uniform(&self.queue, &self.color_uniform, &cu);
             }
+            // Explosions (issue #35): packed per substep at its
+            // midpoint; dispatched only while a blast is active.
+            let explosion_active = if params.explosions.is_empty() {
+                false
+            } else {
+                let (eu, active) = self.pack_explosion_uniform(params, dt);
+                write_uniform(&self.queue, &self.explosion_uniform, &eu);
+                active
+            };
 
             let mut encoder = self
                 .device
@@ -1800,6 +1951,25 @@ impl Engine {
             }
             self.cur_vel = 1 - self.cur_vel;
 
+            // 4c) explosion velocity impulse (issue #35): post-
+            // projection (like object_forces) so the Jacobi solve
+            // does not erase it; advected the same substep below.
+            // Not dispatched at all while no blast is active.
+            if explosion_active {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("explosion vel"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(&self.pipe_explosion_vel);
+                pass.set_bind_group(
+                    0,
+                    &self.explosion_bg[(self.cur_vel << 1) | self.cur_scal],
+                    &[],
+                );
+                pass.dispatch_workgroups(gx, gy, gz);
+                self.cur_vel = 1 - self.cur_vel;
+            }
+
             // 5) advect velocity by itself
             {
                 let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -1864,6 +2034,24 @@ impl Engine {
                 pass.dispatch_workgroups(gx, gy, gz);
             }
             self.cur_scal = 1 - self.cur_scal;
+
+            // 6c) explosion scalar dose (issue #35): after the
+            // collider scalar kill (solids cannot be refilled) and
+            // before sources (emitter fuel adds on top harmlessly).
+            if explosion_active {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("explosion scal"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(&self.pipe_explosion_scal);
+                pass.set_bind_group(
+                    0,
+                    &self.explosion_bg[(self.cur_vel << 1) | self.cur_scal],
+                    &[],
+                );
+                pass.dispatch_workgroups(gx, gy, gz);
+                self.cur_scal = 1 - self.cur_scal;
+            }
 
             // 6c) colored-smoke tint advection (issue #25): backtrace
             // with the new velocity, like the scalars but no burn/decay.
