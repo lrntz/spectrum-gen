@@ -5,6 +5,30 @@ Newest first. Each entry: what changed, why, and how it was verified.
 
 ---
 
+## 2026-12-15 — Design spikes: sparse sim (#24) and node graph (#14) phase 0
+
+Docs-only batch closing the phase-0 acceptance criteria for both
+issues; no code changes.
+
+- **`docs/SPARSE_EVAL.md`** (decision D-006): measured dense costs
+  (128³ ≈ 120 MiB fields; Jacobi-dominated step), compared tiled
+  block-list compute / NanoVDB-style read-only renderer / stay-dense
+  format tuning. Decision: stay dense; revisit tiled compute only
+  on demonstrated >128³ interactive need or a proven 512³-virtual
+  prototype matching dense field stats.
+- **`docs/NODE_GRAPH_EVAL.md`** (decision D-007): graph as an
+  authoring layer — optional `graph` sidecar on the Preset file,
+  nodes referencing `Params` list indices, edges organizational
+  only, compilation = identity projection onto `Params` (headless
+  pixel-identical with/without graph by construction). MVP canvas
+  UI specified as opt-in follow-up.
+
+Follow-ups explicitly deferred with reasons (not attempted here):
+GPU particles #22 (audit-scoped thin cut ≈600–1200 lines dominated
+by render-format/EXR/transparent interactions; next batch after a
+compute-expanded-sprite spike), glTF mesh import #18, compressed/
+external VDB reading and per-channel VDB controls #20.
+
 ## 2026-12-15 — Per-face domain boundaries (#10): Reflect/Open variant pass set
 
 The reverted v1 pass only undid soft-wall damping while pressure

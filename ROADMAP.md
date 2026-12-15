@@ -259,13 +259,17 @@ verified (command/output/perf). `[ ]` = planned, `[~]` = in progress.
 - [ ] Mesh import (glTF first — no FBX SDK dependency) as emitter/collider;
       path emitters shipped v0.11.0 (#8); richer domain shapes (cylinder,
       custom SDF) open
-- [ ] Multi-emitter graph / node editor (only atop a proven single-sim
-      `Params` model; nodes compile *to* `Params`, not replace it)
+- [~] Multi-emitter graph / node editor (only atop a proven single-sim
+      `Params` model; nodes compile *to* `Params`, not replace it) —
+      phase-0 spike landed 2026-12-15 (`docs/NODE_GRAPH_EVAL.md`,
+      decision D-007); MVP canvas UI is the next step, opt-in only
 - [ ] Sim caching for scrubbing, retiming curves; keyframed parameters
       shipped v0.11.0 (#12); randomization/variation batch export shipped
       v0.10.0 (#13)
-- [ ] Sparse/NanoVDB-style sim or renderer (the EmberGen-2.0 leap) — big;
-      requires its own decision-log entry before any code
+- [~] Sparse/NanoVDB-style sim or renderer (the EmberGen-2.0 leap) — big;
+      decision D-006 (2026-12-15, `docs/SPARSE_EVAL.md`): stay dense,
+      revisit on demonstrated >128³ interactive need or a proven
+      512³-virtual prototype; prototype itself still planned
 - [ ] Community preset marketplace = preset JSON index/repo conventions,
       thumbnails (PNG flipbook previews), tags — no hosted backend
 - [ ] GPU timestamp profiling UI, VRAM/resolution scaling profiles,
@@ -282,6 +286,8 @@ verified (command/output/perf). `[ ]` = planned, `[~]` = in progress.
 | 2026-12-11 | D-003 | **Grid stable-fluids** (dense 3D textures, semi-Lagrangian) over 2D sprites/particles | True volumetric fire/smoke + VDB path later; solver is well understood and GPU-parallel; matches renderer (same textures sampled by raymarch) | Sprite/2.5D particles: cheap but flat, can't export volumes, "fake" look ceiling. SPH fluids: wrong physics for gas/pyro at this scale |
 | 2026-12-11 | D-004 | **Minimal dependency list**, each justified in `Cargo.toml` comments; initial intent: `wgpu`, `winit`, `egui`/`egui-wgpu`, `serde`+`serde_json`, `image` (PNG only), `pollster` (headless futures) | Fewer deps = faster builds, fewer supply-chain breaks, easier cross-platform CI; hand-roll arg parsing (avoid `clap` unless pain proves it) | Kitchen-sink crates (asset pipelines, `clap` derive trees, FBX SDKs): bloat + native-build failures on macOS/CI. Any new dep needs a log entry first |
 | 2026-12-11 | D-005 | **Central `Params` struct serialized to preset JSON** (not binary project files) | One source of truth for GUI, CLI, presets, tests; diffable/reviewable presets; export reproducibility | EmberGen-style binary project: opaque, version-fragile, hostile to agents/tests |
+| 2026-12-15 | D-006 | **Stay dense; sparse sim deferred** (issue #24 spike, `docs/SPARSE_EVAL.md`) | Dense VRAM/step costs measured (128³ ≈ 120 MiB fields, Jacobi-dominated step); tiled block-list would rewrite every pass including the global pressure solve and break the byte-identical/determinism invariant | (a) tiled block-list compute now: multi-week, highest risk, no demonstrated >128³ interactive need; (b) read-only sparse renderer alone: doesn't lift the sim ceiling |
+| 2026-12-15 | D-007 | **Node graph = authoring layer over `Params`** (issue #14 spike, `docs/NODE_GRAPH_EVAL.md`): optional `graph` sidecar on the Preset file; nodes reference Params list indices; edges organizational only; compile = identity projection | Satisfies the ROADMAP gate (nodes compile *to* Params, never a second source of truth); headless renders pixel-identical with/without graph; panels keep working on graph-less presets | Graph-as-sim-model (second evaluator): duplicates Params semantics, breaks CLI parity and preset reproducibility |
 
 Rules: never rewrite history — append overturning decisions as new rows
 superseding the old ID. Code that contradicts a row without a superseding
