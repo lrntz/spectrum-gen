@@ -140,6 +140,19 @@
         "shockwave"
       ],
       "thumb": "thumbs/Shock_Ring.png"
+    },
+    {
+      "category": "Explosion",
+      "file": "Nuke.json",
+      "name": "Nuke",
+      "tags": [
+        "explosion",
+        "nuke",
+        "mushroom",
+        "airburst",
+        "maximum"
+      ],
+      "thumb": "thumbs/Nuke.png"
     }
   ],
   "version": 1

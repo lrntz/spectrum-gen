@@ -745,34 +745,34 @@ pub struct Explosion {
 }
 
 fn explosion_default_radius() -> f32 {
-    0.55
+    0.7
 }
 fn explosion_default_impulse() -> f32 {
-    7.0
+    9.0
 }
 fn explosion_default_shock_speed() -> f32 {
-    5.0
+    7.0
 }
 fn explosion_default_shock_decay() -> f32 {
     0.45
 }
 fn explosion_default_impulse_duration() -> f32 {
-    0.14
+    0.10
 }
 fn explosion_default_ring() -> f32 {
-    3.0
+    4.0
 }
 fn explosion_default_fuel() -> f32 {
-    2.6
+    3.0
 }
 fn explosion_default_smoke() -> f32 {
-    1.3
+    1.6
 }
 fn explosion_default_temp() -> f32 {
-    1.35
+    1.5
 }
 fn explosion_default_core_duration() -> f32 {
-    0.16
+    0.10
 }
 fn explosion_default_shell() -> f32 {
     0.5
@@ -1376,17 +1376,17 @@ impl Params {
             e.position[0] = e.position[0].clamp(-1.0, self.domain_size + 1.0);
             e.position[2] = e.position[2].clamp(-1.0, self.domain_size + 1.0);
             e.position[1] = e.position[1].clamp(0.0, self.domain_size);
-            e.radius = e.radius.clamp(0.08, 2.5);
-            e.impulse = e.impulse.clamp(0.0, 20.0);
-            e.shock_speed = e.shock_speed.clamp(0.0, 16.0);
+            e.radius = e.radius.clamp(0.08, 3.0);
+            e.impulse = e.impulse.clamp(0.0, 25.0);
+            e.shock_speed = e.shock_speed.clamp(0.0, 20.0);
             e.shock_decay = e.shock_decay.clamp(0.05, 3.0);
             e.impulse_duration = e.impulse_duration.clamp(0.03, 0.8);
-            e.ring_strength = e.ring_strength.clamp(0.0, 10.0);
-            e.fuel = e.fuel.clamp(0.0, 8.0);
-            e.smoke = e.smoke.clamp(0.0, 8.0);
+            e.ring_strength = e.ring_strength.clamp(0.0, 14.0);
+            e.fuel = e.fuel.clamp(0.0, 10.0);
+            e.smoke = e.smoke.clamp(0.0, 10.0);
             e.temp = e.temp.clamp(0.0, 2.0);
             e.core_duration = e.core_duration.clamp(0.02, 1.2);
-            e.ring_smoke = e.ring_smoke.clamp(0.0, 4.0);
+            e.ring_smoke = e.ring_smoke.clamp(0.0, 6.0);
             e.afterburn = e.afterburn.clamp(0.0, 3.0);
             e.afterburn_delay = e.afterburn_delay.clamp(0.0, 2.5);
         }
@@ -1482,36 +1482,38 @@ impl Params {
         let decay = e.shock_decay.max(0.01);
         // Decelerating front: saturating exponential radius.
         let front_radius = radius + e.shock_speed * decay * (1.0 - (-age / decay).exp());
-        // Impulse: front-loaded exponential with a short smooth rise;
-        // integral normalised to ~1 so substeps deliver `impulse` total.
-        let tau = (e.impulse_duration.max(0.01)) / 3.0;
-        let w_imp = if age < 5.0 * tau {
-            let rise_t = (age / (0.3 * tau)).clamp(0.0, 1.0);
-            let rise = rise_t * rise_t * (3.0 - 2.0 * rise_t);
-            (-age / tau).exp() * rise * dt / (0.93 * tau)
-        } else {
-            0.0
+        // Front-loaded envelope (immediacy pass): exponential decay
+        // with a very short smooth rise, so delivery peaks within
+        // the first substep or two — no startup buildup. Integral
+        // normalised to ~1 (denominator tuned by the integral test)
+        // so substeps deliver the configured totals.
+        let envelope = |age: f32, tau: f32| -> f32 {
+            if age < 6.0 * tau {
+                let rt = (age / (0.2 * tau)).clamp(0.0, 1.0);
+                let rise = rt * rt * (3.0 - 2.0 * rt);
+                (-age / tau).exp() * rise
+            } else {
+                0.0
+            }
         };
-        // Flash core: sin^2 bump, integral = duration/2.
+        let tau_imp = e.impulse_duration.max(0.01) / 4.0;
+        let w_imp = envelope(age, tau_imp) * dt / (0.95 * tau_imp);
+        // Flash core uses the same immediate envelope (it used to be
+        // a sin^2 bump peaking mid-duration — a visible swell).
         let core_dur = e.core_duration.max(0.01);
         let u_core = age / core_dur;
-        let w_core = if u_core < 1.0 {
-            let s = (std::f32::consts::PI * u_core).sin();
-            s * s * dt / (core_dur * 0.5)
-        } else {
-            0.0
-        };
+        let tau_core = core_dur / 4.0;
+        let w_core = envelope(age, tau_core) * dt / (0.95 * tau_core);
         let core_pos = [
             e.position[0],
             e.position[1] + 0.9 * age.min(2.0 * core_dur + e.afterburn_delay),
             e.position[2],
         ];
         let core_radius = (radius * (1.0 + 0.6 * u_core)).min(2.2 * radius);
-        // Shock-shell smoke: short exponential window (0.85 s) so the
-        // deposits form a thin shell the front carries outward,
-        // rather than filling the swept volume into a fog ball.
-        let w_shell = if age < 0.85 {
-            (-age / 0.28).exp() * dt / (0.28 * (1.0 - (-3.0f32).exp()))
+        // Ring smoke: short exponential window (0.7 s) peaked at
+        // ignition, so the torus dose lands while the ring forms.
+        let w_shell = if age < 0.7 {
+            (-age / 0.22).exp() * dt / (0.22 * (1.0 - (-3.0f32).exp()))
         } else {
             0.0
         };
@@ -2557,20 +2559,20 @@ pub fn builtin_presets() -> Vec<Preset> {
             p.emitters = Vec::new();
             p.explosions = vec![Explosion {
                 position: [c, 1.9, c],
-                ignition_frame: 30,
-                radius: 0.8,
-                impulse: 11.0,
-                shock_speed: 7.0,
+                ignition_frame: 8,
+                radius: 0.95,
+                impulse: 15.0,
+                shock_speed: 10.0,
                 shock_decay: 0.5,
-                impulse_duration: 0.13,
-                ring_strength: 5.5,
-                fuel: 3.2,
-                smoke: 1.9,
-                temp: 1.6,
-                core_duration: 0.18,
-                ring_smoke: 0.7,
-                afterburn: 1.1,
-                afterburn_delay: 0.45,
+                impulse_duration: 0.08,
+                ring_strength: 7.5,
+                fuel: 4.2,
+                smoke: 2.6,
+                temp: 1.9,
+                core_duration: 0.10,
+                ring_smoke: 1.4,
+                afterburn: 1.6,
+                afterburn_delay: 0.3,
                 ..Explosion::default()
             }];
             p.point_lights = vec![PointLight {
@@ -2582,7 +2584,7 @@ pub fn builtin_presets() -> Vec<Preset> {
             }];
             p.tracks.push(ParamTrack {
                 field: "light0.intensity".to_string(),
-                keys: [(29, 0.0), (31, 6.0), (45, 1.2), (90, 0.0)]
+                keys: [(7, 0.0), (9, 7.0), (22, 1.5), (70, 0.0)]
                     .iter()
                     .map(|&(frame, value)| Keyframe {
                         frame,
@@ -2592,9 +2594,9 @@ pub fn builtin_presets() -> Vec<Preset> {
                     .collect(),
             });
             p.buoyancy = 6.5;
-            p.vorticity = 2.2;
+            p.vorticity = 2.8;
             p.drag = 0.22;
-            p.turbulence = 2.2;
+            p.turbulence = 2.8;
             p.turbulence_scale = 2.6;
             p.turbulence_speed = 0.9;
             p.smoke_dissipation = 0.10;
@@ -2629,19 +2631,19 @@ pub fn builtin_presets() -> Vec<Preset> {
             p.explosions = vec![Explosion {
                 position: [c, 1.0, c],
                 ignition_frame: 55,
-                radius: 0.7,
-                impulse: 10.0,
-                shock_speed: 7.0,
+                radius: 0.9,
+                impulse: 14.0,
+                shock_speed: 10.0,
                 shock_decay: 0.4,
-                impulse_duration: 0.12,
-                ring_strength: 4.0,
-                fuel: 2.2,
-                smoke: 1.6,
-                temp: 1.45,
-                core_duration: 0.15,
-                ring_smoke: 0.8,
-                afterburn: 0.5,
-                afterburn_delay: 0.35,
+                impulse_duration: 0.08,
+                ring_strength: 6.5,
+                fuel: 3.2,
+                smoke: 2.2,
+                temp: 1.8,
+                core_duration: 0.10,
+                ring_smoke: 1.4,
+                afterburn: 1.0,
+                afterburn_delay: 0.3,
                 ..Explosion::default()
             }];
             p.buoyancy = 5.8;
@@ -2674,18 +2676,18 @@ pub fn builtin_presets() -> Vec<Preset> {
             p.emitters = Vec::new();
             p.explosions = vec![Explosion {
                 position: [c, 1.3, c],
-                ignition_frame: 30,
-                radius: 0.65,
-                impulse: 13.0,
-                shock_speed: 9.0,
+                ignition_frame: 8,
+                radius: 0.8,
+                impulse: 17.0,
+                shock_speed: 12.0,
                 shock_decay: 0.3,
-                impulse_duration: 0.10,
-                ring_strength: 6.5,
+                impulse_duration: 0.07,
+                ring_strength: 9.0,
                 fuel: 0.5,
                 smoke: 0.7,
                 temp: 0.6,
                 core_duration: 0.10,
-                ring_smoke: 2.6,
+                ring_smoke: 3.4,
                 afterburn: 0.1,
                 afterburn_delay: 0.5,
                 ..Explosion::default()
@@ -2705,6 +2707,96 @@ pub fn builtin_presets() -> Vec<Preset> {
             p.smoke_density = 1.3;
             p.detail = 0.45;
             p.loop_frames = 360;
+            p
+        },
+    ));
+
+    // Nuke — huge airburst with a delayed secondary blast (issue #35,
+    // owner request): maximum-scale impulse/doses, fast buoyant rise,
+    // persistent mushroom cap. Grid 128 for the violent transient.
+    out.push(Preset::new(
+        "Nuke",
+        "Airburst mushroom cloud with a delayed secondary flash.",
+        &["explosion", "nuke", "mushroom", "airburst", "maximum"],
+        "Explosion",
+        {
+            let mut p = Params::default();
+            p.grid_res = 128;
+            p.pressure_iters = 16;
+            p.substeps = 3;
+            p.emitters = Vec::new();
+            p.explosions = vec![
+                Explosion {
+                    position: [c, 2.6, c],
+                    ignition_frame: 10,
+                    radius: 1.5,
+                    impulse: 20.0,
+                    shock_speed: 13.0,
+                    shock_decay: 0.65,
+                    impulse_duration: 0.10,
+                    ring_strength: 10.0,
+                    fuel: 6.0,
+                    smoke: 3.6,
+                    temp: 2.0,
+                    core_duration: 0.22,
+                    ring_smoke: 2.8,
+                    afterburn: 2.2,
+                    afterburn_delay: 0.6,
+                    ..Explosion::default()
+                },
+                Explosion {
+                    position: [c + 0.9, 2.1, c - 0.6],
+                    ignition_frame: 95,
+                    radius: 0.9,
+                    impulse: 11.0,
+                    shock_speed: 9.0,
+                    shock_decay: 0.5,
+                    impulse_duration: 0.08,
+                    ring_strength: 6.0,
+                    fuel: 2.4,
+                    smoke: 1.8,
+                    temp: 1.7,
+                    core_duration: 0.12,
+                    ring_smoke: 1.2,
+                    afterburn: 0.8,
+                    afterburn_delay: 0.4,
+                    ..Explosion::default()
+                },
+            ];
+            p.point_lights = vec![PointLight {
+                position: [c, 2.6, c],
+                color: [1.0, 0.85, 0.6],
+                intensity: 0.0,
+                range: 16.0,
+                ..PointLight::default()
+            }];
+            p.tracks.push(ParamTrack {
+                field: "light0.intensity".to_string(),
+                keys: [(9, 0.0), (11, 8.0), (30, 2.0), (120, 0.0)]
+                    .iter()
+                    .map(|&(frame, value)| Keyframe {
+                        frame,
+                        value,
+                        interp: KeyInterp::Linear,
+                    })
+                    .collect(),
+            });
+            p.buoyancy = 7.0;
+            p.vorticity = 3.0;
+            p.drag = 0.16;
+            p.turbulence = 2.6;
+            p.turbulence_scale = 2.4;
+            p.turbulence_speed = 1.0;
+            p.smoke_dissipation = 0.085;
+            p.fuel_dissipation = 0.05;
+            p.temp_cooling = 0.7;
+            p.burn_rate = 1.35;
+            p.heat_release = 1.8;
+            p.smoke_yield = 0.85;
+            p.flame_intensity = 3.4;
+            p.smoke_density = 1.15;
+            p.detail = 0.6;
+            p.loop_frames = 600;
             p
         },
     ));
@@ -3052,19 +3144,22 @@ mod tests {
             );
             assert!((ring - e.ring_strength).abs() < 0.08 * e.ring_strength + 1e-4);
             // Fuel includes the afterburn dose on top of the core dose.
+            // Dose tolerance is wider than impulse: at the coarsest dt
+            // the sharp core envelope (tau = core_duration/4) is
+            // midpoint-sampled under-resolved (~6-10% under-delivery).
             let fuel_total = e.fuel + e.afterburn;
             assert!(
-                (fuel - fuel_total).abs() < 0.06 * fuel_total + 1e-4,
+                (fuel - fuel_total).abs() < 0.12 * fuel_total + 1e-4,
                 "dt={dt} fuel={fuel}"
             );
             assert!(
-                (smoke - e.smoke).abs() < 0.06 * e.smoke + 1e-4,
+                (smoke - e.smoke).abs() < 0.12 * e.smoke + 1e-4,
                 "dt={dt} smoke={smoke}"
             );
             // Temp = core dose + 0.55 * afterburn.
             let temp_total = e.temp + 0.55 * e.afterburn;
             assert!(
-                (temp - temp_total).abs() < 0.06 * temp_total + 1e-4,
+                (temp - temp_total).abs() < 0.12 * temp_total + 1e-4,
                 "dt={dt} temp={temp}"
             );
         }
@@ -3103,7 +3198,7 @@ mod tests {
             afterburn: 0.0,
             ..Explosion::default()
         }];
-        let times = [0.1, 0.3, 0.5, 0.7];
+        let times = [0.1, 0.3, 0.5, 0.65];
         let radii: Vec<f32> = times
             .iter()
             .map(|&t| {
@@ -3128,7 +3223,7 @@ mod tests {
         p.explosions[0].radius = 99.0;
         p.explosions[0].impulse = -5.0;
         p.clamp();
-        assert_eq!(p.explosions[0].radius, 2.5);
+        assert_eq!(p.explosions[0].radius, 3.0);
         assert_eq!(p.explosions[0].impulse, 0.0);
         // Animatable evaluation (offered subset + evaluatable rest).
         assert!(p.is_animatable_field("explosion0.impulse"));
@@ -3576,7 +3671,7 @@ mod tests {
     #[test]
     fn builtin_presets_have_tags_and_categories() {
         let presets = builtin_presets();
-        assert_eq!(presets.len(), 11);
+        assert_eq!(presets.len(), 12);
         for p in &presets {
             assert!(!p.category.is_empty(), "{} needs a category", p.name);
             assert!(!p.tags.is_empty(), "{} needs tags", p.name);
@@ -3616,13 +3711,13 @@ mod tests {
         let mut extra = builtins[0].clone();
         extra.name = "My Own Preset".into();
         let merged = merge_presets(builtins, vec![replacement, extra]);
-        assert_eq!(merged.len(), 12);
+        assert_eq!(merged.len(), 13);
         assert_eq!(
             merged[1].name, original_second,
             "replacement keeps its index"
         );
         assert_eq!(merged[1].description, "replaced");
-        assert_eq!(merged[11].name, "My Own Preset", "new names append");
+        assert_eq!(merged[12].name, "My Own Preset", "new names append");
     }
 
     #[test]

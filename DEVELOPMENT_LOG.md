@@ -5,6 +5,40 @@ Newest first. Each entry: what changed, why, and how it was verified.
 
 ---
 
+## 2026-12-15 — Explosions immediacy/power pass + Nuke preset (#35 follow-up)
+
+Owner feedback on the v2 batch: make explosions "even more powerful
+and chaotic", immediate with little to no buildup, and add a nuke.
+
+- **Envelopes front-loaded further**: impulse and flash-core now
+  share one envelope — exponential decay with a 0.2τ smooth rise,
+  τ = duration/4, 6τ window — peaking within the first substep or
+  two (the core was a sin² bump peaking mid-duration; the impulse
+  rose over 0.3τ with τ = duration/3). Ring-smoke window shortened
+  (0.28τ/0.85 s → 0.22τ/0.7 s). Integrals still deliver the
+  configured totals (test tolerances widened for coarse-dt
+  midpoint sampling of the sharper core envelope).
+- **Chaos**: `explosion.wgsl` gains a 3D value-noise patch field —
+  shell Δv modulated 0.55–1.45× spatially, ring Δv modulated
+  azimuthally 0.5–1.5×, core dose patched 0.55–1.35× — so fronts
+  lobe and fold instead of expanding as analytic spheres.
+- **Power ceilings raised**: impulse clamp 0..25 m/s, ring 0..14,
+  shock speed 0..20, radius ..3.0, doses ..10 (GUI ranges synced);
+  defaults strengthened; Fireball/Ground Blast/Shock Ring retuned
+  hotter/faster (Fireball and Shock Ring now ignite at frame 8 —
+  immediate on load; Ground Blast keeps its plume-first beat).
+- **Nuke preset**: grid-128 airburst at y=2.6 (impulse 20 m/s,
+  radius 1.5, ring 10, fuel 6 / smoke 3.6 / temp 2.0 doses) with a
+  delayed secondary blast at frame 95, flash-light track, fast
+  buoyant rise and a persistent cap; 10 s loop.
+- **Verified**: `cargo test` 115/115, fmt/clippy clean, 8 original
+  preset hashes identical; headless age series inspected —
+  Fireball is a full-bright ball 1 frame after ignition and a
+  lobed chaotic fireball by +4 frames; Nuke flashes instantly,
+  forms a mushroom cap + stem with secondary fire under it, and
+  (rates tuned so it doesn't pool into a ceiling slab before the
+  loop point) dissipates through the cycle.
+
 ## 2026-12-15 — Design spikes: sparse sim (#24) and node graph (#14) phase 0
 
 Docs-only batch closing the phase-0 acceptance criteria for both

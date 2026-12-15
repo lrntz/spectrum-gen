@@ -55,6 +55,35 @@ fn inGrid(id: vec3<u32>) -> bool {
     return all(id < grid());
 }
 
+// Chaotic asymmetry (owner pass): a perfectly radial, analytic blast
+// reads fake. Cheap 3D value noise (no texture fetch) patches the
+// shell/ring Δv and the core dose so the front breaks into lobes.
+// Deterministic per blast index (seed offset below); varies only
+// spatially, so totals are preserved on average.
+fn hash31(p: vec3<i32>) -> f32 {
+    let q = vec3<f32>(f32(p.x), f32(p.y), f32(p.z));
+    return fract(sin(dot(q, vec3<f32>(127.1, 311.7, 74.7))) * 43758.5453123);
+}
+
+fn vnoise(p: vec3<f32>) -> f32 {
+    let i = vec3<i32>(floor(p));
+    let f = p - floor(p);
+    let u = f * f * (3.0 - 2.0 * f);
+    let c000 = hash31(i);
+    let c100 = hash31(i + vec3<i32>(1, 0, 0));
+    let c010 = hash31(i + vec3<i32>(0, 1, 0));
+    let c110 = hash31(i + vec3<i32>(1, 1, 0));
+    let c001 = hash31(i + vec3<i32>(0, 0, 1));
+    let c101 = hash31(i + vec3<i32>(1, 0, 1));
+    let c011 = hash31(i + vec3<i32>(0, 1, 1));
+    let c111 = hash31(i + vec3<i32>(1, 1, 1));
+    let x00 = mix(c000, c100, u.x);
+    let x10 = mix(c010, c110, u.x);
+    let x01 = mix(c001, c101, u.x);
+    let x11 = mix(c011, c111, u.x);
+    return mix(mix(x00, x10, u.y), mix(x01, x11, u.y), u.z);
+}
+
 @compute @workgroup_size(16, 4, 4)
 fn explosionVel(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (!inGrid(gid)) { return; }
@@ -76,10 +105,13 @@ fn explosionVel(@builtin(global_invocation_id) gid: vec3<u32>) {
 
         if (dvShell != 0.0 && dist > 1e-4) {
             // Compact shell: 0 at centre, 1 at the front, exactly 0
-            // beyond 1.65 * frontR.
+            // beyond 1.65 * frontR. Patched by value noise so the
+            // front lobes instead of expanding as a perfect sphere.
             let uu = dist / frontR;
             let shellP = smoothstep(0.0, 1.0, uu) * (1.0 - smoothstep(1.0, 1.65, uu));
-            vel += (rel / dist) * shellP * dvShell;
+            let patchiness = vnoise(rel * 1.4 + vec3<f32>(f32(i) * 19.19));
+            let chaos = mix(0.55, 1.45, patchiness);
+            vel += (rel / dist) * shellP * dvShell * chaos;
         }
 
         if (dvRing != 0.0) {
@@ -91,11 +123,15 @@ fn explosionVel(@builtin(global_invocation_id) gid: vec3<u32>) {
             let dc = length(vec2<f32>(dr, dy));
             if (dc > 1e-4 && rho > 1e-4) {
                 let sigma = max(1.8 * h, 0.22 * ringR);
-                let amp = exp(-pow(dc / sigma, 2.0)) * dvRing;
+                // Azimuthal patchiness: the ring is stronger on some
+                // sides than others (real blast rings wobble/fold).
+                let dirXZ2 = rel.xz / rho;
+                let rpatch = vnoise(vec3<f32>(dirXZ2 * 2.4, f32(i) * 7.77));
+                let ramp = exp(-pow(dc / sigma, 2.0)) * dvRing * mix(0.5, 1.5, rpatch);
                 // Meridional direction (dy, -dr): up inside the ring,
                 // outward at the top, down outside.
                 let dirXZ = rel.xz / rho;
-                vel += vec3<f32>(dirXZ.x * dy, -dr, dirXZ.y * dy) / dc * amp;
+                vel += vec3<f32>(dirXZ.x * dy, -dr, dirXZ.y * dy) / dc * ramp;
             }
         }
     }
@@ -124,10 +160,12 @@ fn explosionScal(@builtin(global_invocation_id) gid: vec3<u32>) {
             continue;
         }
         if (fuelStep != 0.0 || smokeStep != 0.0 || tempStep != 0.0) {
-            // Flash core: flat-ish hot centre, soft edge.
+            // Flash core: flat-ish hot centre, soft edge, patched by
+            // coarse noise so ignition is lumpy, not a smooth ball.
             let coreR = max(r1.w, 1e-3);
             let dCore = length(wp - r1.xyz);
-            let prof = 1.0 - smoothstep(0.55 * coreR, coreR, dCore);
+            let patchiness = vnoise(wp * 2.2 + vec3<f32>(f32(i) * 13.37));
+            let prof = (1.0 - smoothstep(0.55 * coreR, coreR, dCore)) * mix(0.55, 1.35, patchiness);
             s.x += smokeStep * prof;
             s.y += fuelStep * prof;
             s.z += tempStep * prof;

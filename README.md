@@ -20,9 +20,9 @@ changes the result instantly, with no baking.
   ambient + directional sun with self-shadowing, up to 4 point lights
   and nearby flame glow, noise erosion,
   ACES tonemapping.
-- **11 built-in presets** — Campfire, Bunsen Burner, Torch, Bonfire,
+- **12 built-in presets** — Campfire, Bunsen Burner, Torch, Bonfire,
   Chimney Smoke, Volcano Vent, Gas Flare, Twin Jets, Fireball,
-  Ground Blast, Shock Ring, all shipped as
+  Ground Blast, Shock Ring, Nuke, all shipped as
   JSON in `presets/` with tags/categories, searchable in the UI and
   shown with thumbnails (`presets/thumbs/`, regenerated headlessly
   with `--dump-thumbs presets/thumbs`; `presets/index.json` is the
@@ -108,9 +108,11 @@ changes the result instantly, with no baking.
   capped by a configurable MB limit and verified on load.
 - **Explosions** — one-shot blasts (up to 2) with impulse/shock
   front, flash core, seeded vortex ring (mushroom) and delayed
-  afterburn, all as total doses in preset JSON; GUI Ignite-now
-  button + keyframable impulse/doses. Three presets ship:
-  Fireball, Ground Blast, Shock Ring. Empty list = no dispatch,
+  afterburn, all as total doses in preset JSON; deliveries are
+  front-loaded (peak within the first substeps — no buildup) and
+  noise-patched so fronts lobe chaotically. GUI Ignite-now button
+  + keyframable impulse/doses. Four presets ship: Fireball,
+  Ground Blast, Shock Ring, Nuke. Empty list = no dispatch,
   stock stream unchanged.
 - **Colored smoke** (`--set colored_smoke=true` or the Smoke panel
   checkbox) — each emitter carries a smoke tint (`smoke_color`,

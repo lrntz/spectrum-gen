@@ -3476,13 +3476,13 @@ pub fn draw(
                                             .speed(1.0),
                                     );
                                 });
-                                slider_f32(ui, "Radius", &mut e.radius, (0.08, 2.5), " m");
-                                slider_f32(ui, "Impulse", &mut e.impulse, (0.0, 20.0), " m/s");
+                                slider_f32(ui, "Radius", &mut e.radius, (0.08, 3.0), " m");
+                                slider_f32(ui, "Impulse", &mut e.impulse, (0.0, 25.0), " m/s");
                                 slider_f32(
                                     ui,
                                     "Shock speed",
                                     &mut e.shock_speed,
-                                    (0.0, 16.0),
+                                    (0.0, 20.0),
                                     " m/s",
                                 );
                                 slider_f32(
@@ -3503,11 +3503,11 @@ pub fn draw(
                                     ui,
                                     "Ring strength",
                                     &mut e.ring_strength,
-                                    (0.0, 10.0),
+                                    (0.0, 14.0),
                                     " m/s",
                                 );
-                                slider_f32(ui, "Fuel dose", &mut e.fuel, (0.0, 8.0), "");
-                                slider_f32(ui, "Smoke dose", &mut e.smoke, (0.0, 8.0), "");
+                                slider_f32(ui, "Fuel dose", &mut e.fuel, (0.0, 10.0), "");
+                                slider_f32(ui, "Smoke dose", &mut e.smoke, (0.0, 10.0), "");
                                 slider_f32(ui, "Temp dose", &mut e.temp, (0.0, 2.0), "");
                                 slider_f32(
                                     ui,
@@ -3516,7 +3516,7 @@ pub fn draw(
                                     (0.02, 1.2),
                                     " s",
                                 );
-                                slider_f32(ui, "Ring smoke", &mut e.ring_smoke, (0.0, 4.0), "");
+                                slider_f32(ui, "Ring smoke", &mut e.ring_smoke, (0.0, 6.0), "");
                                 slider_f32(ui, "Afterburn", &mut e.afterburn, (0.0, 3.0), "");
                                 slider_f32(
                                     ui,
