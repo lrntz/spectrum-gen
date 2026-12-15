@@ -100,6 +100,11 @@ changes the result instantly, with no baking.
   re-simulating (`--cache-in --cache-frame/--cache-range`), and resume
   stepping from any cached frame (`--cache-resume`). Caches are capped
   by a configurable MB limit and verified on load.
+- **Colored smoke** (`--set colored_smoke=true` or the Smoke panel
+  checkbox) — each emitter carries a smoke tint (`smoke_color`,
+  GUI colour row / `--emitter-color N=R,G,B`) that advects with its
+  plume, so differently coloured smoke can share one simulation.
+  Off by default: no extra VRAM/passes, byte-identical renders.
 - **Authoring primitives in Params** — camera FOV, sun direction,
   noise seed, scene FPS, loop length/mode and animation tracks are
   first-class preset fields (GUI + `--fov` / `--seed` / `--fps` /

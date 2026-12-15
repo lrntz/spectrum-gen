@@ -3,6 +3,7 @@
 // by flame glow + a Params-driven directional light, studio floor, bounds helper.
 //
 // Bindings: 0 uniform | 1 fields | 2 noise | 3 clamp sampler | 4 repeat sampler
+//           5 colored-smoke tint (issue #25; only sampled when misc.w = 1)
 
 struct RenderU {
     camPos: vec4<f32>,     // xyz eye, w tan(fov/2)
@@ -39,6 +40,7 @@ struct RenderU {
 @group(0) @binding(2) var noiseTex: texture_3d<f32>;
 @group(0) @binding(3) var clampSamp: sampler;
 @group(0) @binding(4) var repeatSamp: sampler;
+@group(0) @binding(5) var colTex: texture_3d<f32>;
 
 struct VsOut {
     @builtin(position) pos: vec4<f32>,
@@ -327,7 +329,16 @@ fn fs_main(@builtin(position) fragPos: vec4<f32>) -> @location(0) vec4<f32> {
                             pointTerm += lb.rgb * (la.w * att * ph * 1.6);
                         }
                     }
-                    let lit = smokeCol * (u.fireB.z + sunTerm) + smokeCol * pointTerm
+                    // Colored smoke (issue #25): per-emitter tint field
+                    // multiplies the smoke albedo only; the flame-glow
+                    // term stays untinted. The branch keeps the legacy
+                    // operand exact when the feature is off (misc.w = 0).
+                    var albedo = smokeCol;
+                    if (u.misc.w > 0.5) {
+                        let tint = textureSampleLevel(colTex, clampSamp, uvw, 0.0).xyz;
+                        albedo = smokeCol * clamp(tint, vec3<f32>(0.0), vec3<f32>(2.0));
+                    }
+                    let lit = albedo * (u.fireB.z + sunTerm) + albedo * pointTerm
                         + fc * (u.fireB.y * clamp(tempF, 0.0, 1.0) * 0.85);
                     emission += lit * dSmoke * 1.05;
                     col += trans * emission * segLen * exp(-sigma * segLen * 0.5);

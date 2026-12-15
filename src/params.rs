@@ -450,6 +450,15 @@ pub struct Emitter {
     pub temp: f32,
     /// Tangential swirl velocity added at the emitter.
     pub swirl: f32,
+    /// Per-emitter smoke tint (issue #25 phase 1, colored smoke): a
+    /// normalised multiplier on the global smoke colour, advected with
+    /// the smoke field in a dedicated tint texture. White `[1,1,1]`
+    /// (the default) is the legacy uncoloured look; red smoke is e.g.
+    /// `[1.2, 0.25, 0.2]`. Only used when `Params::colored_smoke` is on.
+    /// Omitted from preset JSON while white so shipped files are
+    /// unchanged.
+    #[serde(default = "default_white_tint", skip_serializing_if = "is_white_tint")]
+    pub smoke_color: [f32; 3],
     /// Optional animated centre path (issue #8). Empty = use
     /// `position` exactly as before. Keys are sorted by frame in
     /// `Params::clamp()`; the emitter follows a Catmull-Rom curve and
@@ -464,6 +473,19 @@ pub struct Emitter {
 
 fn default_path_inherit() -> f32 {
     1.0
+}
+
+/// Default per-emitter smoke tint (issue #25): white = legacy look.
+fn default_white_tint() -> [f32; 3] {
+    [1.0, 1.0, 1.0]
+}
+
+fn is_white_tint(c: &[f32; 3]) -> bool {
+    c[0] == 1.0 && c[1] == 1.0 && c[2] == 1.0
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 fn default_emitter_height() -> f32 {
@@ -483,6 +505,7 @@ impl Default for Emitter {
             smoke: 1.1,
             temp: 1.0,
             swirl: 0.6,
+            smoke_color: default_white_tint(),
             path: Vec::new(),
             path_inherit_velocity: default_path_inherit(),
         }
@@ -510,6 +533,7 @@ impl Emitter {
             smoke,
             temp,
             swirl,
+            smoke_color: default_white_tint(),
             path: Vec::new(),
             path_inherit_velocity: default_path_inherit(),
         }
@@ -734,6 +758,15 @@ pub struct Params {
     /// Affects exports; the viewport preview shows the volume on black.
     #[serde(default)]
     pub transparent_background: bool,
+    /// Colored smoke (issue #25 phase 1): advect a per-emitter tint
+    /// field (`Emitter::smoke_color`) with the smoke and multiply it
+    /// into the smoke albedo at render time, so two emitters can lay
+    /// down visibly different coloured plumes in one simulation.
+    /// Default off: no extra textures are allocated, no extra passes
+    /// dispatch, and renders are byte-identical to earlier releases.
+    /// Omitted from preset JSON while off.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub colored_smoke: bool,
     pub show_floor: bool,
     pub show_bounds: bool,
     /// Viewport editor overlays for emitters/forces/colliders/point
@@ -942,6 +975,7 @@ impl Default for Params {
             camera_fov_deg: default_camera_fov_deg(),
             background: v3(0.02, 0.03, 0.05),
             transparent_background: false,
+            colored_smoke: false,
             show_floor: true,
             show_bounds: false,
             show_object_outlines: true,
@@ -1040,6 +1074,9 @@ impl Params {
             e.smoke = e.smoke.clamp(0.0, 12.0);
             e.temp = e.temp.clamp(0.0, 2.0);
             e.swirl = e.swirl.clamp(0.0, 8.0);
+            for c in &mut e.smoke_color {
+                *c = c.clamp(0.0, 2.0);
+            }
             e.path_inherit_velocity = e.path_inherit_velocity.clamp(0.0, 4.0);
             e.path.retain(|k| k.position.iter().all(|p| p.is_finite()));
             for k in &mut e.path {
@@ -1163,6 +1200,9 @@ impl Params {
         "smoke",
         "temp",
         "swirl",
+        "smoke_color.r",
+        "smoke_color.g",
+        "smoke_color.b",
         "path_inherit_velocity",
     ];
 
@@ -1348,6 +1388,7 @@ impl Params {
             "exposure" => self.exposure,
             "camera_fov_deg" => self.camera_fov_deg,
             "transparent_background" => self.transparent_background as u8 as f32,
+            "colored_smoke" => self.colored_smoke as u8 as f32,
             "show_floor" => self.show_floor as u8 as f32,
             "show_bounds" => self.show_bounds as u8 as f32,
             other => {
@@ -1367,6 +1408,9 @@ impl Params {
                         "smoke" => e.smoke,
                         "temp" => e.temp,
                         "swirl" => e.swirl,
+                        "smoke_color.r" => e.smoke_color[0],
+                        "smoke_color.g" => e.smoke_color[1],
+                        "smoke_color.b" => e.smoke_color[2],
                         "path_inherit_velocity" => e.path_inherit_velocity,
                         _ => return None,
                     }
@@ -1485,6 +1529,7 @@ impl Params {
             "exposure" => self.exposure = value,
             "camera_fov_deg" => self.camera_fov_deg = value,
             "transparent_background" => self.transparent_background = b,
+            "colored_smoke" => self.colored_smoke = b,
             "show_floor" => self.show_floor = b,
             "show_bounds" => self.show_bounds = b,
             other => {
@@ -1506,6 +1551,9 @@ impl Params {
                         "smoke" => e.smoke = value,
                         "temp" => e.temp = value,
                         "swirl" => e.swirl = value,
+                        "smoke_color.r" => e.smoke_color[0] = value,
+                        "smoke_color.g" => e.smoke_color[1] = value,
+                        "smoke_color.b" => e.smoke_color[2] = value,
                         "path_inherit_velocity" => e.path_inherit_velocity = value,
                         _ => return false,
                     }
@@ -2325,6 +2373,36 @@ mod tests {
         value.as_object_mut().unwrap().remove("camera_fov_deg");
         let back = Params::from_json(&value.to_string()).expect("legacy JSON");
         assert!((back.camera_fov_deg - 50.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn colored_smoke_defaults_and_legacy_json() {
+        // Issue #25: legacy JSON (no colored_smoke / emitter tint)
+        // loads off + white, and default Params serialize without
+        // the new keys (shipped preset files stay byte-identical).
+        let text = Params::default().to_json();
+        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert!(value.get("colored_smoke").is_none());
+        let back = Params::from_json(&text).expect("legacy JSON");
+        assert!(!back.colored_smoke);
+        assert_eq!(back.emitters[0].smoke_color, [1.0, 1.0, 1.0]);
+        // Enabled + tinted round-trips through JSON.
+        let mut p = Params::default();
+        p.colored_smoke = true;
+        p.emitters[0].smoke_color = [1.2, 0.25, 0.2];
+        let back = Params::from_json(&p.to_json()).expect("tinted JSON");
+        assert!(back.colored_smoke);
+        assert_eq!(back.emitters[0].smoke_color, [1.2, 0.25, 0.2]);
+        // Tint clamps to 0..=2.
+        p.emitters[0].smoke_color = [3.0, -1.0, 0.5];
+        p.clamp();
+        assert_eq!(p.emitters[0].smoke_color, [2.0, 0.0, 0.5]);
+        // Animatable tint components evaluate + set (not offered in
+        // the picker, per the v0.11.2 panel revert — evaluation only).
+        let mut p = Params::default();
+        assert!(p.set_field_value("emitter0.smoke_color.r", 0.3));
+        assert_eq!(p.field_value("emitter0.smoke_color.r"), Some(0.3));
+        assert!(!p.set_field_value("emitter0.smoke_color.x", 0.3));
     }
 
     #[test]

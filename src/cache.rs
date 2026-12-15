@@ -17,6 +17,11 @@
 //! (smoke, fuel, temperature; alpha is always zero in the sim),
 //! pressure 1x u16 (only x is used).  All in dense x-fastest order
 //! (index = x + nx*(y + ny*z)).
+//!
+//! Format version 2 (issue #25) appends the colored-smoke tint field
+//! (4x u16 per texel) after pressure. Version 1 files (no tint) load
+//! with an empty tint; colorless snapshots keep writing version 1,
+//! so caches recorded before colored smoke existed stay byte-identical.
 
 use crate::engine::{Engine, decode_f16};
 use serde::{Deserialize, Serialize};
@@ -50,6 +55,9 @@ pub struct FrameSnapshot {
     pub scalars: Vec<u16>,
     /// 1 u16 per texel: pressure x.
     pub pressure: Vec<u16>,
+    /// 4 u16 per texel: colored-smoke tint (issue #25). Empty when the
+    /// snapshot was recorded without colored smoke (version 1 files).
+    pub color: Vec<u16>,
 }
 
 impl FrameSnapshot {
@@ -64,13 +72,25 @@ impl FrameSnapshot {
 
     /// Exact encoded byte length for these field vectors (header + payload).
     pub fn byte_len(&self) -> usize {
-        HEADER_LEN + (self.velocity.len() + self.scalars.len() + self.pressure.len()) * 2
+        HEADER_LEN
+            + (self.velocity.len() + self.scalars.len() + self.pressure.len() + self.color.len())
+                * 2
+    }
+
+    /// Format version written for this snapshot: 2 only when a tint
+    /// field is present, else the legacy 1 (byte-identical files).
+    fn write_version(&self) -> u32 {
+        if self.color.is_empty() {
+            SNAPSHOT_VERSION
+        } else {
+            2
+        }
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut buf = Vec::with_capacity(self.byte_len());
         buf.extend_from_slice(SNAPSHOT_MAGIC);
-        buf.extend_from_slice(&SNAPSHOT_VERSION.to_le_bytes());
+        buf.extend_from_slice(&self.write_version().to_le_bytes());
         buf.extend_from_slice(&self.grid_res.to_le_bytes());
         buf.extend_from_slice(&self.sim_frame.to_le_bytes());
         buf.extend_from_slice(&self.sim_time.to_le_bytes());
@@ -81,6 +101,7 @@ impl FrameSnapshot {
             .iter()
             .chain(self.scalars.iter())
             .chain(self.pressure.iter())
+            .chain(self.color.iter())
         {
             buf.extend_from_slice(&h.to_le_bytes());
         }
@@ -99,11 +120,12 @@ impl FrameSnapshot {
         }
         let rd_u32 = |at: usize| u32::from_le_bytes(buf[at..at + 4].try_into().unwrap());
         let version = rd_u32(8);
-        if version != SNAPSHOT_VERSION {
+        if version != SNAPSHOT_VERSION && version != 2 {
             return Err(format!(
-                "unsupported snapshot version {version} (expected {SNAPSHOT_VERSION})"
+                "unsupported snapshot version {version} (expected {SNAPSHOT_VERSION} or 2)"
             ));
         }
+        let has_color = version == 2;
         let grid_res = rd_u32(12);
         let n = Self::texel_count(grid_res)?;
         let sim_frame = u64::from_le_bytes(buf[16..24].try_into().unwrap());
@@ -112,7 +134,7 @@ impl FrameSnapshot {
             return Err("corrupt snapshot: sim_time is not finite".into());
         }
         let frame_index = rd_u32(28);
-        let expected = HEADER_LEN + n * (4 + 3 + 1) * 2;
+        let expected = HEADER_LEN + n * (4 + 3 + 1 + if has_color { 4 } else { 0 }) * 2;
         if buf.len() != expected {
             return Err(format!(
                 "snapshot size mismatch for {grid_res}³: expected {expected} bytes, got {}",
@@ -134,6 +156,11 @@ impl FrameSnapshot {
         let velocity = read_u16s(0, vel_n);
         let scalars = read_u16s(vel_n, scal_n);
         let pressure = read_u16s(vel_n + scal_n, n);
+        let color = if has_color {
+            read_u16s(vel_n + scal_n + n, n * 4)
+        } else {
+            Vec::new()
+        };
         Ok(Self {
             grid_res,
             sim_frame,
@@ -142,6 +169,7 @@ impl FrameSnapshot {
             velocity,
             scalars,
             pressure,
+            color,
         })
     }
 
@@ -482,6 +510,7 @@ mod tests {
             velocity,
             scalars,
             pressure,
+            color: Vec::new(),
         }
     }
 
@@ -498,6 +527,30 @@ mod tests {
         assert_eq!(back.velocity, snap.velocity);
         assert_eq!(back.scalars, snap.scalars);
         assert_eq!(back.pressure, snap.pressure);
+        assert!(back.color.is_empty());
+        // Colorless snapshots keep the legacy version 1 header.
+        assert_eq!(u32::from_le_bytes(bytes[8..12].try_into().unwrap()), 1);
+    }
+
+    #[test]
+    fn snapshot_v2_color_roundtrip_and_v1_compat() {
+        // Version 2 (issue #25): tint field round-trips bit-exact.
+        let mut snap = sample_snapshot(8);
+        let n = FrameSnapshot::texel_count(8).unwrap();
+        snap.color = (0..n * 4)
+            .map(|i| crate::engine::encode_f16((i % 5) as f32 * 0.25))
+            .collect();
+        let bytes = snap.to_bytes();
+        assert_eq!(u32::from_le_bytes(bytes[8..12].try_into().unwrap()), 2);
+        let back = FrameSnapshot::from_bytes(&bytes).unwrap();
+        assert_eq!(back.color, snap.color);
+        assert_eq!(back.velocity, snap.velocity);
+        assert_eq!(back.scalars, snap.scalars);
+        assert_eq!(back.pressure, snap.pressure);
+        // A v2 header on a v1-sized file is a clean size error.
+        let mut short = snap.to_bytes();
+        short.truncate(short.len() - 8);
+        assert!(FrameSnapshot::from_bytes(&short).is_err());
     }
 
     #[test]

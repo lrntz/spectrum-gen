@@ -60,6 +60,7 @@ struct Cli {
     loop_blend: Option<u32>,
     keyframes: Vec<String>,
     path_keys: Vec<String>,
+    emitter_colors: Vec<String>,
     out_format: Option<ui::ExportFormat>,
     sets: Vec<String>,
     transparent: bool,
@@ -114,6 +115,7 @@ impl Default for Cli {
             loop_blend: None,
             keyframes: Vec::new(),
             path_keys: Vec::new(),
+            emitter_colors: Vec::new(),
             out_format: None,
             sets: Vec::new(),
             transparent: false,
@@ -200,6 +202,10 @@ OPTIONS:
                                    intentionally not animatable.
   --path-key <E@FRAME=X,Y,Z>       Add an emitter path key (repeatable), e.g.
                                    --path-key 0@0=4,0.2,4 --path-key 0@30=2,0.2,6
+  --emitter-color <E=R,G,B>        Set an emitter's colored-smoke tint
+                                   (repeatable; implies --set
+                                   colored_smoke=true), e.g.
+                                   --emitter-color 0=1,0.2,0.15
   --format <FMT>                   png (default), jpg, webp (lossless),
                                    gif (256-colour still), tga or exr
                                    (linear HDR half float, pre-tonemap);
@@ -409,6 +415,11 @@ fn parse_cli() -> Result<Cli, String> {
                 let v = next_val(&args, &mut i, a)?;
                 parse_path_key_spec(&v)?;
                 cli.path_keys.push(v);
+            }
+            "--emitter-color" => {
+                let v = next_val(&args, &mut i, a)?;
+                parse_emitter_color_spec(&v)?;
+                cli.emitter_colors.push(v);
             }
             "--format" => {
                 let v = next_val(&args, &mut i, a)?;
@@ -1288,9 +1299,15 @@ fn unique_render_dir(base: &Path, flipbook: bool, stamp_secs: u64) -> PathBuf {
 
 /// Estimated GPU memory (MiB) held by simulation field textures:
 /// 7 × rgba16float volumes (vel×2, scalars×2, pressure×2, divergence)
-/// plus the 128³ RGBA8 noise texture.
-fn vram_estimate_mb(res: u32) -> f32 {
-    (7.0 * (res as f64).powi(3) * 8.0 + 128f64.powi(3) * 4.0) as f32 / 1e6
+/// plus the 128³ RGBA8 noise texture, plus the colored-smoke tint
+/// pair (issue #25) when allocated.
+fn vram_estimate_mb(res: u32, colored: bool) -> f32 {
+    let tint = if colored {
+        2.0 * (res as f64).powi(3) * 8.0
+    } else {
+        0.0
+    };
+    (7.0 * (res as f64).powi(3) * 8.0 + tint + 128f64.powi(3) * 4.0) as f32 / 1e6
 }
 
 /// (CPU % of total core capacity, resident RAM MiB); 0.0 = unavailable.
@@ -1498,6 +1515,33 @@ fn parse_path_key_spec(spec: &str) -> Result<(usize, u32, [f32; 3]), String> {
     Ok((emitter, frame, pos))
 }
 
+/// Parse `EMITTER=R,G,B` for `--emitter-color` (issue #25).
+fn parse_emitter_color_spec(spec: &str) -> Result<(usize, [f32; 3]), String> {
+    let (lhs, raw) = spec
+        .split_once('=')
+        .ok_or_else(|| format!("--emitter-color expects EMITTER=R,G,B, got '{spec}'"))?;
+    let emitter: usize = lhs.trim().parse().map_err(|_| {
+        format!(
+            "bad --emitter-color emitter '{}' (expected index)",
+            lhs.trim()
+        )
+    })?;
+    let parts: Vec<&str> = raw.split(',').map(|s| s.trim()).collect();
+    if parts.len() != 3 {
+        return Err(format!("bad --emitter-color tint '{raw}' (expected R,G,B)"));
+    }
+    let mut tint = [0.0f32; 3];
+    for (i, part) in parts.iter().enumerate() {
+        tint[i] = part
+            .parse()
+            .map_err(|_| format!("bad --emitter-color component '{part}'"))?;
+        if !tint[i].is_finite() {
+            return Err("--emitter-color components must be finite".to_string());
+        }
+    }
+    Ok((emitter, tint))
+}
+
 fn apply_set_overrides(par: &mut Params, sets: &[String]) -> Result<(), String> {
     if sets.is_empty() {
         return Ok(());
@@ -1674,6 +1718,9 @@ fn frame_snapshot_from_vdb(
         velocity,
         scalars,
         pressure: vec![engine::encode_f16(0.0); n],
+        // VDB has no tint grids (phase 1): resumed fields render with
+        // the legacy global smoke colour until emitters re-tint them.
+        color: Vec::new(),
     })
 }
 
@@ -2134,6 +2181,18 @@ fn run_headless(cli: Cli) -> Result<(), String> {
             ));
         };
         e.path.push(params::PathKey { frame, position });
+    }
+    // Colored smoke (issue #25): explicit tints imply the feature on.
+    for spec in &cli.emitter_colors {
+        let (emitter, tint) = parse_emitter_color_spec(spec)?;
+        let Some(e) = par.emitters.get_mut(emitter) else {
+            return Err(format!(
+                "--emitter-color: emitter {emitter} does not exist (preset has {})",
+                par.emitters.len()
+            ));
+        };
+        e.smoke_color = tint;
+        par.colored_smoke = true;
     }
     if cli.transparent {
         par.transparent_background = true;
@@ -3199,7 +3258,7 @@ impl Runtime {
             gpu_render_ms: self.engine.gpu_times.map(|t| t.1),
             cpu_percent: self.metrics_cpu,
             ram_mb: self.metrics_ram,
-            vram_mb_est: vram_estimate_mb(self.engine.grid_res),
+            vram_mb_est: vram_estimate_mb(self.engine.grid_res, self.engine.color_allocated()),
         };
         let (output, clipped, mut textures_delta) = {
             let out = self.egui_ctx.run_ui(raw_input, |ui| {

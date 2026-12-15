@@ -2593,6 +2593,15 @@ pub fn draw(
                                 "",
                             );
                             color_row(ui, "Smoke colour", &mut state.params.smoke_color);
+                            // Colored smoke (issue #25): advect each
+                            // emitter's Smoke tint (per-emitter panel)
+                            // with the plume and multiply it in here.
+                            ui.checkbox(
+                                &mut state.params.colored_smoke,
+                                RichText::new("Colored smoke (per-emitter tint)")
+                                    .color(TEXT_MAIN)
+                                    .size(12.5),
+                            );
                             slider_f32(
                                 ui,
                                 "Flame lights smoke",
@@ -2937,6 +2946,9 @@ pub fn draw(
                                 );
                                 slider_f32(ui, "Fuel", &mut e.fuel, (0.0, 12.0), "");
                                 slider_f32(ui, "Smoke", &mut e.smoke, (0.0, 12.0), "");
+                                // Issue #25: tint multiplier on the global
+                                // smoke colour (only with Colored smoke on).
+                                color_row(ui, "Smoke tint", &mut e.smoke_color);
                                 slider_f32(ui, "Temperature", &mut e.temp, (0.0, 1.5), "");
                                 slider_f32(ui, "Swirl", &mut e.swirl, (0.0, 8.0), "");
 

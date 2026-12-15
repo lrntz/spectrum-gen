@@ -49,6 +49,19 @@ struct BlendUniform {
     misc: [f32; 4],
 }
 
+/// Colored-smoke tint uniform (issue #25), mirrors color.wgsl.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ColorUniform {
+    grid_dt: [f32; 4],
+    grid_dim: [u32; 4],
+    /// 4 emitters x 2 rows: [pos.xyz, radius]
+    /// [smoke*rate*2.2*dt, enabled, shape code, height].
+    emitters: [[f32; 4]; MAX_EMITTERS * 2],
+    /// Per-emitter tint rgb (w unused).
+    colors: [[f32; 4]; MAX_EMITTERS],
+}
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct RenderUniform {
@@ -297,6 +310,22 @@ pub struct Engine {
     /// 8 bind groups indexed by (velIn<<2)|(scalIn<<1)|pressIn.
     sim_bg: Vec<wgpu::BindGroup>,
 
+    // ---- colored-smoke tint field (issue #25; allocated lazily) ----
+    pipe_color_advect: wgpu::ComputePipeline,
+    pipe_color_emit: wgpu::ComputePipeline,
+    pipe_color_clear: wgpu::ComputePipeline,
+    color_layout: wgpu::BindGroupLayout,
+    color_uniform: wgpu::Buffer,
+    /// 8 bind groups indexed (velIn<<2)|(scalIn<<1)|colIn.
+    color_bg: Vec<wgpu::BindGroup>,
+    col: [Option<wgpu::Texture>; 2],
+    cur_col: usize,
+    /// Tint textures hold a meaningful recorded tint (issue #25):
+    /// set on allocation/stepping with the feature on and on
+    /// tinted-snapshot restore; cleared by a step with the feature
+    /// off (the tint would go stale against evolving scalars).
+    color_live: bool,
+
     vel: [wgpu::Texture; 2],
     scal: [wgpu::Texture; 2],
     press: [wgpu::Texture; 2],
@@ -324,6 +353,9 @@ pub struct Engine {
     loop_vel: Option<wgpu::Texture>,
     loop_scal: Option<wgpu::Texture>,
     loop_press: Option<wgpu::Texture>,
+    /// Loop-start tint snapshot (issue #25); allocated with the color
+    /// field when seamless looping + colored smoke are combined.
+    loop_col: Option<wgpu::Texture>,
     loop_snapshot_valid: bool,
     loop_snapshot_time: f32,
     loop_snapshot_frame: u64,
@@ -345,7 +377,9 @@ pub struct Engine {
     render_pipeline: Option<wgpu::RenderPipeline>,
     render_layout: Option<wgpu::BindGroupLayout>,
     render_uniform: wgpu::Buffer,
-    render_bg: [Option<wgpu::BindGroup>; 2],
+    /// Indexed by (scal<<1)|col (issue #25 tint slot; dummy-bound
+    /// when colored smoke is off).
+    render_bg: [Option<wgpu::BindGroup>; 4],
     render_format: Option<wgpu::TextureFormat>,
     blit_cache: HashMap<wgpu::TextureFormat, (wgpu::BindGroupLayout, wgpu::RenderPipeline)>,
     /// Cached blit bind group keyed by source (offscreen) size; invalidated
@@ -429,6 +463,11 @@ impl Engine {
                 tex_entry(4, true),
                 tex_entry(5, false),
                 tex_entry(6, false),
+                // Colored-smoke tint (issue #25): bindings 7/8 sampled,
+                // 9 storage. Dummy-bound when the feature is off.
+                tex_entry(7, true),
+                tex_entry(8, true),
+                tex_entry(9, false),
             ],
         });
         let blend_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -453,6 +492,49 @@ impl Engine {
             &device,
             "loop blend uniform",
             std::mem::size_of::<BlendUniform>() as u64,
+        );
+
+        // ---- colored-smoke tint pipelines (issue #25) ----
+        // Own layout (color.wgsl does not include sim_common) so the
+        // stock sim bind groups/shaders stay bit-identical.
+        let color_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("color layout"),
+            entries: &[
+                uniform_entry(0),
+                tex_entry(1, true),
+                tex_entry(2, true),
+                tex_entry(3, true),
+                samp_entry(4),
+                tex_entry(5, false),
+            ],
+        });
+        let color_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("colored smoke tint"),
+            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(include_str!("shaders/color.wgsl"))),
+        });
+        let color_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("color pipeline layout"),
+                bind_group_layouts: &[Some(&color_layout)],
+                immediate_size: 0,
+            });
+        let make_color_pipe = |label: &str, entry: &str| {
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some(label),
+                layout: Some(&color_pipeline_layout),
+                module: &color_module,
+                entry_point: Some(entry),
+                compilation_options: Default::default(),
+                cache: None,
+            })
+        };
+        let pipe_color_advect = make_color_pipe("advect color", "advectColor");
+        let pipe_color_emit = make_color_pipe("emit color", "emitColor");
+        let pipe_color_clear = make_color_pipe("clear color", "clearColor");
+        let color_uniform = make_buffer(
+            &device,
+            "color uniform",
+            std::mem::size_of::<ColorUniform>() as u64,
         );
 
         // ---------- samplers ----------
@@ -561,9 +643,19 @@ impl Engine {
             blend_layout,
             blend_uniform,
             blend_bg: Vec::new(),
+            pipe_color_advect,
+            pipe_color_emit,
+            pipe_color_clear,
+            color_layout,
+            color_uniform,
+            color_bg: Vec::new(),
+            col: [None, None],
+            cur_col: 0,
+            color_live: false,
             loop_vel: None,
             loop_scal: None,
             loop_press: None,
+            loop_col: None,
             loop_snapshot_valid: false,
             loop_snapshot_time: 0.0,
             loop_snapshot_frame: 0,
@@ -599,7 +691,7 @@ impl Engine {
                 "render uniform",
                 std::mem::size_of::<RenderUniform>() as u64,
             ),
-            render_bg: [None, None],
+            render_bg: [None, None, None, None],
             render_format: None,
             blit_cache: HashMap::new(),
             blit_bg: None,
@@ -646,8 +738,15 @@ impl Engine {
         self.loop_vel = None;
         self.loop_scal = None;
         self.loop_press = None;
+        self.loop_col = None;
         self.blend_bg.clear();
         self.loop_snapshot_valid = false;
+        // Colored-smoke tint textures are grid-sized too (issue #25);
+        // they re-allocate lazily on the next colored step/restore.
+        self.col = [None, None];
+        self.color_bg.clear();
+        self.cur_col = 0;
+        self.color_live = false;
 
         let view = |t: &wgpu::Texture| t.create_view(&wgpu::TextureViewDescriptor::default());
         let div_view = view(&self.div);
@@ -740,6 +839,151 @@ impl Engine {
         }
     }
 
+    /// Whether the colored-smoke tint textures are allocated (issue #25).
+    pub fn color_allocated(&self) -> bool {
+        self.col[0].is_some()
+    }
+
+    /// Allocate the tint texture pair + bind groups (issue #25). Lazy:
+    /// a run without colored smoke never pays the VRAM. Both slots are
+    /// cleared to white (no tint), matching a fresh simulation.
+    pub fn ensure_color_textures(&mut self) {
+        if self.col[0].is_some() {
+            return;
+        }
+        let res = self.grid_res;
+        let make = |label: &str| {
+            self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d {
+                    width: res,
+                    height: res,
+                    depth_or_array_layers: res,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D3,
+                format: FIELD_FORMAT,
+                usage: wgpu::TextureUsages::STORAGE_BINDING
+                    | wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::COPY_SRC
+                    | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            })
+        };
+        self.col = [Some(make("tint 0")), Some(make("tint 1"))];
+        let view = |t: &Option<wgpu::Texture>| {
+            t.as_ref()
+                .expect("tint allocated")
+                .create_view(&wgpu::TextureViewDescriptor::default())
+        };
+        let vel_views = [
+            self.vel[0].create_view(&wgpu::TextureViewDescriptor::default()),
+            self.vel[1].create_view(&wgpu::TextureViewDescriptor::default()),
+        ];
+        let scal_views = [
+            self.scal[0].create_view(&wgpu::TextureViewDescriptor::default()),
+            self.scal[1].create_view(&wgpu::TextureViewDescriptor::default()),
+        ];
+        let col_views = [view(&self.col[0]), view(&self.col[1])];
+        self.color_bg = (0..8)
+            .map(|idx| {
+                let v = (idx >> 2) & 1;
+                let s = (idx >> 1) & 1;
+                let c = idx & 1;
+                self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("color bind group"),
+                    layout: &self.color_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: self.color_uniform.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::TextureView(&vel_views[v]),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: wgpu::BindingResource::TextureView(&scal_views[s]),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: wgpu::BindingResource::TextureView(&col_views[c]),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 4,
+                            resource: wgpu::BindingResource::Sampler(&self.clamp_samp),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 5,
+                            resource: wgpu::BindingResource::TextureView(&col_views[1 - c]),
+                        },
+                    ],
+                })
+            })
+            .collect();
+        self.cur_col = 0;
+        self.color_live = true;
+        // Clear both slots to white (fresh fields = no tint).
+        let (gx, gy, gz) = self.dispatch_groups();
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("init color"),
+            });
+        for c in 0..2 {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("clear color"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.pipe_color_clear);
+            pass.set_bind_group(0, &self.color_bg[c], &[]);
+            pass.dispatch_workgroups(gx, gy, gz);
+        }
+        self.queue.submit([encoder.finish()]);
+        // The render bind groups need the real tint views now.
+        self.rebuild_render_bg();
+    }
+
+    fn color_bg(&self, vel: usize, scal: usize, col: usize) -> &wgpu::BindGroup {
+        &self.color_bg[(vel << 2) | (scal << 1) | col]
+    }
+
+    fn pack_color_uniform(&self, params: &Params, dt: f32) -> ColorUniform {
+        let grid = self.grid_res;
+        let mut emitters = [[0.0; 4]; MAX_EMITTERS * 2];
+        let mut colors = [[0.0; 4]; MAX_EMITTERS];
+        for (i, e) in params.emitters.iter().take(MAX_EMITTERS).enumerate() {
+            let b = i * 2;
+            let (pos, _vel, _inherit) = match e.sample_path(self.sim_frame as f32, params.fps) {
+                Some((pos, vel)) => (pos, vel, e.path_inherit_velocity),
+                None => (e.position, [0.0; 3], 0.0),
+            };
+            emitters[b] = [pos[0], pos[1], pos[2], e.radius];
+            // Smoke added this substep at full falloff (mirrors
+            // sources.wgsl: smoke * rate * 2.2 * fall * dt).
+            emitters[b + 1] = [
+                e.smoke * e.rate * 2.2 * dt,
+                if e.enabled { 1.0 } else { 0.0 },
+                e.shape.code(),
+                e.height,
+            ];
+            colors[i] = [e.smoke_color[0], e.smoke_color[1], e.smoke_color[2], 0.0];
+        }
+        ColorUniform {
+            grid_dt: [
+                dt,
+                self.sim_time,
+                params.domain() / grid as f32,
+                params.domain(),
+            ],
+            grid_dim: [grid, grid, grid, 0],
+            emitters,
+            colors,
+        }
+    }
+
     fn ensure_render_pipeline(&mut self, format: wgpu::TextureFormat) {
         // If already built for this format, nothing to do.  We detect by
         // checking whether render_bg was built (non-placeholder) via a
@@ -788,6 +1032,14 @@ impl Engine {
                         binding: 4,
                         visibility: wgpu::ShaderStages::FRAGMENT,
                         ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                        count: None,
+                    },
+                    // Colored-smoke tint (issue #25): sampled only when
+                    // misc.w = 1; dummy-bound (1x1x1) otherwise.
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 5,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: sampled_3d(),
                         count: None,
                     },
                 ],
@@ -843,9 +1095,27 @@ impl Engine {
             self.scal[0].create_view(&wgpu::TextureViewDescriptor::default()),
             self.scal[1].create_view(&wgpu::TextureViewDescriptor::default()),
         ];
+        // Tint slot (issue #25): real texture when allocated, else the
+        // 1x1x1 dummy (the shader only samples it when misc.w = 1).
+        let dummy_view = self
+            .dummy_field
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let col_views: [wgpu::TextureView; 2] = [
+            match &self.col[0] {
+                Some(t) => t.create_view(&wgpu::TextureViewDescriptor::default()),
+                None => dummy_view.clone(),
+            },
+            match &self.col[1] {
+                Some(t) => t.create_view(&wgpu::TextureViewDescriptor::default()),
+                None => dummy_view,
+            },
+        ];
         let layout = self.render_layout.as_ref().expect("render layout");
-        for i in 0..2 {
-            self.render_bg[i] = Some(self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        // Indexed by (scal<<1)|col.
+        for idx in 0..4 {
+            let s = (idx >> 1) & 1;
+            let c = idx & 1;
+            self.render_bg[idx] = Some(self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("render bind group"),
                 layout,
                 entries: &[
@@ -855,7 +1125,7 @@ impl Engine {
                     },
                     wgpu::BindGroupEntry {
                         binding: 1,
-                        resource: wgpu::BindingResource::TextureView(&scal_views[i]),
+                        resource: wgpu::BindingResource::TextureView(&scal_views[s]),
                     },
                     wgpu::BindGroupEntry {
                         binding: 2,
@@ -868,6 +1138,10 @@ impl Engine {
                     wgpu::BindGroupEntry {
                         binding: 4,
                         resource: wgpu::BindingResource::Sampler(&self.repeat_samp),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: wgpu::BindingResource::TextureView(&col_views[c]),
                     },
                 ],
             }));
@@ -912,11 +1186,24 @@ impl Engine {
             pass.set_bind_group(0, self.bg(i, i, i, true), &[]);
             pass.dispatch_workgroups(gx, gy, gz);
         }
+        // Colored-smoke tint (issue #25): white = no tint.
+        if self.col[0].is_some() {
+            for c in 0..2 {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("clear color"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(&self.pipe_color_clear);
+                pass.set_bind_group(0, &self.color_bg[c], &[]);
+                pass.dispatch_workgroups(gx, gy, gz);
+            }
+        }
         self.queue.submit([encoder.finish()]);
         self.device.poll(wgpu::PollType::wait_indefinitely()).ok();
         self.cur_vel = 0;
         self.cur_scal = 0;
         self.cur_press = 0;
+        self.cur_col = 0;
         self.sim_time = 0.0;
         self.sim_frame = 0;
         // A reset clears the fields, so the saved seamless-loop state
@@ -946,6 +1233,14 @@ impl Engine {
     /// looping never pays the extra VRAM.
     fn ensure_loop_snapshot(&mut self) {
         if self.loop_vel.is_some() {
+            // Fields exist; only the tint snapshot may still be
+            // missing when colored smoke was enabled mid-run (#25).
+            if self.col[0].is_some() && self.loop_col.is_none() {
+                let res = self.grid_res;
+                self.loop_col = Some(self.make_loop_field(res, "loop tint"));
+                self.blend_bg.clear();
+                self.build_blend_bgs();
+            }
             return;
         }
         let res = self.grid_res;
@@ -970,17 +1265,61 @@ impl Engine {
         self.loop_vel = Some(make("loop velocity"));
         self.loop_scal = Some(make("loop scalars"));
         self.loop_press = Some(make("loop pressure"));
+        if self.col[0].is_some() {
+            self.loop_col = Some(make("loop tint"));
+        }
+        self.build_blend_bgs();
+    }
 
+    fn make_loop_field(&self, res: u32, label: &str) -> wgpu::Texture {
+        self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some(label),
+            size: wgpu::Extent3d {
+                width: res,
+                height: res,
+                depth_or_array_layers: res,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D3,
+            format: FIELD_FORMAT,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        })
+    }
+
+    /// Crossfade bind groups indexed (vel<<2)|(scal<<1)|col. Tint
+    /// slots bind the 1x1x1 dummy when colored smoke/loop tint is
+    /// absent (blend.wgsl writes there are discarded, loads unused).
+    fn build_blend_bgs(&mut self) {
         let view = |t: &wgpu::Texture| t.create_view(&wgpu::TextureViewDescriptor::default());
         let vel_views = [view(&self.vel[0]), view(&self.vel[1])];
         let scal_views = [view(&self.scal[0]), view(&self.scal[1])];
         let snap_vel = view(self.loop_vel.as_ref().expect("loop velocity"));
         let snap_scal = view(self.loop_scal.as_ref().expect("loop scalars"));
+        let dummy = view(&self.dummy_field);
+        let col_views: [wgpu::TextureView; 2] = [
+            match &self.col[0] {
+                Some(t) => view(t),
+                None => dummy.clone(),
+            },
+            match &self.col[1] {
+                Some(t) => view(t),
+                None => dummy.clone(),
+            },
+        ];
+        let snap_col = match &self.loop_col {
+            Some(t) => view(t),
+            None => dummy,
+        };
         let layout = &self.blend_layout;
-        self.blend_bg = (0..4)
+        self.blend_bg = (0..8)
             .map(|idx| {
-                let s = idx & 1;
-                let v = (idx >> 1) & 1;
+                let c = idx & 1;
+                let s = (idx >> 1) & 1;
+                let v = (idx >> 2) & 1;
                 self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                     label: Some("loop blend bind group"),
                     layout,
@@ -1012,6 +1351,18 @@ impl Engine {
                         wgpu::BindGroupEntry {
                             binding: 6,
                             resource: wgpu::BindingResource::TextureView(&scal_views[1 - s]),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 7,
+                            resource: wgpu::BindingResource::TextureView(&col_views[c]),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 8,
+                            resource: wgpu::BindingResource::TextureView(&snap_col),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 9,
+                            resource: wgpu::BindingResource::TextureView(&col_views[1 - c]),
                         },
                     ],
                 })
@@ -1075,6 +1426,9 @@ impl Engine {
             self.loop_press.as_ref().expect("loop pressure"),
             grid,
         );
+        if let (Some(src), Some(dst)) = (&self.col[self.cur_col], &self.loop_col) {
+            Self::copy_field(&mut encoder, src, dst, grid);
+        }
         self.queue.submit([encoder.finish()]);
         self.loop_snapshot_valid = true;
         self.loop_snapshot_time = self.sim_time;
@@ -1110,6 +1464,9 @@ impl Engine {
             &self.press[self.cur_press],
             grid,
         );
+        if let (Some(src), Some(dst)) = (&self.loop_col, &self.col[self.cur_col]) {
+            Self::copy_field(&mut encoder, src, dst, grid);
+        }
         self.queue.submit([encoder.finish()]);
         self.sim_time = self.loop_snapshot_time;
         self.sim_frame = self.loop_snapshot_frame;
@@ -1129,7 +1486,12 @@ impl Engine {
         };
         write_uniform(&self.queue, &self.blend_uniform, &uniform);
         let (gx, gy, gz) = self.dispatch_groups();
-        let idx = self.cur_vel * 2 + self.cur_scal;
+        let col_idx = if self.color_allocated() {
+            self.cur_col
+        } else {
+            0
+        };
+        let idx = (self.cur_vel << 2) | (self.cur_scal << 1) | col_idx;
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -1147,6 +1509,9 @@ impl Engine {
         self.queue.submit([encoder.finish()]);
         self.cur_vel = 1 - self.cur_vel;
         self.cur_scal = 1 - self.cur_scal;
+        if self.color_allocated() {
+            self.cur_col = 1 - self.cur_col;
+        }
     }
 
     /// Step one frame with the loop policy from `params` (issue #11).
@@ -1300,10 +1665,26 @@ impl Engine {
             return;
         }
         self.sim_frame = self.sim_frame.wrapping_add(1);
+        // Colored-smoke tint textures allocate lazily on first use
+        // (issue #25); a run that never enables the feature pays
+        // nothing and dispatches nothing.
+        if params.colored_smoke {
+            self.ensure_color_textures();
+            self.color_live = true;
+        } else {
+            // Stepping without the feature: any recorded tint goes
+            // stale against the evolving scalars — stop rendering it.
+            self.color_live = false;
+        }
+        let colored = params.colored_smoke && self.color_allocated();
         let (gx, gy, gz) = self.dispatch_groups();
         for sub in 0..substeps {
             let uniform = self.pack_sim_uniform(params, dt);
             write_uniform(&self.queue, &self.sim_uniform, &uniform);
+            if colored {
+                let cu = self.pack_color_uniform(params, dt);
+                write_uniform(&self.queue, &self.color_uniform, &cu);
+            }
 
             let mut encoder = self
                 .device
@@ -1484,6 +1865,23 @@ impl Engine {
             }
             self.cur_scal = 1 - self.cur_scal;
 
+            // 6c) colored-smoke tint advection (issue #25): backtrace
+            // with the new velocity, like the scalars but no burn/decay.
+            if colored {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("advect color"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(&self.pipe_color_advect);
+                pass.set_bind_group(
+                    0,
+                    self.color_bg(self.cur_vel, self.cur_scal, self.cur_col),
+                    &[],
+                );
+                pass.dispatch_workgroups(gx, gy, gz);
+                self.cur_col = 1 - self.cur_col;
+            }
+
             // 7) emitters inject into scalars + velocity
             {
                 let ts = if sub + 1 == substeps {
@@ -1511,6 +1909,25 @@ impl Engine {
             }
             self.cur_vel = 1 - self.cur_vel;
             self.cur_scal = 1 - self.cur_scal;
+
+            // 7a) colored-smoke tint emission (issue #25): blend the
+            // advected tint towards each emitter's tint by the share
+            // of post-injection smoke it just added. Reads scalars,
+            // writes only the tint — physics untouched.
+            if colored {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("emit color"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(&self.pipe_color_emit);
+                pass.set_bind_group(
+                    0,
+                    self.color_bg(self.cur_vel, self.cur_scal, self.cur_col),
+                    &[],
+                );
+                pass.dispatch_workgroups(gx, gy, gz);
+                self.cur_col = 1 - self.cur_col;
+            }
 
             // 7b) subtractive colliders (issue #33): after sources so
             // fresh injection reaching a flagged collider's contact
@@ -1666,7 +2083,15 @@ impl Engine {
                 } else {
                     0.0
                 },
-                0.0,
+                // Colored-smoke tint active (issue #25): feature on, or
+                // a tinted snapshot was restored and not stepped since
+                // (`color_live`), so scrub/preview reproduces the
+                // recorded look even with the toggle off.
+                if self.color_allocated() && (params.colored_smoke || self.color_live) {
+                    1.0
+                } else {
+                    0.0
+                },
             ],
             custom0: [
                 params.custom_fire_colors[0][0],
@@ -1773,9 +2198,11 @@ impl Engine {
                 .as_ref()
                 .expect("render pipeline ensured"),
         );
+        let tint_active = self.color_allocated() && (params.colored_smoke || self.color_live);
+        let render_idx = (self.cur_scal << 1) | if tint_active { self.cur_col } else { 0 };
         pass.set_bind_group(
             0,
-            self.render_bg[self.cur_scal].as_ref().expect("render bg"),
+            self.render_bg[render_idx].as_ref().expect("render bg"),
             &[],
         );
         pass.draw(0..3, 0..1);
@@ -2325,6 +2752,12 @@ impl Engine {
         for i in 0..n {
             pressure.push(press[i * 4]);
         }
+        // Colored-smoke tint (issue #25): empty when never allocated,
+        // keeping colorless snapshots on the legacy v1 format.
+        let color = match &self.col[self.cur_col] {
+            Some(t) => self.readback_field_halves(t).unwrap_or_default(),
+            None => Vec::new(),
+        };
         Some(FrameSnapshot {
             grid_res: g,
             sim_frame: self.sim_frame,
@@ -2333,6 +2766,7 @@ impl Engine {
             velocity: vel,
             scalars,
             pressure,
+            color,
         })
     }
 
@@ -2359,6 +2793,12 @@ impl Engine {
                 snap.pressure.len()
             ));
         }
+        if !snap.color.is_empty() && snap.color.len() != n * 4 {
+            return Err(format!(
+                "snapshot tint length {} does not match grid {g}³",
+                snap.color.len()
+            ));
+        }
         if !snap.sim_time.is_finite() {
             return Err("snapshot sim_time is not finite".into());
         }
@@ -2368,6 +2808,7 @@ impl Engine {
         let mut vel_buf = vec![0u8; bpr * g * g];
         let mut scal_buf = vec![0u8; bpr * g * g];
         let mut press_buf = vec![0u8; bpr * g * g];
+        let mut col_buf = vec![0u8; bpr * g * g];
         for z in 0..g {
             for y in 0..g {
                 let dst_row = (z * g + y) * bpr;
@@ -2387,8 +2828,20 @@ impl Engine {
                     let v = snap.pressure[i].to_le_bytes();
                     press_buf[o] = v[0];
                     press_buf[o + 1] = v[1];
+                    if !snap.color.is_empty() {
+                        for c in 0..4 {
+                            let v = snap.color[i * 4 + c].to_le_bytes();
+                            col_buf[o + c * 2] = v[0];
+                            col_buf[o + c * 2 + 1] = v[1];
+                        }
+                    }
                 }
             }
+        }
+        // Tinted snapshots force-allocate the tint field (issue #25)
+        // before the upload closure borrows the queue.
+        if !snap.color.is_empty() {
+            self.ensure_color_textures();
         }
         let upload = |tex: &wgpu::Texture, data: &[u8]| {
             self.queue.write_texture(
@@ -2414,6 +2867,16 @@ impl Engine {
         upload(&self.vel[0], &vel_buf);
         upload(&self.scal[0], &scal_buf);
         upload(&self.press[0], &press_buf);
+        // Tinted snapshots reproduce the recorded look regardless of
+        // the current toggle (scrub/resume); colorless ones clear
+        // any live tint.
+        if snap.color.is_empty() {
+            self.color_live = false;
+        } else {
+            upload(self.col[0].as_ref().expect("tint allocated"), &col_buf);
+            self.cur_col = 0;
+            self.color_live = true;
+        }
         self.cur_vel = 0;
         self.cur_scal = 0;
         self.cur_press = 0;

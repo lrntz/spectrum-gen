@@ -5,6 +5,52 @@ Newest first. Each entry: what changed, why, and how it was verified.
 
 ---
 
+## 2026-12-15 — Colored smoke (#25 phase 1): per-emitter advected tint field
+
+Design per the #25 issue's "colored smoke first" iteration (option
+(b) from the audit: dedicated tint textures, not a component-index
+packing into the spare scalar channel — trilinear interpolation
+makes indices smear at plume boundaries and cannot mix).
+
+- **Tint field**: new `src/shaders/color.wgsl` (own bind-group
+  layout; stock sim shaders untouched) with `advectColor`
+  (semi-Lagrangian, no burn/decay — tint is normalised so density
+  decay does not fade hue), `emitColor` (blends towards each
+  emitter's tint by `injected/smoke_after`, mirroring the
+  `sources.wgsl` shape falloff exactly), and `clearColor` (white).
+  Dispatched at 6c (after collider scalar kill) and 7a (after
+  sources), gated on `Params.colored_smoke` (default off). The
+  passes only read vel/scalars and write the tint, so the fluid
+  trajectory is provably untouched.
+- **Params**: `colored_smoke: bool` (serde-default, omitted from
+  JSON while off) + `Emitter.smoke_color: [f32;3]` tint multiplier
+  (default white, omitted while white, clamped 0..=2). Keyframe
+  evaluation accepts `emitter<N>.smoke_color.r/g/b` (not offered in
+  the picker — v0.11.2 panel-revert discipline). CLI:
+  `--emitter-color N=R,G,B` (repeatable; implies colored_smoke on)
+  plus `--set colored_smoke=true` parity. GUI: "Colored smoke"
+  checkbox in the Smoke panel + per-emitter "Smoke tint" colour row.
+- **Render**: new binding 5 (tint texture, dummy-bound while off);
+  when active, tint × global smoke colour tints the ambient/sun/
+  point-light albedo only (flame-glow term untinted). Gated by the
+  spare `misc.w` component — no uniform layout change.
+- **Cache**: snapshot format v2 appends the tint field (4 u16/texel)
+  only when recorded; colorless snapshots still write v1 files
+  byte-identically, and v1 files load with an empty tint. Restore
+  force-allocates the tint pair so scrub/resume reproduces the
+  recorded look; seamless-loop snapshots/blend carry the tint too
+  (blend.wgsl gained color bindings 7-9, dummy-bound while off).
+  VDB gets no tint grids in phase 1 (documented; dye would not
+  survive DCC round-trip meaningfully).
+- **Verified**: `cargo test` 110/110 (legacy-JSON defaults, tint
+  clamp, animatable tint components, snapshot v2 round-trip +
+  v1 compat); fmt/clippy clean; all 8 shipped preset snapshots
+  byte-identical before/after (SHA256); two cold smoke emitters
+  (red `[1.4,0.25,0.2]` vs blue `[0.2,0.35,1.5]`) render visibly
+  distinct plumes; field stats colored-on == colored-off exactly;
+  recorded 12-frame tinted run scrubbed via `--cache-range 4-7`
+  pixel-identical to the original sequence frames.
+
 ## 2026-12-14 — v0.11.3 (pending owner review): VDB import/resume (#20 phase 2) + snapshot cache/scrub (#23 phase 1)
 
 Data-plane batch from open GitHub issues, after the explosions
