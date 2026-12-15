@@ -5,6 +5,39 @@ Newest first. Each entry: what changed, why, and how it was verified.
 
 ---
 
+## 2026-12-15 — Simulated mushroom cloud: Biot-Savart vortex ring (#35 follow-up 2)
+
+Owner requirement: the Nuke mushroom must be *simulated*, not
+emulated by tuned doses. The Gaussian-localised torus swirl was
+replaced with a true vortex-ring velocity field:
+
+- **Biot-Savart ring** (`explosion.wgsl`): the ring Δv is now
+  Γ/(4π)·Σ(dl×r/|r|³) summed over 48 filament segments with core
+  regularisation σ = max(1.8h, 0.22R). The full induced field
+  emerges — axial jet through the ring interior, entrainment
+  below, downwash outside, and the ring's self-induced translation
+  (U ≈ Γ/4πR·(ln(8R/σ)−¼)). Circulation varies per segment
+  (noise), so the ring wobbles/folds physically. The host converts
+  the peak-swirl dose to circulation per substep
+  (Γ_step = 2πσ·dv_ring, σ matched to the shader's).
+- **Ring growth decoupled from the shock front**: ring radius now
+  grows 0.8r → 1.28r over ~1.4 s on its own timescale instead of
+  tracking the fast front to 1.65·R_front.
+- **Nuke retuned over 8 visual iterations** (each round also
+  caught a stale `presets/Nuke.json` shadowing the builtin —
+  preset files are now regenerated every round): smaller initial
+  bubble (r=1.3 at y=1.7), shell impulse cut so rise comes from
+  buoyancy + ring self-propagation rather than the shock rocketing
+  the top hemisphere, Open ceiling so the cap vents instead of
+  pooling into a slab, dissipation tuned so the cloud clears
+  within the 8 s loop.
+- **Verified**: `cargo test` 115/115, fmt/clippy clean, 8 original
+  preset hashes identical. Headless age series (640×360): instant
+  flash → rising fireball → mushroom cap with overhang + stem
+  column fully in-frame at ~2.2 s → grey cap venting through the
+  open ceiling at 3.2 s → dissipated by ~7.8 s. Fireball, Ground
+  Blast and Shock Ring re-checked under Biot-Savart (all intact).
+
 ## 2026-12-15 — Explosions immediacy/power pass + Nuke preset (#35 follow-up)
 
 Owner feedback on the v2 batch: make explosions "even more powerful

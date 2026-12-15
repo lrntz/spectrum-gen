@@ -1531,8 +1531,14 @@ impl Params {
             core_position: core_pos,
             core_radius,
             dv_shell: e.impulse * w_imp,
+            // Peak swirl velocity dose this substep (engine converts
+            // to circulation Gamma = 2*pi*sigma*dv_ring for the
+            // Biot-Savart ring field in explosion.wgsl).
             dv_ring: e.ring_strength * w_imp,
-            ring_radius: 0.72 * front_radius,
+            // Ring radius grows on its own slow timescale (the ring
+            // expands as the bubble rolls over it), decoupled from
+            // the fast shock front: 0.8r -> 1.28r over ~1.4 s.
+            ring_radius: 0.8 * radius * (1.0 + 0.6 * (1.0 - (-age / 0.45).exp())),
             fuel_step: e.fuel * w_core + e.afterburn * w_ab,
             smoke_step: e.smoke * w_core,
             temp_step: e.temp * w_core + 0.55 * e.afterburn * w_ab,
@@ -2727,44 +2733,44 @@ pub fn builtin_presets() -> Vec<Preset> {
             p.emitters = Vec::new();
             p.explosions = vec![
                 Explosion {
-                    position: [c, 2.6, c],
+                    position: [c, 1.7, c],
                     ignition_frame: 10,
-                    radius: 1.5,
-                    impulse: 20.0,
-                    shock_speed: 13.0,
-                    shock_decay: 0.65,
-                    impulse_duration: 0.10,
-                    ring_strength: 10.0,
-                    fuel: 6.0,
-                    smoke: 3.6,
+                    radius: 1.3,
+                    impulse: 17.0,
+                    shock_speed: 12.0,
+                    shock_decay: 0.6,
+                    impulse_duration: 0.11,
+                    ring_strength: 8.0,
+                    fuel: 5.0,
+                    smoke: 3.4,
                     temp: 2.0,
-                    core_duration: 0.22,
-                    ring_smoke: 2.8,
-                    afterburn: 2.2,
+                    core_duration: 0.35,
+                    ring_smoke: 2.2,
+                    afterburn: 2.0,
                     afterburn_delay: 0.6,
                     ..Explosion::default()
                 },
                 Explosion {
-                    position: [c + 0.9, 2.1, c - 0.6],
+                    position: [c + 0.9, 2.0, c - 0.6],
                     ignition_frame: 95,
-                    radius: 0.9,
-                    impulse: 11.0,
+                    radius: 0.8,
+                    impulse: 10.0,
                     shock_speed: 9.0,
                     shock_decay: 0.5,
                     impulse_duration: 0.08,
                     ring_strength: 6.0,
-                    fuel: 2.4,
-                    smoke: 1.8,
+                    fuel: 2.2,
+                    smoke: 1.6,
                     temp: 1.7,
                     core_duration: 0.12,
-                    ring_smoke: 1.2,
+                    ring_smoke: 1.0,
                     afterburn: 0.8,
                     afterburn_delay: 0.4,
                     ..Explosion::default()
                 },
             ];
             p.point_lights = vec![PointLight {
-                position: [c, 2.6, c],
+                position: [c, 1.7, c],
                 color: [1.0, 0.85, 0.6],
                 intensity: 0.0,
                 range: 16.0,
@@ -2781,22 +2787,32 @@ pub fn builtin_presets() -> Vec<Preset> {
                     })
                     .collect(),
             });
-            p.buoyancy = 7.0;
-            p.vorticity = 3.0;
-            p.drag = 0.16;
+            p.buoyancy = 4.8;
+            p.vorticity = 2.8;
+            p.drag = 0.26;
             p.turbulence = 2.6;
             p.turbulence_scale = 2.4;
             p.turbulence_speed = 1.0;
-            p.smoke_dissipation = 0.085;
-            p.fuel_dissipation = 0.05;
-            p.temp_cooling = 0.7;
+            p.smoke_dissipation = 0.13;
+            // Open ceiling: the cap vents out of the volume instead
+            // of pooling into a slab (issue #10 boundary set).
+            p.domain_faces = [
+                DomainFace::Wall,
+                DomainFace::Wall,
+                DomainFace::Wall,
+                DomainFace::Open,
+                DomainFace::Wall,
+                DomainFace::Wall,
+            ];
+            p.fuel_dissipation = 0.08;
+            p.temp_cooling = 0.9;
             p.burn_rate = 1.35;
             p.heat_release = 1.8;
-            p.smoke_yield = 0.85;
+            p.smoke_yield = 0.65;
             p.flame_intensity = 3.4;
-            p.smoke_density = 1.15;
-            p.detail = 0.6;
-            p.loop_frames = 600;
+            p.smoke_density = 1.0;
+            p.detail = 0.7;
+            p.loop_frames = 480;
             p
         },
     ));

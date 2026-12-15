@@ -33,7 +33,7 @@ struct ExplosionU {
     // 2 explosions x 4 rows:
     //  r0: [pos.xyz, front_R]
     //  r1: [core_pos.xyz, core_R]
-    //  r2: [dv_shell, dv_ring, ring_R, ring_y(=pos.y)]
+    //  r2: [dv_shell, Gamma_step, ring_R, ring_y(=pos.y)]
     //  r3: [fuel_step, smoke_step, temp_step, ring_step]
     rows: array<vec4<f32>, 8>,
 }
@@ -115,24 +115,38 @@ fn explosionVel(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
 
         if (dvRing != 0.0) {
-            // Toroidal vortex about +Y through the blast centre.
+            // Vortex ring by Biot-Savart summation over 48 filament
+            // segments (SIMULATED ring, not a localised torus swirl):
+            // the full induced field — axial jet through the ring
+            // interior, entrainment below, downwash outside, and the
+            // ring's own self-induced translation — emerges from
+            // v = Gamma/(4pi) * sum(dl x r / |r|^3) with core
+            // regularisation sigma. dvRing carries Gamma_step
+            // (circulation delivered this substep; host converts the
+            // peak-swirl-velocity dose via Gamma = 2*pi*sigma*v).
+            // Circulation varies per segment (noise) so the ring
+            // wobbles and folds instead of staying analytic.
             let ringR = max(r2.z, 1e-3);
-            let rho = length(rel.xz);
-            let dr = rho - ringR;
-            let dy = wp.y - r2.w;
-            let dc = length(vec2<f32>(dr, dy));
-            if (dc > 1e-4 && rho > 1e-4) {
-                let sigma = max(1.8 * h, 0.22 * ringR);
-                // Azimuthal patchiness: the ring is stronger on some
-                // sides than others (real blast rings wobble/fold).
-                let dirXZ2 = rel.xz / rho;
-                let rpatch = vnoise(vec3<f32>(dirXZ2 * 2.4, f32(i) * 7.77));
-                let ramp = exp(-pow(dc / sigma, 2.0)) * dvRing * mix(0.5, 1.5, rpatch);
-                // Meridional direction (dy, -dr): up inside the ring,
-                // outward at the top, down outside.
-                let dirXZ = rel.xz / rho;
-                vel += vec3<f32>(dirXZ.x * dy, -dr, dirXZ.y * dy) / dc * ramp;
+            let sigma = max(1.8 * h, 0.22 * ringR);
+            let centre = vec3<f32>(pos.x, r2.w, pos.z);
+            let seg = 48.0;
+            let dPhi = 6.2831853 / seg;
+            var vRing = vec3<f32>(0.0);
+            for (var s = 0; s < 48; s++) {
+                let phi = dPhi * (f32(s) + 0.5);
+                let cp = cos(phi);
+                let sp = sin(phi);
+                let lp = centre + vec3<f32>(ringR * cp, 0.0, ringR * sp);
+                // Clockwise seen from +Y => positive Gamma jets UP
+                // through the ring interior (verified at axis point).
+                let tang = vec3<f32>(sp, 0.0, -cp);
+                let gVar = mix(0.55, 1.45, vnoise(vec3<f32>(cp * 2.6 + 7.0, sp * 2.6, f32(i) * 3.71)));
+                let dl = tang * (ringR * dPhi) * gVar;
+                let rv = wp - lp;
+                let denom = pow(dot(rv, rv) + sigma * sigma, 1.5);
+                vRing += cross(dl, rv) / denom;
             }
+            vel += vRing * (dvRing * 0.07957747); // Gamma / (4*pi)
         }
     }
 

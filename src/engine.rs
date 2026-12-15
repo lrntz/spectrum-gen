@@ -1228,7 +1228,13 @@ impl Engine {
                     st.core_position[2],
                     st.core_radius,
                 ];
-                rows[b + 2] = [st.dv_shell, st.dv_ring, st.ring_radius, st.position[1]];
+                // Biot-Savart circulation step (issue #35 mushroom
+                // pass): Gamma = 2*pi*sigma*v_peak, sigma matching
+                // the shader's core radius for this ring size.
+                let cell = params.domain() / grid as f32;
+                let sigma = (1.8 * cell).max(0.22 * st.ring_radius);
+                let gamma_step = st.dv_ring * 2.0 * std::f32::consts::PI * sigma;
+                rows[b + 2] = [st.dv_shell, gamma_step, st.ring_radius, st.position[1]];
                 rows[b + 3] = [st.fuel_step, st.smoke_step, st.temp_step, st.ring_step];
             }
         }
